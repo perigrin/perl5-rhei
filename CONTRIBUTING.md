@@ -4,6 +4,7 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 
     perl Makefile.PL && make && make test
     RHEI_FLOW_CASES=/path/to/appendix-a make test TEST_FILES=xt/cases.t    # needs the private cases
+    make test TEST_FILES=xt/random.t    # random programs; RHEI_PROGRAMS=5000 for a longer run
 
 - Each source file starts with two `# ABOUTME:` lines.
 - Write the failing test first. A test is a small program and the types it must have.
@@ -15,4 +16,5 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 
 - [Decision 0001: infer types from the optree](docs/decisions/0001-infer-types-from-the-optree.md)
 - [Decision 0002: a type check like perl -c](docs/decisions/0002-a-type-check-like-perl-c.md)
+- [Report 0001: the trial](docs/reports/0001-trial.md)
 - [Assessment of the trial](docs/assessments/trial.md)

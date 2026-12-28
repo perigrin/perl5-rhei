@@ -1,0 +1,5 @@
+Revision history for Devel-Rhei
+
+0.001   not released
+        - Finds the types of scalar variables from the ops of a program, before it runs
+        - perl -c -MDevel::Rhei: types OK, a line for each bad conversion, or why it did not check

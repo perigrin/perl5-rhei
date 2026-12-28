@@ -30,7 +30,7 @@ sub fault ($code) {
         s/^(\s*)#([:~]) (\S+)\s+(\S.*)/$1PROBE($3);/ or next;
         ( $2 eq ':' ? \%want : \%at_most )->{$n} = members($4);
     }
-    my ( undef, $err ) = run_perl( join( "\n", @lines, '' ), '-c', "-I$dir", '-MDevel::Rhei=PROBE' );
+    my ( undef, $err ) = run_perl( join( "\n", @lines, '' ), '-c', "-I$dir/flow-lib", '-MDevel::Rhei=PROBE' );
     return 'not checked: it does not compile here' if $err !~ /^FILE types|^(?:certain|possible): /m;
     return $1 if $err =~ /^FILE types (not checked: .*)/m;
     my %got = reverse $err =~ /^PROBE\((.*)\) at FILE line (\d+)\.$/mg;

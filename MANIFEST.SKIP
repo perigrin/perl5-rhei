@@ -1,0 +1,8 @@
+#!include_default
+^docs/
+^xt/
+^CONTRIBUTING\.md$
+^CLAUDE\.md$
+^\.claude/
+^Devel-Rhei-
+^Rhei\.(?:bs|c|o)$
