@@ -181,6 +181,7 @@ typedef struct op_t {
     int var;                        /* the variable it works on, or -1 */
     int *more, nmore;               /* those of a foreach with several, or $a and $b of a sort */
     line_t cop_line;                /* of the statement that perl runs then, which gives its line to a wrong call */
+    SV *data;                       /* a constant that is a reference */
     SV *callee;                     /* of a gv: its glob, or the sub itself */
     SV *method, *klass;             /* the method that is called, and the class where the search starts if it says so */
     HV *stash;                      /* the package it is in */
@@ -226,6 +227,11 @@ typedef struct sub_t {
     run *run;                       /* the call of it that is open, or NULL */
     int *sees, nsees;               /* the variables of subs around it */
     int *owns, nowns;               /* its own */
+    int *slots, nslots;             /* pairs of a place in its pad and a variable that perl keeps there */
+    const CV *cv;                   /* once the program reached it */
+    bool is_module;                 /* it is no part of the program, but what a module or a BEGIN block made */
+    bool reached;
+    SV *cannot;                     /* why it cannot be read, or NULL */
 } sub_t;
 
 typedef struct {
@@ -239,6 +245,8 @@ typedef struct {
     bool is_state;
     CV *outer;                      /* of a `my sub`: the sub it is in, and its slot there */
     PADOFFSET slot;
+    SV *sv;                         /* what it was when the program started */
+    bool reached, in_loop, is_set;  /* in_loop: it is made more than once. is_set: it has a value before its `my` */
 } var_t;
 
 typedef struct frame frame;
@@ -249,6 +257,11 @@ typedef struct {
     AV *asked;                      /* names of functions whose calls are asked about */
     AV *keep;                       /* what must not be freed yet */
     sub_t *subs, **last_sub;
+    HV *others;                     /* the subs of modules, by address, until the program reaches them */
+    SV **data;                      /* what the program can reach in the memory of perl */
+    U32 ndata, cap_data;
+    HV *data_at;                    /* the atom of each, or 0 */
+    HV *methods;                    /* the names of methods whose subs were reached */
     int nsubs;
     sub_t **sub_at;                 /* by their index */
     var_t *vars;
@@ -986,6 +999,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             to->constant = of_type(all);
             break;
         }
+        if (sv && SvROK(sv)) to->data = keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(sv));
         to->constant = sv && SvOK(sv) && !SvROK(sv) ? of_text(aTHX_ r, sv_mortalcopy(sv)) : of_type(type_of(aTHX_ sv));
         break;
     }
@@ -1084,35 +1098,8 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     return to;
 }
 
-static bool
-has_require(const op_t *o)
-{
-    const op_t *k;
-    if (o->type == OP_REQUIRE) return TRUE;
-    for (k = o->first; k; k = k->sibling)
-        if (has_require(k)) return TRUE;
-    return FALSE;
-}
-
 /* A `use` line is a BEGIN block of a known shape. By now it has run, and only the code of a module had a part in it. */
-static bool
-is_use(const op_t *o)
-{
-    const op_t *k;
-    switch (o->type) {
-    case OP_LEAVESUB: case OP_LINESEQ: case OP_NEXTSTATE: case OP_DBSTATE: case OP_REQUIRE: case OP_CONST: case OP_ENTERSUB:
-    case OP_PUSHMARK: case OP_METHOD_NAMED: case OP_NULL: case OP_STUB: case OP_SPLIT: case OP_ANONLIST: case OP_ANONHASH:
-    case OP_EMPTYAVHV: case OP_LIST:
-        break;
-    default:
-        return FALSE;
-    }
-    if (o->var >= 0) return FALSE;
-    if (o->type == OP_LEAVESUB && !has_require(o)) return FALSE;
-    for (k = o->first; k; k = k->sibling)
-        if (!is_use(k)) return FALSE;
-    return TRUE;
-}
+static value_t value_before(pTHX_ rhei *r, SV *sv, const char *name);
 
 /* It writes to nothing but its own variables. */
 static bool
@@ -1133,6 +1120,29 @@ does_nothing(const op_t *o)
     return TRUE;
 }
 
+static sub_t *
+find_sub(const rhei *r, const CV *cv)
+{
+    sub_t *sub, *found = NULL;
+    if (!cv || SvTYPE(cv) != SVt_PVCV || CvISXSUB(cv) || !CvROOT(cv)) return NULL;
+    for (sub = r->subs; sub; sub = sub->next)       /* the last one, if its address was in use before */
+        if (sub->root == CvROOT(cv)) found = sub;
+    return found;
+}
+
+/* The sub that was read for cv, also when the program does not reach it. */
+static sub_t *
+sub_of(pTHX_ const rhei *r, const CV *cv)
+{
+    sub_t *sub = find_sub(r, cv);
+    const OP *root;
+    SV **known;
+    if (sub || !cv || CvISXSUB(cv) || !CvROOT(cv)) return sub;
+    root = CvROOT(cv);
+    known = hv_fetch(r->others, (const char *)&root, sizeof(root), 0);
+    return known ? INT2PTR(sub_t *, SvUVX(*known)) : NULL;
+}
+
 /* The names in the pad of a sub: its own, and those of the subs around it. */
 static void
 names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
@@ -1142,10 +1152,15 @@ names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
     const PADOFFSET n = PadnamelistMAX(names) + 1;
     sub->owns = TAKE(&r->memory, n, int);
     sub->sees = TAKE(&r->memory, n, int);
+    sub->slots = TAKE(&r->memory, 2 * n, int);
     for (i = 1; i < n; i++) {
         PADNAME *name = PadnamelistARRAY(names)[i];
         const int var = name && !(PadnameFLAGS(name) & PADNAMEf_OUR) ? pad_var(aTHX_ r, cv, i) : -1;
         if (var < 0 || PadnamePV(name)[0] == '&') continue;
+        if (!(CvIsMETHOD(cv) && PadnameIsFIELD(name))) {
+            sub->slots[2 * sub->nslots] = (int)i;
+            sub->slots[2 * sub->nslots++ + 1] = var;
+        }
         if (r->vars[var].is_state) {        /* it stays from call to call */
             if (CvCLONE(cv) && !PadnameOUTER(name)) r->atoms[r->vars[var].own].many = TRUE;
             continue;
@@ -1157,14 +1172,31 @@ names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
 }
 
 static void
-capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
+add_sub(rhei *r, sub_t *sub)
 {
-    static const char *const BLOCKS[] = { "BEGIN", "UNITCHECK", "CHECK", "INIT" };
+    sub->index = r->nsubs++;
+    *r->last_sub = sub;
+    r->last_sub = &sub->next;
+}
+
+/* The program is what perl reads from its file, but for the subs without a name in a BEGIN block, which has run by now.
+ * A sub of a module waits in others, and says why if it cannot be read. */
+static void
+capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module)
+{
+    static const char *const BLOCKS[] = { "UNITCHECK", "CHECK", "INIT" };
     const char *name = is_main ? "" : GvNAME(CvGV(cv));
     sub_t *sub;
     op_t *tree;
+    const CV *in;
     unsigned i;
-    if (r->gave_up) return;
+    if (r->gave_up || strEQ(name, "BEGIN")) return;
+    for (i = 0; i < C_ARRAY_LENGTH(BLOCKS); i++) if (strEQ(name, BLOCKS[i])) {
+        r->line = CopLINE(PL_curcop);
+        if (!is_module) give_up(aTHX_ r, "%s %s block", name[0] == 'I' ? "an" : "a", name);
+        return;
+    }
+    if (strEQ(name, "__ANON__")) for (in = cv; in; in = CvOUTSIDE(in)) if (CvSPECIAL(in)) is_module = TRUE;
     r->file = NULL;
     r->line = r->first_line = r->cop_line = 0;
     r->is_method = FALSE;
@@ -1173,22 +1205,20 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     tree = copy_op(aTHX_ r, cv, root, 0);
     FREETMPS;
     LEAVE;
-    if (r->gave_up) return;
+    if (r->gave_up && !is_module) return;
     r->line = r->first_line;
-    for (i = 0; i < C_ARRAY_LENGTH(BLOCKS); i++)
-        if (strEQ(name, BLOCKS[i])) {
-            if (i || !is_use(tree)) give_up(aTHX_ r, "%s %s block", name[0] == 'I' ? "an" : "a", name);
-            return;
-        }
-    if (strEQ(name, "import") || strEQ(name, "unimport") || strEQ(name, "VERSION")) {
-        give_up(aTHX_ r, "a sub named %s, which a `use` line may call", name);
-        return;
-    }
-    if (strEQ(name, "DESTROY") && !does_nothing(tree)) {
+    if (strEQ(name, "DESTROY") && !is_module && !does_nothing(tree)) {
         give_up(aTHX_ r, "a sub named DESTROY, which perl calls by itself");
         return;
     }
     sub = TAKE(&r->memory, 1, sub_t);
+    if (r->gave_up) {
+        sub->cannot = keep_text(aTHX_ r, r->gave_up);
+        r->gave_up = NULL;
+        Zero(tree, 1, op_t);
+        tree->type = OP_LEAVESUB;
+        tree->var = -1;
+    }
     sub->root = root;
     sub->stash = CvSTASH(cv);
     sub->is_method = r->is_method;          /* (the sub that perl makes for the fields has no flag for it yet) */
@@ -1201,11 +1231,13 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     sub->tree = tree;
     sub->line = r->first_line;
     sub->file = r->file;
-    sub->index = r->nsubs++;
     sub->is_main = is_main;
-    names_of(aTHX_ r, sub, cv);
-    *r->last_sub = sub;
-    r->last_sub = &sub->next;
+    sub->is_module = is_module;
+    if (is_main) sub->cv = cv;
+    if (!sub->cannot) names_of(aTHX_ r, sub, cv);
+    if (r->gave_up) return;
+    if (is_module) (void)hv_store(r->others, (const char *)&root, sizeof(root), newSVuv(PTR2UV(sub)), 0);
+    else add_sub(r, sub);
 }
 
 /* ---- states: what each thing has at one point of the program, and what to do on the way out of the open scopes.
@@ -3432,7 +3464,7 @@ open_my(pTHX_ rhei *r, state *s, const op_t *o, int var)
     set_t now;
     U32 i;
     atom a;
-    if (r->vars[var].is_state) return;
+    if (r->vars[var].is_state || (r->vars[var].is_set && !r->vars[var].in_loop)) return;       /* (what a BEGIN block put there stays) */
     now = name_now(s, r->vars[var].key);
     if (!now || has_atom(r, now, ABSENT)) now = lead(aTHX_ r, s, var);
     EACH(r, now, i, a) if (r->atoms[a].kind == CELL) {      /* what was there before is still there */
@@ -5123,8 +5155,8 @@ modifier(pTHX_ rhei *r, state *s, op_t *l)
     return anything(aTHX_ r);
 }
 
-static sub_t *find_sub(rhei *r, const CV *cv);
 static atom code_of(pTHX_ rhei *r, const sub_t *sub);
+static atom code_for(pTHX_ rhei *r, const CV *cv, const sub_t *sub);
 
 /* A block that runs once for each item: of a map, a grep or a sort. names: they lead to the items while it runs.
  * Gives what the block gave. is_test: the state in *yes is where it held. */
@@ -5261,7 +5293,7 @@ sort_list(pTHX_ rhei *r, state *s, op_t *o)
         if (!(o->flags & OPf_SPECIAL)) {
             CV *cv = o->callee ? GvCV((GV *)o->callee) : NULL;
             const sub_t *sub = find_sub(r, cv);
-            if (sub) by = code_of(aTHX_ r, sub);
+            if (sub) by = code_for(aTHX_ r, cv, sub);
             else if (!cv) {
                 items is = op(aTHX_ r, s, block);
                 value_t fits;
@@ -5433,14 +5465,12 @@ code_of(pTHX_ rhei *r, const sub_t *sub)
     return atom_by(aTHX_ r, BY_SUB, CODE, sub->index, sub->index);
 }
 
-static sub_t *
-find_sub(rhei *r, const CV *cv)
+/* What stands for a sub that was there when the program started. */
+static atom
+code_for(pTHX_ rhei *r, const CV *cv, const sub_t *sub)
 {
-    sub_t *sub, *found = NULL;
-    if (!cv || SvTYPE(cv) != SVt_PVCV || CvISXSUB(cv) || !CvROOT(cv)) return NULL;
-    for (sub = r->subs; sub; sub = sub->next)       /* the last one, if its address was in use before */
-        if (sub->root == CvROOT(cv)) found = sub;
-    return found;
+    SV **known = CvCLONED(cv) ? hv_fetch(r->data_at, (const char *)&cv, sizeof(cv), 0) : NULL;
+    return known && SvUVX(*known) ? (atom)SvUVX(*known) : code_of(aTHX_ r, sub);
 }
 
 static op_t *
@@ -5670,6 +5700,11 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     const int depth = DEPTH(s);
     const atom name = r->vars[r->args].key;
     op_t *const caller = r->caller;
+    if (sub->cannot) {
+        give_up(aTHX_ r, "%s, which cannot be read: %s", SvPV_nolen(sub->full), SvPV_nolen(sub->cannot));
+        s->dead = TRUE;
+        return NOTHING;
+    }
     const bool is_shared = sub->times >= MOST_TIMES || (r->share && !sub->is_main);
     items gives;
     pin p;
@@ -5793,9 +5828,10 @@ static items
 code_at(pTHX_ rhei *r, state *s, op_t *k)
 {
     if (k->type == OP_GV) {
-        const sub_t *sub = k->callee ? find_sub(r, isGV_with_GP(k->callee) ? GvCV((GV *)k->callee) : (CV *)k->callee) : NULL;
+        const CV *cv = !k->callee ? NULL : isGV_with_GP(k->callee) ? GvCV((GV *)k->callee) : (CV *)k->callee;
+        const sub_t *sub = find_sub(r, cv);
         if (!sub) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return NOTHING; }
-        return one_value(aTHX_ r, ref_to(aTHX_ r, code_of(aTHX_ r, sub)));
+        return one_value(aTHX_ r, ref_to(aTHX_ r, code_for(aTHX_ r, cv, sub)));
     }
     if (k->type == OP_PADCV) return one_value(aTHX_ r, my_sub(aTHX_ r, s, k->var));
     return op(aTHX_ r, s, k);
@@ -6078,6 +6114,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
             bool stub;
             const CV *other = sub_in(aTHX_ GvSTASH(gv), newSVpvs_flags("AUTOLOAD", SVs_TEMP), &stub);
             found = find_sub(r, other);
+            if (found) cv = (CV *)other;
             if (found) set_autoload(aTHX_ r, s, other, sv_2mortal(Perl_newSVpvf(aTHX_ "%s::%s", HvNAME(GvSTASH(gv)), GvNAME(gv))));
         }
         else {
@@ -6092,7 +6129,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     }
     may_die(aTHX_ r, s);
-    all = call_sub(aTHX_ r, s, code_of(aTHX_ r, found), o->flags & OPf_STACKED ? &all : NULL, o, want_of(r, o));
+    all = call_sub(aTHX_ r, s, code_for(aTHX_ r, cv, found), o->flags & OPf_STACKED ? &all : NULL, o, want_of(r, o));
     if (!s->dead) may_die(aTHX_ r, s);
     return all;
 }
@@ -6132,7 +6169,7 @@ isa_var(pTHX_ const rhei *r, HV *stash)
 {
     SV **gv = hv_fetchs(stash, "ISA", 0);
     int i;
-    if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++) if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '@') return i;
+    if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++) if (r->vars[i].gv == (GV *)*gv && r->vars[i].reached && r->vars[i].name[0] == '@') return i;
     return -1;
 }
 
@@ -6361,7 +6398,7 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name)
     w.n = 0;
     w.stub = NULL;
     if (stash && Gv_AMG(stash)) { give_up(aTHX_ r, "an object of %s, which overloads operators", SvPV_nolen(name)); return; }
-    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) changes = TRUE;
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) changes = TRUE;
     if (changes) {
         ways_in all;
         bool stub;
@@ -6376,7 +6413,11 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name)
         return;
     }
     find_method(aTHX_ r, s, name, newSVpvs_flags("DESTROY", SVs_TEMP), FALSE, TRUE, &w);
-    for (i = 0; i < w.n; i++) if (w.at[i].as) { give_up(aTHX_ r, "an object of %s, whose AUTOLOAD perl calls to destroy it", SvPV_nolen(name)); return; }
+    for (i = 0; i < w.n; i++) {
+        const sub_t *sub = sub_of(aTHX_ r, w.at[i].cv);
+        if (w.at[i].as) { give_up(aTHX_ r, "an object of %s, whose AUTOLOAD perl calls to destroy it", SvPV_nolen(name)); return; }
+        if (sub && sub->is_module && (sub->cannot || !does_nothing(sub->tree))) { give_up(aTHX_ r, "an object of %s, whose DESTROY perl calls by itself", SvPV_nolen(name)); return; }
+    }
 }
 
 /* Each of these things is an object of one of the classes from now on. */
@@ -6401,7 +6442,6 @@ bless_all(pTHX_ rhei *r, state *s, set_t things, set_t classes)
     }
 }
 
-static value_t value_before(pTHX_ rhei *r, SV *sv, const char *name);
 
 /* The name that perl gives a class: without main:: before it. */
 static SV *
@@ -6711,7 +6751,7 @@ set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as)
     SV **gv = hv_fetchs(GvSTASH(CvGV(cv)), "AUTOLOAD", 0);
     int i;
     if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++)
-        if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '$') {
+        if (r->vars[i].gv == (GV *)*gv && r->vars[i].reached && r->vars[i].name[0] == '$') {
             const set_t cells = lead(aTHX_ r, s, i);
             write_cells(aTHX_ r, s, cells, as ? of_text(aTHX_ r, as) : with_type(aTHX_ r, contents(aTHX_ r, s, cells), STR));     /* (or it was called by its name) */
         }
@@ -6774,7 +6814,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
                 const sub_t *sub = find_sub(r, w.at[i].cv);
                 if (!sub && any) continue;
                 if (!sub) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
-                codes = both(aTHX_ r, codes, just(aTHX_ r, code_of(aTHX_ r, sub)));
+                codes = both(aTHX_ r, codes, just(aTHX_ r, code_for(aTHX_ r, w.at[i].cv, sub)));
             }
             *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), any ? ANY : w.misses ? UNDEF : NONE));
             return TRUE;
@@ -6922,11 +6962,11 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         else if (sub) {
             if (w.at[j].as || (any && strEQ(GvNAME(CvGV(w.at[j].cv)), "AUTOLOAD"))) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
             r->share = any;
-            got = call_sub(aTHX_ r, way, code_of(aTHX_ r, sub), &args, o, want);
+            got = call_sub(aTHX_ r, way, code_for(aTHX_ r, w.at[j].cv, sub), &args, o, want);
         }
         else if (!written_in_c(aTHX_ r, way, o, w.at[j].cv, args, &got)) {
             GV *gv = CvGV(w.at[j].cv);
-            if (any) { got = unseen(aTHX_ r, way, args, o, want); }
+            if (any && CvISXSUB(w.at[j].cv)) { got = unseen(aTHX_ r, way, args, o, want); }
             else give_up(aTHX_ r, "a call of %s::%s, which is no sub of this program", HvNAME(GvSTASH(gv)), GvNAME(gv));
         }
         if (r->gave_up) { s->dead = TRUE; return NOTHING; }
@@ -7717,6 +7757,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             { const set_t made = cells_in(aTHX_ r, s, list); atom a; EACH(r, made, i, a) r->atoms[a].fixed = TRUE; }
             return one_value(aTHX_ r, refs_to(aTHX_ r, just(aTHX_ r, list)));
         }
+        if (o->data) return one_value(aTHX_ r, value_before(aTHX_ r, o->data, "a constant"));
         if (o->constant.type & REFS) { give_up(aTHX_ r, "a constant that is a reference"); return NOTHING; }
         return one_value(aTHX_ r, o->constant.type == UNDEF ? of_type(UNSET) : o->constant);
     case OP_UNDEF:
@@ -7794,6 +7835,14 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     case OP_PARAMTEST:
         default_value(aTHX_ r, s, o);
+        return NOTHING;
+    case OP_REQUIRE:                                 /* a file that perl has read already, or a version */
+        if (k && k->type == OP_CONST && r->sets[k->constant.set].n == 1) {
+            SV *file = r->atoms[r->sets[k->constant.set].at[0]].text;
+            HE *he = hv_fetch_ent(GvHVn(PL_incgv), file, 0, 0);
+            if (looks_like_number(file) || (he && SvOK(HeVAL(he)))) return value(aTHX_ r, TRUE_);
+        }
+        give_up(aTHX_ r, "a file that is read when the program runs");
         return NOTHING;
     case OP_ONCE: {                                  /* a state variable gets its value */
         const atom flag = at_op(aTHX_ r, o, CELL, 0);
@@ -8111,7 +8160,7 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o)
         const atom flag = at_op(aTHX_ r, o, CELL, 0);
         r->atoms[flag].many = o->in_many;
         make(aTHX_ r, s, flag);
-        put_value(aTHX_ r, s, flag, of_type(FALSE_));
+        put_value(aTHX_ r, s, flag, of_type(sub->cv && CvPADLIST(sub->cv) && !CvCLONE(sub->cv) && !SvPADSTALE(PadARRAY(PadlistARRAY(CvPADLIST(sub->cv))[1])[o->targ]) ? TRUE_ : FALSE_));
     }
     if (o->type == OP_PUSHDEFER) r->defers = TRUE;
     if ((o->type == OP_GV || o->type == OP_SORT) && o->callee) {
@@ -8139,15 +8188,377 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o)
     for (k = o->first; k; k = k->sibling) look_through(aTHX_ r, s, sub, k);
 }
 
-/* A value that is there before the program runs. */
+/* ---- what is in memory when the program starts: perl has run the BEGIN blocks and the modules by then */
+
+#define MOST_DATA 20000             /* so many things are read */
+#define MOST_KEPT 256               /* and so many keys of one hash are kept apart */
+
+/* Is there magic that runs code when it is read or written? */
+static bool
+is_tied(const SV *sv)
+{
+    return SvTYPE(sv) >= SVt_PVMG && SvMAGICAL(sv) && (mg_find(sv, PERL_MAGIC_tiedscalar) || mg_find(sv, PERL_MAGIC_tied) || mg_find(sv, PERL_MAGIC_tiedelem));
+}
+
+/* Or that gives it a value of its own? */
+static bool
+is_odd(const SV *sv)
+{
+    const MAGIC *mg;
+    if (SvTYPE(sv) < SVt_PVMG || !SvMAGICAL(sv)) return FALSE;
+    for (mg = SvMAGIC(sv); mg; mg = mg->mg_moremagic)
+        if (!strchr("<~gwIiEe@]VHl", mg->mg_type) && !(mg->mg_type == PERL_MAGIC_regdata)) return TRUE;
+    return FALSE;
+}
+
+static bool
+has_value(const SV *sv)
+{
+    return SvTYPE(sv) == SVt_PVAV ? AvFILLp((const AV *)sv) >= 0 : SvTYPE(sv) == SVt_PVHV ? cBOOL(HvTOTALKEYS((const HV *)sv)) : SvTYPE(sv) >= SVt_PVCV || SvOK(sv);
+}
+
+/* The program can reach this. */
+static void
+reach(pTHX_ rhei *r, SV *sv)
+{
+    if (!sv || sv == &PL_sv_undef || r->gave_up || hv_exists(r->data_at, (const char *)&sv, sizeof(sv))) return;
+    if (r->ndata == MOST_DATA) { give_up(aTHX_ r, "too much data that was there before the program ran"); return; }
+    if (r->ndata == r->cap_data) {
+        r->cap_data = r->cap_data ? r->cap_data * 2 : 256;
+        Renew(r->data, r->cap_data, SV *);
+    }
+    r->data[r->ndata++] = sv;
+    (void)hv_store(r->data_at, (const char *)&sv, sizeof(sv), newSVuv(0), 0);
+}
+
+static void
+reach_class(pTHX_ rhei *r, HV *stash)
+{
+    const struct xpvhv_aux *aux = HvAUX(stash);
+    U32 i;
+    reach(aTHX_ r, (SV *)aux->xhv_class_initfields_cv);
+    for (i = 0; aux->xhv_class_adjust_blocks && i < av_count(aux->xhv_class_adjust_blocks); i++) reach(aTHX_ r, AvARRAY(aux->xhv_class_adjust_blocks)[i]);
+}
+
+/* The subs of that name in all packages. */
+static void
+reach_named(pTHX_ rhei *r, HV *stash, SV *name, int depth)
+{
+    STRLEN i;
+    bool stub;
+    if (depth > 20 || !HvARRAY(stash)) return;
+    reach(aTHX_ r, (SV *)sub_in(aTHX_ stash, name, &stub));
+    for (i = 0; i <= HvMAX(stash); i++) {
+        const HE *he;
+        for (he = HvARRAY(stash)[i]; he; he = HeNEXT(he)) {
+            const STRLEN len = HeKLEN(he);
+            HV *in;
+            if (len < 2 || strNE(HeKEY(he) + len - 2, "::") || !isGV_with_GP(HeVAL(he))) continue;
+            in = GvHV((GV *)HeVAL(he));
+            if (in && in != stash && in != PL_defstash) reach_named(aTHX_ r, in, name, depth + 1);
+        }
+    }
+}
+
+static void
+reach_method(pTHX_ rhei *r, SV *name)
+{
+    const char *at = SvPV_nolen(name), *c;
+    for (c = at; *c; c++) if (c[0] == ':' && c[1] == ':') at = c + 2;
+    if (hv_exists(r->methods, at, (I32)strlen(at))) return;
+    (void)hv_store(r->methods, at, (I32)strlen(at), newSViv(1), 0);
+    reach_named(aTHX_ r, PL_defstash, sv_2mortal(newSVpv(at, 0)), 0);
+}
+
+static void
+reach_var(pTHX_ rhei *r, int var)
+{
+    var_t *v = &r->vars[var];
+    if (v->reached) return;
+    v->reached = TRUE;
+    if (!v->gv) return;
+    v->sv = v->name[0] == '@' ? (SV *)GvAV(v->gv) : v->name[0] == '%' ? (SV *)GvHV(v->gv) : GvSV(v->gv);
+    if (v->sv && v->gv != PL_envgv && v->gv != PL_argvgv && v->gv != PL_defgv && !is_odd(v->sv)) reach(aTHX_ r, v->sv);
+}
+
+/* What an op and those in it use. */
+static void
+reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
+{
+    op_t *k;
+    int i;
+    if (o->var >= 0) {
+        reach_var(aTHX_ r, o->var);
+        if (in_loop && o->private & OPpLVAL_INTRO) r->vars[o->var].in_loop = TRUE;
+    }
+    if (o->type == OP_SORT) for (i = 0; i < o->nmore; i++) reach_var(aTHX_ r, o->more[i]);
+    if (o->data) reach(aTHX_ r, SvRV(o->data));
+    if (o->callee) {
+        CV *cv = isGV_with_GP(o->callee) ? GvCV((GV *)o->callee) : SvTYPE(o->callee) == SVt_PVCV ? (CV *)o->callee : NULL;
+        if (cv && (CvROOT(cv) || CvISXSUB(cv))) reach(aTHX_ r, (SV *)cv);
+        else if (isGV_with_GP(o->callee)) {             /* perl may call an AUTOLOAD for it */
+            bool stub;
+            reach(aTHX_ r, (SV *)sub_in(aTHX_ GvSTASH((GV *)o->callee), newSVpvs_flags("AUTOLOAD", SVs_TEMP), &stub));
+        }
+    }
+    if (o->method || o->type == OP_METHOD) {
+        reach_method(aTHX_ r, newSVpvs_flags("AUTOLOAD", SVs_TEMP));
+        if (o->method) reach_method(aTHX_ r, o->method);
+    }
+    if (o->type == OP_ENTERSUB && o->first) {           /* the text of ->can('name') */
+        for (k = o->first->type == OP_NULL && o->first->was == OP_LIST ? o->first->first : o->first; k && k->sibling; k = k->sibling)
+            if (k->sibling->method && strEQ(SvPV_nolen(k->sibling->method), "can") && k->type == OP_CONST && r->sets[k->constant.set].n == 1)
+                reach_method(aTHX_ r, r->atoms[r->sets[k->constant.set].at[0]].text);
+    }
+    in_loop = in_loop || o->type == OP_LEAVELOOP || o->type == OP_GREPSTART || o->type == OP_MAPSTART || o->type == OP_SORT || o->type == OP_SUBSTCONT;
+    for (k = o->first; k; k = k->sibling) if (k->type == OP_UNSTACK) in_loop = TRUE;
+    for (k = o->first; k; k = k->sibling)
+        if (!(k->type == OP_GV && o->var >= 0)) reach_from(aTHX_ r, k, in_loop);
+}
+
+/* The variables that a sub holds on to. */
+static void
+reach_slots(pTHX_ rhei *r, const sub_t *sub, const CV *cv)
+{
+    SV **pad;
+    int i;
+    if (CvCLONE(cv) || !CvPADLIST(cv) || PadlistMAX(CvPADLIST(cv)) < 1) return;
+    pad = PadARRAY(PadlistARRAY(CvPADLIST(cv))[1]);
+    for (i = 0; i < sub->nslots; i++) {
+        SV *in = pad[sub->slots[2 * i]];
+        var_t *v = &r->vars[sub->slots[2 * i + 1]];
+        if (!in) continue;
+        if (!sub->is_main && !v->is_state && !PadnameOUTER(PadnamelistARRAY(PadlistNAMES(CvPADLIST(cv)))[sub->slots[2 * i]])) {
+            if (has_value(in) && !sub->is_module) give_up(aTHX_ r, "%s, a variable of a sub that a BEGIN block wrote", v->name);
+            continue;
+        }
+        if (CvCLONED(cv)) { reach(aTHX_ r, in); continue; }      /* a closure has its own */
+        if (!v->sv) v->sv = in;
+        if (sub->is_module || has_value(in)) reach(aTHX_ r, in);
+    }
+}
+
+/* What a thing leads to. */
+static void
+reach_through(pTHX_ rhei *r, SV *sv)
+{
+    int i;
+    if (is_tied(sv) || SvTYPE(sv) == SVt_PVLV) { give_up(aTHX_ r, "data that is tied, which was there before the program ran"); return; }
+    switch (SvTYPE(sv)) {
+    case SVt_PVAV:
+        for (i = 0; i <= AvFILLp((AV *)sv); i++) reach(aTHX_ r, AvARRAY((AV *)sv)[i]);
+        return;
+    case SVt_PVHV: {
+        STRLEN at;
+        const HE *he;
+        if (HvHasNAME((HV *)sv)) { give_up(aTHX_ r, "a reference to the names of a package"); return; }
+        for (at = 0; HvARRAY((HV *)sv) && at <= HvMAX((HV *)sv); at++)
+            for (he = HvARRAY((HV *)sv)[at]; he; he = HeNEXT(he)) if (HeVAL(he) != &PL_sv_placeholder) reach(aTHX_ r, HeVAL(he));
+        return;
+    }
+    case SVt_PVOBJ:
+        for (i = 0; i <= ObjectMAXFIELD(sv); i++) reach(aTHX_ r, ObjectFIELDS(sv)[i]);
+        return;
+    case SVt_PVCV: {
+        CV *cv = (CV *)sv;
+        sub_t *sub = sub_of(aTHX_ r, cv);
+        if (CvISXSUB(cv)) {
+            if (CvCONST(cv) && CvXSUBANY(cv).any_ptr) {
+                SV *given = (SV *)CvXSUBANY(cv).any_ptr;
+                if (SvTYPE(given) == SVt_PVAV) reach(aTHX_ r, given);
+                else if (SvROK(given)) reach(aTHX_ r, SvRV(given));
+            }
+            if (CvSTASH(cv) && HvSTASH_IS_CLASS(CvSTASH(cv))) reach_class(aTHX_ r, CvSTASH(cv));
+            return;
+        }
+        if (!CvROOT(cv)) return;
+        if (!sub) {                         /* it was there before Devel::Rhei */
+            const OP *root = CvROOT(cv);
+            sub = TAKE(&r->memory, 1, sub_t);
+            sub->root = root;
+            sub->is_module = TRUE;
+            sub->stash = CvSTASH(cv);
+            sub->name = keep_text(aTHX_ r, newSVpv(CvGV(cv) ? GvNAME(CvGV(cv)) : "__ANON__", 0));
+            sub->full = keep_text(aTHX_ r, newSV(0));
+            if (CvGV(cv)) gv_efullname4(sub->full, CvGV(cv), NULL, TRUE);
+            sub->cannot = keep_text(aTHX_ r, newSVpvs("it was read before Devel::Rhei"));
+            sub->tree = TAKE(&r->memory, 1, op_t);
+            sub->tree->type = OP_LEAVESUB;
+            sub->tree->var = -1;
+        }
+        if (sub->is_module && !sub->reached) add_sub(r, sub);
+        sub->reached = TRUE;
+        if (!sub->cv) sub->cv = cv;
+        reach_slots(aTHX_ r, sub, cv);
+        return;
+    }
+    default:
+        if (SvROK(sv)) reach(aTHX_ r, SvRV(sv));
+    }
+}
+
+/* From the subs of the program: all other subs and data that it can reach. */
+static void
+gather(pTHX_ rhei *r)
+{
+    sub_t *sub;
+    U32 done = 0;
+    int i;
+    r->args = glob_var(aTHX_ r, PL_defgv, '@');
+    r->topic = glob_var(aTHX_ r, PL_defgv, '$');
+    r->argv = glob_var(aTHX_ r, PL_argvgv ? PL_argvgv : gv_fetchpvs("ARGV", GV_ADD, SVt_PVAV), '@');
+    reach_var(aTHX_ r, r->args);
+    reach_var(aTHX_ r, r->topic);
+    reach_var(aTHX_ r, r->argv);
+    for (sub = r->subs; sub && !r->gave_up; sub = sub->next) {
+        if (sub->is_main) reach_slots(aTHX_ r, sub, sub->cv);
+        r->line = sub->line;
+        r->file = sub->file;
+        reach_from(aTHX_ r, sub->tree, !sub->is_main);
+        for (i = 0; i < sub->nslots; i++) r->vars[sub->slots[2 * i + 1]].reached = TRUE;
+        while (done < r->ndata && !r->gave_up) reach_through(aTHX_ r, r->data[done++]);
+    }
+}
+
+/* What stands for a thing in memory. */
+static atom
+atom_of(pTHX_ rhei *r, SV *sv)
+{
+    SV **known = hv_fetch(r->data_at, (const char *)&sv, sizeof(sv), 0);
+    const svtype type = SvTYPE(sv);
+    atom a;
+    if (!known) return ABSENT;
+    if (SvUVX(*known)) return (atom)SvUVX(*known);
+    if (type == SVt_PVCV) {
+        const sub_t *sub = find_sub(r, (CV *)sv);
+        if (!sub) return WORLD;                     /* one that is written in C */
+        a = CvCLONED((CV *)sv) ? atom_by(aTHX_ r, BY_SV, CODE, PTR2UV(sv), (U32)sub->index) : code_of(aTHX_ r, sub);
+    }
+    else a = atom_by(aTHX_ r, BY_SV, type == SVt_PVAV ? ARRAY : type == SVt_PVHV ? HASH : type == SVt_PVOBJ ? FIELDS : isGV_with_GP(sv) || type == SVt_PVIO ? GLOB_ : CELL, PTR2UV(sv), 0);
+    r->atoms[a].taken = TRUE;
+    sv_setuv(*known, a);
+    return a;
+}
+
+/* The value of a scalar that was there. */
 static value_t
 value_before(pTHX_ rhei *r, SV *sv, const char *name)
 {
     value_t v = NOTHING_YET;
     if (!sv || !SvOK(sv)) return of_type(UNDEF);
-    if (SvROK(sv)) { give_up(aTHX_ r, "%s, which had a reference before the program ran", name); return v; }
+    if (is_odd(sv)) return of_type(ANY);
+    if (SvROK(sv)) {
+        const atom a = atom_of(aTHX_ r, SvRV(sv));
+        if (a == ABSENT) give_up(aTHX_ r, "%s, which had a reference before the program ran", name);
+        else v = refs_to(aTHX_ r, just(aTHX_ r, a));
+        return SvWEAKREF(sv) ? with_type(aTHX_ r, v, UNDEF) : v;
+    }
     v = of_type(type_of(aTHX_ sv));
     return v.type & (GLOB | BOOL_ | DUAL) ? v : of_text(aTHX_ r, sv_mortalcopy(sv));
+}
+
+/* The one that stands for all the parts of a big container that are not kept apart. */
+static void
+load_rest(pTHX_ rhei *r, atom rest, SV *sv)
+{
+    SV **known = sv ? hv_fetch(r->data_at, (const char *)&sv, sizeof(sv), 0) : NULL;
+    if (known && !SvUVX(*known)) sv_setuv(*known, rest);
+}
+
+static int
+by_part(const void *a, const void *b)
+{
+    const atom p = ((const part_t *)a)->part, q = ((const part_t *)b)->part;
+    return p < q ? -1 : p > q;
+}
+
+/* The parts of a container, each with the cell of what is there. */
+static const shape *
+shape_before(pTHX_ rhei *r, SV *sv, atom a)
+{
+    const atom rest = atom_by(aTHX_ r, BY_PART, CELL, a, THE_REST);
+    shape *to;
+    SSize_t i;
+    if (SvTYPE(sv) == SVt_PVAV) {
+        const SSize_t n = AvFILLp((AV *)sv) + 1;
+        SV **at = AvARRAY((AV *)sv);
+        to = new_shape(aTHX_ r, (U32)(n > MOST_AT ? MOST_AT : n));
+        for (i = 0; i < n; i++) {
+            if (i >= MOST_AT) load_rest(aTHX_ r, rest, at[i]);
+            else to->at[i].part = (atom)i;
+        }
+        for (i = 0; i < n; i++) {
+            const set_t cells = just(aTHX_ r, at[i] ? atom_of(aTHX_ r, at[i]) : ABSENT);
+            if (i < MOST_AT) to->at[i].cells = cells;
+            else to->rest = both(aTHX_ r, to->rest, without(aTHX_ r, cells, ABSENT));
+        }
+        return to;
+    }
+    if (SvTYPE(sv) == SVt_PVOBJ) {
+        to = new_shape(aTHX_ r, (U32)(ObjectMAXFIELD(sv) + 1));
+        to->n = 0;
+        for (i = 0; i <= ObjectMAXFIELD(sv); i++) if (ObjectFIELDS(sv)[i]) {
+            to->at[to->n].part = field_name(aTHX_ r, (int)i);
+            to->at[to->n++].cells = just(aTHX_ r, atom_of(aTHX_ r, ObjectFIELDS(sv)[i]));
+        }
+        qsort(to->at, to->n, sizeof(part_t), by_part);
+        return to;
+    }
+    {
+        HV *hv = (HV *)sv;
+        const bool is_big = HvUSEDKEYS(hv) > MOST_KEPT;
+        STRLEN at;
+        HE *he;
+        to = new_shape(aTHX_ r, is_big ? 0 : (U32)HvTOTALKEYS(hv));
+        to->n = 0;
+        for (at = 0; HvARRAY(hv) && at <= HvMAX(hv); at++)
+            for (he = HvARRAY(hv)[at]; he; he = HeNEXT(he)) {
+                if (HeVAL(he) == &PL_sv_placeholder) continue;
+                if (is_big) {
+                    load_rest(aTHX_ r, rest, HeVAL(he));
+                    to->rest = both(aTHX_ r, to->rest, without(aTHX_ r, just(aTHX_ r, atom_of(aTHX_ r, HeVAL(he))), ABSENT));
+                }
+                else {
+                    to->at[to->n].part = atom_of_text(aTHX_ r, sv_2mortal(newSVhek(HeKEY_hek(he))));
+                    to->at[to->n++].cells = just(aTHX_ r, atom_of(aTHX_ r, HeVAL(he)));
+                }
+            }
+        qsort(to->at, to->n, sizeof(part_t), by_part);
+        return to;
+    }
+}
+
+/* All that the program can reach, as it is when it starts. */
+static void
+load(pTHX_ rhei *r, state *s)
+{
+    U32 i, last;
+    int k;
+    for (i = 0; i < r->ndata; i++)                      /* first the big ones say what stands for their parts */
+        if (SvTYPE(r->data[i]) == SVt_PVAV || SvTYPE(r->data[i]) == SVt_PVHV) shape_before(aTHX_ r, r->data[i], atom_of(aTHX_ r, r->data[i]));
+    last = r->ndata;
+    for (i = 0; i < last && !r->gave_up; i++) {
+        SV *sv = r->data[i];
+        const atom a = atom_of(aTHX_ r, sv);
+        const leaf *old = find(s->map, a);
+        leaf *l;
+        if (a == WORLD || a == ABSENT) continue;
+        l = new_leaf(aTHX_ r, NULL, a);
+        if (SvTYPE(sv) == SVt_PVAV || SvTYPE(sv) == SVt_PVHV || SvTYPE(sv) == SVt_PVOBJ) l->shape = shape_before(aTHX_ r, sv, a);
+        else if (r->atoms[a].kind == CELL) l->v = SvTYPE(sv) == SVt_REGEXP ? of_type(STR) : value_before(aTHX_ r, sv, "a variable");
+        if (SvTYPE(sv) == SVt_PVCV && CvCLONED((CV *)sv)) {
+            const sub_t *sub = find_sub(r, (CV *)sv);
+            SV **pad = PadARRAY(PadlistARRAY(CvPADLIST((CV *)sv))[1]);
+            for (k = 0; k < sub->nslots; k++)
+                if (pad[sub->slots[2 * k]]) put_name(aTHX_ r, s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->slots[2 * k + 1]), just(aTHX_ r, atom_of(aTHX_ r, pad[sub->slots[2 * k]])));
+        }
+        if (SvOBJECT(sv)) {
+            SV *class = sv_2mortal(newSVhek(HvNAME_HEK(SvSTASH(sv))));
+            if (SvTYPE(sv) != SVt_REGEXP) look_at_class(aTHX_ r, s, class);
+            l->classes = just(aTHX_ r, atom_of_text(aTHX_ r, class));
+        }
+        put(aTHX_ r, s, old ? meet_leaves(aTHX_ r, old, l) : l);
+    }
 }
 
 static void
@@ -8164,15 +8575,27 @@ look_at_vars(pTHX_ rhei *r, state *s)
         var_t *v = &r->vars[i];
         const char *name;
         const char sigil = v->name[0];
-        SV *sv;
+        SV *sv = v->sv, **known;
         leaf *l;
         r->line = v->line;
-        if (!v->gv) continue;
-        name = GvNAME(v->gv);
-        sv = sigil == '@' ? (SV *)GvAV(v->gv) : sigil == '%' ? (SV *)GvHV(v->gv) : GvSV(v->gv);
-        if (sv && SvTYPE(sv) >= SVt_PVMG && SvMAGICAL(sv) && (mg_find(sv, PERL_MAGIC_tiedscalar) || mg_find(sv, PERL_MAGIC_tied)))
-            if (v->gv != PL_envgv && !(sigil == '%' && GvSTASH(v->gv) == PL_defstash && (strEQ(name, "+") || strEQ(name, "-")))) give_up(aTHX_ r, "%s, which is tied", v->name);
-        v->perls = (GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && SvMAGICAL(sv) && v->gv != PL_envgv && !(sigil == '@' && strEQ(name, "ISA")));
+        if (!v->reached || sigil == '&') continue;
+        known = sv ? hv_fetch(r->data_at, (const char *)&sv, sizeof(sv), 0) : NULL;
+        if (v->gv) {
+            name = GvNAME(v->gv);
+            if (sv && is_tied(sv) && v->gv != PL_envgv && !(sigil == '%' && GvSTASH(v->gv) == PL_defstash && (strEQ(name, "+") || strEQ(name, "-")))) give_up(aTHX_ r, "%s, which is tied", v->name);
+            v->perls = (GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && is_odd(sv) && v->gv != PL_envgv);
+            for (k = 0; k < i; k++)
+                if (r->vars[k].gv && r->vars[k].reached && r->vars[k].name[0] == sigil && GvGP(r->vars[k].gv) == GvGP(v->gv)) give_up(aTHX_ r, "%s, which has another name too", v->name);
+        }
+        else if (!known) continue;                  /* a `my` that nothing wrote yet */
+        if (known && !v->perls) {
+            if (!SvUVX(*known)) sv_setuv(*known, v->own);
+            put_name(aTHX_ r, s, v->key, just(aTHX_ r, (atom)SvUVX(*known)));
+            r->atoms[SvUVX(*known)].taken = TRUE;
+            v->is_set = TRUE;
+            if (v->in_loop && !v->gv) r->atoms[SvUVX(*known)].many = TRUE;
+            continue;
+        }
         l = new_leaf(aTHX_ r, NULL, v->own);
         if (v->gv == PL_envgv && sigil == '%') r->env = v->own;
         if (sigil == '$') l->v = of_type(v->perls ? ANY : UNDEF);
@@ -8180,33 +8603,14 @@ look_at_vars(pTHX_ rhei *r, state *s)
         put(aTHX_ r, s, l);
         put_name(aTHX_ r, s, v->key, just(aTHX_ r, v->own));
         if (v->perls) { r->atoms[v->own].many = TRUE; continue; }
-        if (i == r->args) continue;
-        if (sigil == '$' ? GvIMPORTED_SV(v->gv) : sigil == '@' ? GvIMPORTED_AV(v->gv) : GvIMPORTED_HV(v->gv))
-            give_up(aTHX_ r, "%s, which is imported", v->name);
-        for (k = 0; k < i; k++)
-            if (r->vars[k].gv && r->vars[k].name[0] == sigil && (GvGP(r->vars[k].gv) == GvGP(v->gv)
-                || (sv && sv == (sigil == '@' ? (SV *)GvAV(r->vars[k].gv) : sigil == '%' ? (SV *)GvHV(r->vars[k].gv) : GvSV(r->vars[k].gv)))))
-                give_up(aTHX_ r, "%s, which has another name too", v->name);
-        if (sv && SvREADONLY(sv)) give_up(aTHX_ r, "%s, which cannot be written", v->name);
-        if (!sv) sv = NULL;
-        else if (sigil == '$') put_value(aTHX_ r, s, v->own, value_before(aTHX_ r, sv, v->name));
-        else if (sigil == '@') {
-            const SSize_t n = av_count((AV *)sv);
+        if (i == r->args || !sv) continue;
+        if (sigil == '$') put_value(aTHX_ r, s, v->own, value_before(aTHX_ r, sv, v->name));
+        if (v->gv == PL_argvgv && sigil == '@') {
             SSize_t e;
-            for (e = 0; e < n && v->gv != PL_argvgv; e++) {
-                SV **at = av_fetch((AV *)sv, e, 0);
-                push_value(aTHX_ r, s, v->own, value_before(aTHX_ r, at ? *at : NULL, v->name), TRUE);
-            }
-            for (e = 0; e < n && v->gv == PL_argvgv; e++) {      /* a module may have put something there */
+            for (e = 0; e < av_count((AV *)sv); e++) {      /* a module may have put something there */
                 SV **at = av_fetch((AV *)sv, e, 0);
                 push_value(aTHX_ r, s, v->own, at && SvROK(*at) ? of_type(WILD) : value_before(aTHX_ r, at ? *at : NULL, v->name), FALSE);
             }
-        }
-        else if (v->gv != PL_envgv) {
-            HE *he;
-            hv_iterinit((HV *)sv);
-            while ((he = hv_iternext((HV *)sv)))
-                put_pair(aTHX_ r, s, v->own, of_text(aTHX_ r, sv_mortalcopy(hv_iterkeysv(he))), value_before(aTHX_ r, HeVAL(he), v->name), TRUE);
         }
         if (v->gv == PL_argvgv && sigil == '@') push_value(aTHX_ r, s, v->own, of_type(STR), FALSE);
         if (v->gv == PL_envgv && sigil == '%') {
@@ -8214,6 +8618,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
             put_pair(aTHX_ r, s, v->own, of_type(STR), of_type(STR), FALSE);
         }
     }
+    if (!r->gave_up) load(aTHX_ r, s);
 }
 
 /* All that a value ever led to. */
@@ -8279,9 +8684,6 @@ follow(pTHX_ rhei *r)
     sub_t *sub;
     int i, pass;
     leaf *world;
-    r->args = glob_var(aTHX_ r, PL_defgv, '@');
-    r->topic = glob_var(aTHX_ r, PL_defgv, '$');
-    r->argv = glob_var(aTHX_ r, PL_argvgv ? PL_argvgv : gv_fetchpvs("ARGV", GV_ADD, SVt_PVAV), '@');
     Zero(&s, 1, state);
     r->sub_at = TAKE(&r->memory, r->nsubs + 1, sub_t *);
     for (sub = r->subs; sub; sub = sub->next) r->sub_at[sub->index] = sub;
@@ -8291,7 +8693,7 @@ follow(pTHX_ rhei *r)
     put_name(aTHX_ r, &s, MATCHED, just(aTHX_ r, ABSENT));
     look_at_vars(aTHX_ r, &s);
     if (r->gave_up) return;
-    for (i = 0; i < r->nvars; i++) if (r->vars[i].is_state && r->vars[i].name[0] != '&') {
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].is_state && r->vars[i].reached && r->vars[i].name[0] != '&' && !name_now(&s, r->vars[i].key)) {
         r->atoms[r->vars[i].own].taken = TRUE;
         make(aTHX_ r, &s, r->vars[i].own);
         put_name(aTHX_ r, &s, r->vars[i].key, just(aTHX_ r, r->vars[i].own));
@@ -8312,10 +8714,14 @@ follow(pTHX_ rhei *r)
         if (sub->is_main || (!sub->is_inner && (!SvCUR(sub->name) || strEQ(SvPVX(sub->name), "__ANON__")))) continue;
         for (i = 0; i < sub->nsees; i++) {      /* a named sub is made once, with the first of each variable */
             const var_t *v = &r->vars[sub->sees[i]];
-            if (!find(s.map, v->own)) make(aTHX_ r, &s, v->own);
-            r->atoms[v->own].taken = TRUE;
-            put_name(aTHX_ r, &s, v->key, just(aTHX_ r, v->own));
-            put_name(aTHX_ r, &s, atom_by(aTHX_ r, BY_PART, NAME, code_of(aTHX_ r, sub), sub->sees[i]), just(aTHX_ r, v->own));
+            set_t to = name_now(&s, v->key);
+            if (!to) {
+                if (!find(s.map, v->own)) make(aTHX_ r, &s, v->own);
+                to = just(aTHX_ r, v->own);
+            }
+            mark_taken(r, to);
+            put_name(aTHX_ r, &s, v->key, to);
+            put_name(aTHX_ r, &s, atom_by(aTHX_ r, BY_PART, NAME, code_of(aTHX_ r, sub), sub->sees[i]), to);
         }
     }
     do {
@@ -8333,7 +8739,7 @@ follow(pTHX_ rhei *r)
         do {
             r->ever_grew = r->shared_grew = FALSE;
             for (sub = r->subs; sub && !r->gave_up; sub = sub->next)
-                if (!sub->is_main && (pass ? !sub->was_read || sub->is_loose : !sub->is_named)) {
+                if (!sub->is_main && !sub->is_module && (pass ? !sub->was_read || sub->is_loose : !sub->is_named)) {
                     sub->is_loose = TRUE;
                     read_loose(aTHX_ r, sub);
                 }
@@ -8436,12 +8842,13 @@ answer(pTHX_ rhei *r)
     int n = 0;
     ENTER;
     SAVETMPS;
+    if (!r->gave_up) gather(aTHX_ r);
     if (!r->gave_up) follow(aTHX_ r);
     if (r->gave_up)
         PerlIO_printf(Perl_error_log, "%s types not checked: %" SVf ".\n", PL_origfilename, SVfARG(r->gave_up));
     else {
         sub_t *sub;
-        for (sub = r->subs; sub; sub = sub->next) n += answer_for(aTHX_ r, sub->tree);
+        for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module) n += answer_for(aTHX_ r, sub->tree);
         if (!n) PerlIO_printf(Perl_error_log, "%s types OK\n", PL_origfilename);
     }
     n = r->gave_up ? 2 : n ? 1 : 0;
@@ -8472,6 +8879,10 @@ finish(pTHX_ rhei *r)
     Safefree(r->set_index);
     Safefree(r->seen);
     SvREFCNT_dec(r->texts);
+    SvREFCNT_dec(r->others);
+    SvREFCNT_dec(r->data_at);
+    SvREFCNT_dec(r->methods);
+    Safefree(r->data);
     SvREFCNT_dec(r->var_index);
     give_back(&r->scratch);
     for (i = 0; i < r->nvars; i++)
@@ -8503,18 +8914,18 @@ conclude(pTHX)
 }
 
 /* perl calls this for each sub that has compiled and for the main program, but also for a list of constants or the
- * code in a pattern. What a `require` or a string eval compiles is no part of the program. */
+ * code in a pattern. What a `require` or a string eval compiles now is a module. */
 static void
 rhei_peep(pTHX_ OP *start)
 {
     dMY_CXT;
     rhei *r = MY_CXT.program;
-    if (r && !PL_in_eval && PL_compcv && !(PL_parser && PL_parser->error_count)) {
-        if (CvROOT(PL_compcv)) capture(aTHX_ r, PL_compcv, CvROOT(PL_compcv), FALSE);
-        else if (PL_main_root) {
+    if (r && PL_compcv && !(PL_parser && PL_parser->error_count)) {
+        if (CvROOT(PL_compcv)) capture(aTHX_ r, PL_compcv, CvROOT(PL_compcv), FALSE, cBOOL(PL_in_eval));
+        else if (PL_main_root && !PL_in_eval) {
             if (PL_checkav && AvFILLp(PL_checkav) >= 0 && AvARRAY(PL_checkav)[AvFILLp(PL_checkav)] == (SV *)MY_CXT.at_check)
                 SvREFCNT_dec(av_pop(PL_checkav));       /* it would empty $@ */
-            capture(aTHX_ r, PL_compcv, PL_main_root, TRUE);
+            capture(aTHX_ r, PL_compcv, PL_main_root, TRUE, FALSE);
             conclude(aTHX);
         }
     }
@@ -8557,6 +8968,9 @@ import(const char *class, ...)
     r->keep = newAV();
     r->asked = newAV();
     r->texts = newHV();
+    r->others = newHV();
+    r->data_at = newHV();
+    r->methods = newHV();
     r->var_index = newHV();
     for (i = 1; i < items; i++) av_push(r->asked, newSVsv(ST(i)));
     if (CopLINE(PL_curcop)) {       /* it is 0 for -M */
