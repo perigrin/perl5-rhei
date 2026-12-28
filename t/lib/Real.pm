@@ -2,13 +2,17 @@
 # ABOUTME: For t/lib/Run.pm, which holds the types to them. A kind has its wider names after it.
 package Real;
 use v5.44;
-use builtin qw(is_bool created_as_number);
+use builtin qw(blessed reftype is_bool created_as_number);
 no warnings 'experimental::builtin';
 
 sub kind ($value) {
     return 'Undef' if !defined $value;
     return $value ? 'True|Int|Num|Str' : 'False|DualVar' if is_bool($value);
-    return { ARRAY => 'ArrayRef', HASH => 'HashRef', CODE => 'CodeRef' }->{ ref $value } . '|Ref' if ref $value;
+    if ( ref $value ) {
+        my ( $class, $type ) = ( blessed($value), reftype($value) );
+        return ( $type eq 'HASH' ? 'Blessed[Ref[Hash]]|' : $type eq 'ARRAY' ? 'Blessed[Ref[Array]]|' : '' ) . 'Blessed[Ref]|Ref' if defined $class;
+        return ( { ARRAY => 'ArrayRef', HASH => 'HashRef', CODE => 'CodeRef', GLOB => 'GlobRef' }->{$type} // 'ScalarRef' ) . '|Ref';
+    }
     return 'Glob' if ref \$value eq 'GLOB';
     no warnings 'numeric';
     return 'Str' if !created_as_number($value) && 0 + $value ne $value;

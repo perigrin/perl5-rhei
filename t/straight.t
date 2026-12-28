@@ -43,11 +43,11 @@ is_types 'my $x = []; my $y = !$x; my $z = !$y; PROBE($y, $z);', { 2 => 'False, 
 is_types 'my $x = 1; my $y = "$x"; my $z = -$x; PROBE($y);', { 2 => 'Str' }, 'quotes and minus';
 
 # An op without a rule may write, jump or make an alias, so there are no types at all.
-gives_up "my \$x = 1; PROBE(\$x);\nmy \$r = \\\$x;", 'no rule for srefgen at FILE line 3', 'an op without a rule';
+gives_up "my \$x = 1; PROBE(\$x);\nmy \$r = pack 'N', \$x;", 'no rule for pack at FILE line 3', 'an op without a rule';
 gives_up "my \$x = 1;\nBEGIN { \$x = [] }\nPROBE(\$x);", 'a BEGIN block at FILE line 3', 'a BEGIN block that is no use line';
 gives_up "my \$x = 1;\nINIT { \$x = [] }\nPROBE(\$x);", 'an INIT block at FILE line 3', 'an INIT block';
 gives_up "PROBE(1);\nsub f { goto &g }", 'no rule for goto at FILE line 3', 'a sub that nothing calls';
-gives_up "use feature 'state';\nstate \$x = 1; PROBE(\$x);", '.*at FILE line 3', 'a state variable';
+is_types 'state $x = 1; PROBE($x);', { 2 => 'Int' }, 'a state variable';
 gives_up "use constant LIST => [];\nmy \$x = LIST; PROBE(\$x);", 'a constant that is a reference at FILE line 3', 'a constant that is a reference';
 gives_up "PROBE(1);\nformat STDOUT =\n.\n", '.*at FILE line \d+', 'a format';
 gives_up "my \$x = 1; my \$y =\n" . '-(' x 3000 . '$x' . ')' x 3000 . ";\n", 'it is nested too deeply at FILE line \d+', 'a program too deep to follow';

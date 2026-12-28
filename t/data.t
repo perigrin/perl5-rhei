@@ -87,7 +87,7 @@ is_types <<~'P', { 3 => 'Int, Str', 5 => 'ArrayRef, Int', 7 => 'Str, Int' }, 'pu
     my $last = pop @a;
     PROBE($a[1], $last);
     P
-is_types <<~'P', { 4 => 'Int | Undef', 5 => 'Int' }, 'push in a loop';
+is_types <<~'P', { 4 => 'Int', 5 => 'Int' }, 'push in a loop';
     my @a;
     push @a, $_ for 1 .. 3;
     PROBE($a[0]);

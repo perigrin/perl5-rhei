@@ -54,7 +54,7 @@ is_types 'my ($a, $b, $c, $d, $e, $f, $g, $h, $i, $j) = (1, 1, 1, 1, 1, 1, 1, 1,
 
 is_types 'sub f { my $x = shift; PROBE($x) } f(1);', { 2 => 'Int' }, 'a sub that reads its arguments';
 gives_up "use List::Util 'max';\nmy \$x = max(1, 2);", 'a call of List::Util::max, .* at FILE line 3', 'a sub of a module';
-gives_up "my \$f = sub { 1 };\n\$f->();", 'a call of .* at FILE line 3', 'a call through a variable';
+is_types 'my $f = sub { 1 }; PROBE($f->());', { 2 => 'Int' }, 'a call through a variable';
 gives_up "nope();", 'a call of main::nope, .* at FILE line 2', 'a sub that is not there';
 gives_up "our \$g = 1; local \$g = 2 if \@ARGV;", '.*local.* at FILE line \d+', 'a local that may not happen';
 gives_up "local \$, = 1;", 'local \$, at FILE line 2', 'local of a variable of perl';
