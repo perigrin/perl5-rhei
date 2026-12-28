@@ -201,6 +201,7 @@ is_types <<~'P', { 2 => 'Undef', 5 => 'Undef, Undef' }, 'a call makes the elemen
     PROBE(@k, @l);
     P
 is_types 'PROBE(ref(undef) && 7);', { 2 => 'False' }, 'what ref gives for no reference';
+is_types 'my @a; $a[2] = 1; PROBE(exists($a[1]), exists($a[2]), exists($a[3]));', { 2 => 'False | True, True, False' }, 'a gap is no element';
 
 # findings
 sub said ($code) { return ( run_perl( $code, '-c', '-MDevel::Rhei' ) )[1] }

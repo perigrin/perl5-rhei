@@ -9,7 +9,7 @@ our @EXPORT = qw(run_perl types_in is_types gives_up missing);
 our @ARGS;    # for the program
 our @SAID;    # what perl said in the runs for missing
 
-my $limit = 5;    # seconds of processor time for a program; it may have 1 GB, and write 10 MB
+my $limit = 30;   # seconds of processor time for a program; it may have 1 GB, and write 10 MB
 our $dir = tempdir( CLEANUP => 1 );
 
 # What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.

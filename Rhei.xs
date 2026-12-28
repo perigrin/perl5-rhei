@@ -3636,6 +3636,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         *if_yes = value(aTHX_ r, TRUE_);
         *if_no = value(aTHX_ r, FALSE_);
         if (s->dead || !is.last) { s->dead = (*no)->dead = TRUE; return; }
+        if (k->was == OP_AELEM && contents(aTHX_ r, s, without(aTHX_ r, is.last->e.cells, ABSENT)).type & UNDEF) return;    /* it may be a gap */
         if (!has_atom(r, is.last->e.cells, ABSENT) && !has_atom(r, is.last->e.cells, WORLD)) (*no)->dead = TRUE;
         if (!without(aTHX_ r, is.last->e.cells, ABSENT)) s->dead = TRUE;
         else if (is.last->holder && !r->atoms[is.last->holder].many) {
