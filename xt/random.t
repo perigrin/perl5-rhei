@@ -171,6 +171,46 @@ sub ref_statement () {
     return 'PROBE($ra, $rh, $rs, $rf, $$rs, $ra->[0], $rh->{a}, ' . pick( '@$ra', '%$rh', '\\(' . items() . ')' ) . ");\n";
 }
 
+# A pattern, whose groups may take part or not. $re has one too, and may be a string.
+sub pattern () {
+    return pick(
+        'w', '(w)', '(\w)(\d)?', '(?:(w)|(\d+))', '^(.*?)(\d*)$', '(?<a>\w)(?<b>x)?', '$re', '$re', '$re(\d)?', '(?x: ( w ) )', '[(](a)|(.)', '(a)?|b', '',
+        '(\d+)', '((.)|x)+', '(?=(\w))', '(?!(\w))\d', '(?|(w)|(\d))', '\((.)', '(.)*', '(.){0,2}', '(?<a>\d)|(?<a>\w)', '(?:(\w)w?)+(\d)*', '([])(])?',
+    );
+}
+
+my @CAPTURES = qw($1 $1 $2 $& $+ $+{a} $+{b} $-[0] $+[1] ${^CAPTURE}[0]);
+
+sub pattern_expr ($l) {
+    my $way = int rand 9;
+    return pick(@CAPTURES) if $way < 4;
+    return '(' . place() . ' =~ m{' . pattern() . '}' . pick( '', '', 'g' ) . ')' if $way < 6;
+    return '(' . place() . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', '$&$&' ) . '}' . pick( 'r', 'gr' ) . ')' if $way == 6;
+    return pick( '(' . place() . ' =~ tr/a-w0-9/b-x1-9/r)', '(ref $re)', '"$re"', '(' . pick(@VARS) . ' =~ tr/a-z//)', 'pos(' . pick(@VARS) . ')', '(exists $+{a})', 'join("", %+)' ) if $way == 7;
+    return '((() = ' . place() . ' =~ m{' . pattern() . '}g)[0])';
+}
+
+sub pattern_statement () {
+    my $way  = int rand 14;
+    my $seen = 'PROBE(' . join( ', ', @CAPTURES, 'scalar(@{^CAPTURE})' ) . ");\n";
+    my $of   = place() . ' =~ m{' . pattern() . '}';
+    return $of . pick( '', 'g', 'i' ) . ";\n$seen" if $way == 0;
+    return "if ($of) {\n$seen" . statement() . "} else {\n$seen" . statement() . "}\n" if $way < 4;
+    my ( $x, $y ) = ( pick(@VARS), pick(@VARS) );
+    return "($x, $y) = $of" . pick( '', '', 'g' ) . pick( '', ' or die "x\n"' ) . ";\nPROBE($x, $y, \$1);\n" if $way == 4;
+    return "if (($x, $y) = $of) {\nPROBE($x, $y);\n$seen} else {\nPROBE($x, $y);\n$seen}\n" if $way == 5;
+    return pick( '', pick(@VARS) . ' = ' ) . pick( @VARS, part() ) . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', $y ) . '}' . pick( '', 'g', 'r' ) . ";\n$seen" if $way < 8;
+    return pick(@VARS) . ' =~ s{' . pattern() . '}{' . expr(1) . '}' . pick( 'e', 'ge' ) . ";\n$seen" if $way == 8;
+    return pick(@VARS) . ' =~ tr/' . pick( 'a-w0-9/b-x1-9/', 'a-z//', 'a-z//d' ) . ";\n" if $way == 9;
+    return pick( '@l1', '@k1', '@$ra', "($x, $y)", $x ) . ' = split ' . pick( 'm{' . pattern() . '}', 'q( )', '$re' ) . ', ' . place() . pick( '', ', 2' ) . ";\nPROBE(\$l1[0], \$k1[1], $x, $y);\n" if $way == 10;
+    return '$re = ' . pick( 'qr{' . pattern() . '}', 'qr{' . pattern() . '}i', '"(\\\\d)|w"' ) . ";\n" if $way == 11;
+    if ( $way == 12 ) {
+        local $in_loop = $in_loop + 1;
+        return "L$in_loop: while ($of" . 'g) ' . block('last if $turns++ > 60;') . "\n";
+    }
+    return pick(@VARS) . ' = ' . call_to( $main . 'f' . pick( 1, 2, 3 ) ) =~ s/\((?=[^()]*\)$)/(\$1, /r . ";\n$seen";
+}
+
 sub data_expr ($l) {
     return object_expr($l) if rand() < .25;
     return ref_expr($l) if rand() < .35;
@@ -221,7 +261,7 @@ sub checked () {
     my ( $l, $r ) = map { rand() < .7 ? place() : constant() } 1, 2;
     my $first = rand() < .5 ? "$l = " . pick( 'undef', '"w"', constant() ) . ";\n" : '';
     $first = '' if $l !~ /^\$/;
-    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)" ) . ";\n";
+    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)", "$l =~ m{w}", "\$b1 = ($l =~ m{w})", "($l =~ s{w}{b}r)" ) . ";\n";
 }
 
 sub expr ( $left = 2 ) {
@@ -229,6 +269,7 @@ sub expr ( $left = 2 ) {
     return rand() < .6 ? pick(@VARS) : constant() if $left <= 0 || $nest > 5;
     my $l = $left - 1;
     return data_expr($l) if rand() < .35;
+    return pattern_expr($l) if rand() < .1;
     my $way = int rand 26;
     return pick( @VARS, @VARS, '$c1', '$d1' ) if $way < 6;
     return constant()  if $way < 9;
@@ -261,6 +302,7 @@ sub block ( $new = '' ) {
 sub statement () {
     return checked()        if rand() < .1;
     return data_statement() if rand() < ( $depth > 3 ? 0 : .4 );
+    return pattern_statement() if rand() < ( $depth > 3 ? 0 : .2 );
     my $way = int rand( $depth > 3 ? 8 : 25 );
     my $guard = sub { 'last if $turns++ > 60;' };
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
@@ -299,7 +341,7 @@ sub statement () {
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
     my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
-    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$o; our \$p; my \$q;};
+    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$re = qr{(\\w)}; my \$o; our \$p; my \$q;};
     $code .= classes();
     $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
     $code .= statement() for 1 .. 4;

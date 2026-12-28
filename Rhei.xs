@@ -3894,7 +3894,7 @@ whole(pTHX_ rhei *r, state *s, op_t *o)
 {
     const int want = want_of(r, o);
     items is;
-    if (match_holder(r, o) && !(o->flags & (OPf_REF | OPf_MOD))) return match_parts(aTHX_ r, match_holder(r, o), want);
+    if (match_holder(r, o) && !(o->flags & OPf_REF)) return match_parts(aTHX_ r, match_holder(r, o), want);
     is = holders(aTHX_ r, s, o);
     if (s->dead || r->gave_up || !is.first) return NOTHING;
     if (o->flags & OPf_REF) return is;
