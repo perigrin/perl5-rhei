@@ -189,6 +189,7 @@ typedef struct op_t {
     value_t constant;
     const pattern *pat;             /* of a match, a substitution, a qr and a split */
     set_t matched;                  /* the patterns that it may have matched */
+    bool differs;                   /* it says one thing or another */
     bool has_match;                 /* there is a match in it, but not in a sub that it makes or calls */
     bool is_ref;                    /* and that is a reference to it */
     U32 count;                      /* and to a list of so many */
@@ -4762,7 +4763,10 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
     case OP_ISA: {
         const op_t *class = o->first ? o->first->sibling : NULL;
         set_t texts;
+        const sub_t *sub;
         if (!class || class->type != OP_CONST || !known_texts(aTHX_ r, class->constant, &texts) || r->sets[texts].n != 1) break;
+        for (sub = r->subs; sub && strNE(SvPV_nolen(sub->name), "isa"); sub = sub->next) NOOP;
+        if (sub) break;
         is = op(aTHX_ r, s, o->first);
         v = scalar_of(aTHX_ r, s, is);
         if (!is.last) break;
@@ -5706,7 +5710,8 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     for (of = sub->run; of && of->want != want; of = of->up) NOOP;
     r->share = FALSE;
     if (!of && !sub->is_main && !is_shared) sub->times++;
-    r->caller = (op_t *)o;
+    if (o->line) r->caller = (op_t *)o;         /* (else perl made it itself, for a call that has a line) */
+    else if (!caller) r->caller = (op_t *)o;
     if (of || is_shared) {            /* it is read for other calls too */
         r->caller->fine = TRUE;
         r->caller = NULL;
@@ -5758,7 +5763,7 @@ made_here(pTHX_ rhei *r, state *s, atom new, bool again)
     const sub_t *sub = r->sub_at[r->atoms[new].b];
     int i;
     r->atoms[new].taken = TRUE;
-    if (!again) make(aTHX_ r, s, new);
+    if (!again && (sub->nsees || !find(s->map, new))) make(aTHX_ r, s, new);        /* (one that captures nothing is made once) */
     for (i = 0; i < sub->nsees; i++) {
         const set_t cells = lead(aTHX_ r, s, sub->sees[i]);
         const atom name = atom_by(aTHX_ r, BY_PART, NAME, new, sub->sees[i]);
@@ -5841,13 +5846,20 @@ call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
 }
 
 /* The call has the wrong arguments, always so far. */
+/* What perl says in a line. One that says one thing or another is not certain. */
+static void
+complain(pTHX_ rhei *r, op_t *o, SV *text)
+{
+    if (o->says && strNE(o->says, SvPV_nolen(text))) o->differs = TRUE;
+    else if (!o->says) o->says = SvPV_nolen(keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(text)));
+}
+
 static void
 wrong_call(pTHX_ rhei *r, state *s, SV *why)
 {
-    if (why && r->caller && !r->caller->says) {
-        av_push(r->keep, SvREFCNT_inc_simple_NN(why));
-        r->caller->says = SvPV_nolen(why);
-        r->caller->says_line = r->caller->cop_line;
+    if (why && r->caller) {
+        if (!r->caller->says) r->caller->says_line = r->caller->cop_line;
+        complain(aTHX_ r, r->caller, why);
     }
     may_die(aTHX_ r, s);
     s->dead = TRUE;
@@ -6089,9 +6101,10 @@ call(pTHX_ rhei *r, state *s, op_t *o)
 
 #define MOST_KIN  64
 #define MOST_WAYS 64
-typedef struct { HV *at[MOST_KIN]; int n; bool sure; } kin;                 /* a class and those before it, as perl goes through them */
+typedef struct { HV *at[MOST_KIN]; int n; bool sure, lacks; } kin;          /* lacks: one has no package */
+                 /* a class and those before it, as perl goes through them */
 typedef struct { const CV *cv; SV *as; } way_in;                            /* as: the name for $AUTOLOAD, or NULL */
-typedef struct { way_in at[MOST_WAYS]; int n; bool misses; } ways_in;
+typedef struct { way_in at[MOST_WAYS]; int n; bool misses; HV *stub; } ways_in;     /* stub: the class where it is only declared */
 typedef struct { set_t names; bool any, plain; } blessing;                  /* any: some class that is not known. plain: or no object */
 
 static blessing
@@ -6131,6 +6144,7 @@ add_kin(pTHX_ rhei *r, state *s, SV *name, kin *k)
     list_t *l;
     U32 i;
     int j, var;
+    if (!stash) k->lacks = TRUE;
     if (!stash || r->gave_up) return;
     for (j = 0; j < k->n; j++) if (k->at[j] == stash) return;
     if (k->n == MOST_KIN) { give_up(aTHX_ r, "a class with too many parents"); return; }
@@ -6145,6 +6159,7 @@ add_kin(pTHX_ rhei *r, state *s, SV *name, kin *k)
             for (i = 0; i < av_count(all) && k->n < MOST_KIN; i++) {
                 HV *one = gv_stashsv(AvARRAY(all)[i], 0);
                 if (one) k->at[k->n++] = one;
+                else k->lacks = TRUE;
             }
             return;
         }
@@ -6177,6 +6192,7 @@ kin_of(pTHX_ rhei *r, state *s, SV *name)
     kin k;
     k.n = 0;
     k.sure = TRUE;
+    k.lacks = FALSE;
     add_kin(aTHX_ r, s, name, &k);
     return k;
 }
@@ -6220,9 +6236,10 @@ find_method(pTHX_ rhei *r, state *s, SV *class, SV *name, bool is_super, bool ma
         SV *what = turn ? newSVpvs_flags("AUTOLOAD", SVs_TEMP) : name;
         for (i = is_super ? 1 : 0; i < k.n; i++) {
             const CV *cv = sub_in(aTHX_ k.at[i], what, &stub);
+            if (stub) w->stub = k.at[i];
             if (stub && k.sure) break;
             if (!cv) continue;
-            add_way(aTHX_ r, w, cv, turn ? sv_2mortal(Perl_newSVpvf(aTHX_ "%" SVf "::%" SVf, SVfARG(class), SVfARG(name))) : NULL);
+            add_way(aTHX_ r, w, cv, turn ? sv_2mortal(Perl_newSVpvf(aTHX_ "%" SVf "::%s%" SVf, SVfARG(class), is_super ? "SUPER::" : "", SVfARG(name))) : NULL);
             if (k.sure) return;
         }
     }
@@ -6259,9 +6276,9 @@ derives(pTHX_ rhei *r, state *s, SV *class, SV *from)
     const kin k = kin_of(aTHX_ r, s, class);
     HV *stash = gv_stashsv(from, 0);
     int i;
-    if (sv_eq(class, from)) return 1;
+    if (sv_eq(class, from) || strEQ(SvPV_nolen(from), "UNIVERSAL")) return 1;
     for (i = 0; stash && i < k.n; i++) if (k.at[i] == stash) return k.sure ? 1 : 3;
-    return 2;
+    return k.lacks && !stash ? 3 : 2;
 }
 
 /* What a test of the class says of a reference, as with derives. */
@@ -6275,7 +6292,7 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
     int says = 0, is_kind = 0;
     U32 i;
     atom c;
-    if (how == IS_NAMED || how == IS_KIND) {
+    if (how == IS_NAMED || how == IS_KIND || how == IS_A) {
         if (kind >= ARRAY && kind <= CODE) is_kind = strEQ(SvPV_nolen(text), KINDS[kind]) ? 1 : 2;
         else if (from_qr(r, a)) is_kind = strEQ(SvPV_nolen(text), "REGEXP") ? 1 : 2;
         else is_kind = strEQ(SvPV_nolen(text), "ARRAY") || strEQ(SvPV_nolen(text), "HASH") || strEQ(SvPV_nolen(text), "CODE") ? 2 : 3;
@@ -6285,13 +6302,14 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
         if (c == WORLD) says |= how == IS_OBJECT ? 1 : 3;
         else if (c == ABSENT) says |= how == IS_REF ? 1 : how == IS_NAMED ? is_kind : 2;
         else if (how == IS_OBJECT) says |= 1;
-        else if (how == IS_A) says |= derives(aTHX_ r, s, r->atoms[c].text, text);
+        else if (how == IS_A) says |= is_kind == 1 ? 1 : (is_kind & 1) | derives(aTHX_ r, s, r->atoms[c].text, text);
         else if (how == CAN) {
             ways_in w;
             w.n = 0;
+            w.stub = NULL;
             w.misses = FALSE;
             find_method(aTHX_ r, s, r->atoms[c].text, text, FALSE, FALSE, &w);
-            says |= (w.n ? 1 : 0) | (w.misses ? 2 : 0);
+            says |= (w.n || w.stub ? 1 : 0) | (w.misses ? 2 : 0);
         }
         else if (how == IS_NAMED) says |= sv_eq(r->atoms[c].text, text) ? 1 : 2;
         else says |= strEQ(SvPV_nolen(r->atoms[c].text), "0") ? 2 : 1;
@@ -6341,12 +6359,14 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name)
     int i;
     bool changes = !name;
     w.n = 0;
+    w.stub = NULL;
     if (stash && Gv_AMG(stash)) { give_up(aTHX_ r, "an object of %s, which overloads operators", SvPV_nolen(name)); return; }
     for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) changes = TRUE;
     if (changes) {
         ways_in all;
         bool stub;
         all.n = 0;
+        all.stub = NULL;
         add_named(aTHX_ r, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &all, 0);
         for (i = 0; i < all.n; i++)
             if (find_sub(r, all.at[i].cv) && !sub_in(aTHX_ CvSTASH(all.at[i].cv), newSVpvs_flags("DESTROY", SVs_TEMP), &stub)) {
@@ -6383,6 +6403,17 @@ bless_all(pTHX_ rhei *r, state *s, set_t things, set_t classes)
 
 static value_t value_before(pTHX_ rhei *r, SV *sv, const char *name);
 
+/* The name that perl gives a class: without main:: before it. */
+static SV *
+class_name(pTHX_ SV *name)
+{
+    HV *stash = gv_stashsv(name, 0);
+    const char *at = SvPV_nolen(name);
+    if (stash && HvNAME(stash)) return sv_2mortal(newSVhek(HvNAME_HEK(stash)));
+    while (strnEQ(at, "main::", 6) || strnEQ(at, "::", 2)) at += *at == 'm' ? 6 : 2;
+    return at == SvPV_nolen(name) ? name : newSVpvn_flags(at, strlen(at), SVs_TEMP | SvUTF8(name));
+}
+
 static items
 bless_rule(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -6397,12 +6428,17 @@ bless_rule(pTHX_ rhei *r, state *s, op_t *o)
     if (s->dead) return NOTHING;
     if (of->sibling) {
         class = scalar_of(aTHX_ r, s, is[1]);
-        takes(of->sibling, o, look(r, s, class) & ~(type_t)UNDEFS, WILD | KNOWN, 0);
+        takes(of->sibling, o, look(r, s, class), WILD | KNOWN | UNDEFS, 0);
         class = limit(aTHX_ r, class, ~(type_t)REFS);
         if (!class.type) { may_die(aTHX_ r, s); s->dead = TRUE; return NOTHING; }
         if (!known_texts(aTHX_ r, class, &classes)) classes = both(aTHX_ r, texts_only(aTHX_ r, class.set, TRUE), just(aTHX_ r, WORLD));
         {
             const atom none = atom_of_text(aTHX_ r, sv_2mortal(newSVpvs("")));
+            set_t named = 0;
+            U32 i;
+            atom c;
+            EACH(r, classes, i, c) named = both(aTHX_ r, named, just(aTHX_ r, c == WORLD || c == none ? c : atom_of_text(aTHX_ r, class_name(aTHX_ r->atoms[c].text))));
+            classes = named;
             if (has_atom(r, classes, none)) classes = both(aTHX_ r, without(aTHX_ r, classes, none), just(aTHX_ r, atom_of_text(aTHX_ r, sv_2mortal(newSVpvs("main")))));
         }
     }
@@ -6467,7 +6503,16 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
     self = instances(aTHX_ r, s, v, stash);
     if (r->gave_up) return NOTHING;
     if (!self) {
-        wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Cannot invoke method \"%" SVf "\" on a non-instance", SVfARG(r->here->name))));
+        U32 k, j;
+        atom a, c;
+        bool other = v.type & ~(type_t)REF_ || !v.set;
+        if (r->caller) EACH(r, v.set, k, a) {           /* an object of another class, for which perl has other words */
+            const leaf *l = r->atoms[a].kind == FIELDS ? find(s->map, a) : NULL;
+            if (!l || !l->classes) other = TRUE;
+            else EACH(r, l->classes, j, c) if (c == WORLD || c == ABSENT) other = TRUE;
+            else complain(aTHX_ r, r->caller, sv_2mortal(Perl_newSVpvf(aTHX_ "Cannot invoke a method of \"%s\" on an instance of \"%" SVf "\"", HvNAME(stash), SVfARG(r->atoms[c].text))));
+        }
+        wrong_call(aTHX_ r, s, !other ? NULL : sv_2mortal(Perl_newSVpvf(aTHX_ "Cannot invoke method \"%" SVf "\" on a non-instance", SVfARG(r->here->name))));
         return NOTHING;
     }
     if (r->caller) r->caller->fine = TRUE;
@@ -6588,7 +6633,7 @@ construct(pTHX_ rhei *r, state *s, op_t *o, HV *stash, items args)
     look_at_class(aTHX_ r, s, name);
     if (r->gave_up) return NOTHING;
     l = list_from(aTHX_ r, l, 1);
-    if (l->parity == 2 && l->always) o->says = SvPVX(keep_text(aTHX_ r, Perl_newSVpvf(aTHX_ "Odd number of arguments passed to \"%" SVf "\" constructor", SVfARG(name))));
+    if (l->parity == 2 && l->always) complain(aTHX_ r, o, sv_2mortal(Perl_newSVpvf(aTHX_ "Odd number of arguments passed to \"%" SVf "\" constructor", SVfARG(name))));
     given[0] = a_list(aTHX_ r, l);
     HOLD(r, p, given, 1);
     params = make(aTHX_ r, s, at_op(aTHX_ r, o, HASH, 20));
@@ -6618,10 +6663,14 @@ construct(pTHX_ rhei *r, state *s, op_t *o, HV *stash, items args)
     {
         const shape *h = parts(s, params);
         SV *left = sv_newmortal();
+        int n = 0;
         sv_setpvs(left, "");
-        for (i = 0; i < h->n; i++) if (!has_atom(r, h->at[i].cells, ABSENT)) Perl_sv_catpvf(aTHX_ left, "%s%" SVf, SvCUR(left) ? ", " : "", SVfARG(r->atoms[h->at[i].part].text));
+        for (i = 0; i < h->n; i++) if (!has_atom(r, h->at[i].cells, ABSENT)) {
+            Perl_sv_catpvf(aTHX_ left, "%s%" SVf, n++ ? ", " : "", SVfARG(r->atoms[h->at[i].part].text));
+        }
         if (SvCUR(left)) {
-            o->says = SvPVX(keep_text(aTHX_ r, Perl_newSVpvf(aTHX_ "Unrecognized parameters for \"%" SVf "\" constructor: %" SVf, SVfARG(name), SVfARG(left))));
+            complain(aTHX_ r, o, sv_2mortal(Perl_newSVpvf(aTHX_ "Unrecognized parameters for \"%" SVf "\" constructor: %" SVf, SVfARG(name), SVfARG(left))));
+            if (n > 1) o->differs = TRUE;                  /* perl gives them in any order */
             s->dead = TRUE;
             return NOTHING;
         }
@@ -6642,7 +6691,7 @@ methods_of_all(pTHX_ rhei *r, state *s, set_t things)
         const set_t classes = l ? l->classes : 0;
         EACH(r, classes, k, c) {
             const sub_t *sub;
-            const kin all = c == ABSENT || c == WORLD ? (kin){ { NULL }, 0, FALSE } : kin_of(aTHX_ r, s, r->atoms[c].text);
+            const kin all = c == ABSENT || c == WORLD ? (kin){ { NULL }, 0, FALSE, FALSE } : kin_of(aTHX_ r, s, r->atoms[c].text);
             for (sub = r->subs; sub; sub = sub->next) {
                 bool is_in = c == WORLD;
                 int n;
@@ -6662,7 +6711,10 @@ set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as)
     SV **gv = hv_fetchs(GvSTASH(CvGV(cv)), "AUTOLOAD", 0);
     int i;
     if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++)
-        if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '$') write_cells(aTHX_ r, s, lead(aTHX_ r, s, i), of_text(aTHX_ r, as));
+        if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '$') {
+            const set_t cells = lead(aTHX_ r, s, i);
+            write_cells(aTHX_ r, s, cells, as ? of_text(aTHX_ r, as) : with_type(aTHX_ r, contents(aTHX_ r, s, cells), STR));     /* (or it was called by its name) */
+        }
 }
 
 /* The methods that UNIVERSAL has, and what else is written in C. NULL: there is no rule. */
@@ -6700,21 +6752,31 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
             int i;
             U32 k, n;
             atom c, t;
+            bool any;
             w.n = 0;
+            w.stub = NULL;
             w.misses = b.plain || of.type & UNDEFS;
-            if (b.any || of.type & (WILD | KNOWN | GLOB | DUAL) || !known_texts(aTHX_ r, which, &texts)) { *gave = value(aTHX_ r, ANY); return TRUE; }
+            if (!known_texts(aTHX_ r, which, &texts)) { give_up(aTHX_ r, "a name that is made at run time"); return TRUE; }
+            any = b.any || of.type & (WILD | KNOWN | GLOB | DUAL);
             if (of.type & TEXTS) {
                 set_t named;
-                if (!known_texts(aTHX_ r, limit(aTHX_ r, of, TEXTS), &named)) { *gave = value(aTHX_ r, ANY); return TRUE; }
-                classes = both(aTHX_ r, classes, named);
+                if (!known_texts(aTHX_ r, limit(aTHX_ r, of, TEXTS), &named)) any = TRUE;
+                else classes = both(aTHX_ r, classes, named);
             }
+            if (any) EACH(r, texts, n, t) add_named(aTHX_ r, PL_defstash, r->atoms[t].text, &w, 0);
             EACH(r, classes, k, c) EACH(r, texts, n, t) find_method(aTHX_ r, s, r->atoms[c].text, r->atoms[t].text, FALSE, FALSE, &w);
+            if (w.stub) {                               /* a call of it dies, or perl calls an AUTOLOAD */
+                const sub_t *sub;
+                for (sub = r->subs; sub; sub = sub->next) if (strEQ(SvPV_nolen(sub->name), "AUTOLOAD")) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
+                any = TRUE;
+            }
             for (i = 0; i < w.n; i++) {
                 const sub_t *sub = find_sub(r, w.at[i].cv);
+                if (!sub && any) continue;
                 if (!sub) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
                 codes = both(aTHX_ r, codes, just(aTHX_ r, code_of(aTHX_ r, sub)));
             }
-            *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), w.misses ? UNDEF : NONE));
+            *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), any ? ANY : w.misses ? UNDEF : NONE));
             return TRUE;
         }
     }
@@ -6775,6 +6837,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     o->method = names && r->sets[names].n == 1 && (!o->method || o->method == r->atoms[r->sets[names].at[0]].text) ? r->atoms[r->sets[names].at[0]].text : newSVpvs_flags("", SVs_TEMP);
     if (!SvCUR(o->method)) o->method = keep_text(aTHX_ r, newSVpvs(""));
     w.n = 0;
+    w.stub = NULL;
     w.misses = FALSE;
     v = scalar_of(aTHX_ r, s, each[of == first ? 0 : 1]);
     if (names) {
@@ -6816,8 +6879,10 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                 }
                 if (io && isGV_with_GP(io) && GvIOp(io)) { outside = TRUE; continue; }
                 w.misses = FALSE;
+                w.stub = NULL;
                 find_method(aTHX_ r, s, class, name, FALSE, TRUE, &w);
-                if (w.misses) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Can't locate object method \"%" SVf "\" via package \"%" SVf "\"", SVfARG(name), SVfARG(class)));
+                if (w.misses && w.stub) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%" SVf " called", HvNAME(w.stub), SVfARG(name)));
+                else if (w.misses) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Can't locate object method \"%" SVf "\" via package \"%" SVf "\"", SVfARG(name), SVfARG(class)));
                 w.misses |= missed;
             }
             if (any) {
@@ -6855,7 +6920,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         const sub_t *sub = j < w.n ? find_sub(r, w.at[j].cv) : NULL;
         if (j == w.n) got = unseen(aTHX_ r, way, args, o, want);
         else if (sub) {
-            if (w.at[j].as) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
+            if (w.at[j].as || (any && strEQ(GvNAME(CvGV(w.at[j].cv)), "AUTOLOAD"))) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
             r->share = any;
             got = call_sub(aTHX_ r, way, code_of(aTHX_ r, sub), &args, o, want);
         }
@@ -7830,9 +7895,12 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (t & ~(type_t)KNOWN || (o->type == OP_BLESSED && t & PLAIN)) gives = with_type(aTHX_ r, gives, UNDEF);
         return result(aTHX_ r, s, o, gives);
     }
-    case OP_ISA:
+    case OP_ISA: {
+        const sub_t *sub;
+        for (sub = r->subs; sub; sub = sub->next) if (strEQ(SvPV_nolen(sub->name), "isa")) { give_up(aTHX_ r, "isa, where a class has an isa method of its own"); return NOTHING; }
         all_of(aTHX_ r, s, k);
         return s->dead ? NOTHING : value(aTHX_ r, BOOL_);
+    }
     case OP_BLESS:
         return bless_rule(aTHX_ r, s, o);
     case OP_METHSTART:
@@ -8303,7 +8371,8 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
     }
     if (taker == OP_EXISTS && k->taker->first && k->taker->first->type == OP_RV2CV && t & KNOWN) kind = "a subroutine";
     if (taker == OP_BLESS) sv_setpvs(what, "");
-    if (taker == OP_BLESS && k->sibling) sv_setpvs(what, "Can't bless non-reference value");
+    if (taker == OP_BLESS && !k->sibling && k->bad & WILD && t & UNDEFS) sv_setpvf(what, "Use of uninitialized value%s%s in %s", space, name, desc);
+    else if (taker == OP_BLESS && k->sibling) sv_setpvs(what, "Can't bless non-reference value");
     else if (taker == OP_BLESS) sv_setpvf(what, k->bad & WILD ? "Attempt to bless into a reference" : "Can't bless non-reference value");
     else if (taker == OP_ENTERSUB && k->taker->method && k->bad == (UNDEFS | PLAIN))
         sv_setpvf(what, "Can't call method%s%s%s on %s", SvCUR(k->taker->method) ? " \"" : "", SvPV_nolen(k->taker->method), SvCUR(k->taker->method) ? "\"" : "",
@@ -8338,7 +8407,7 @@ answer_for(pTHX_ rhei *r, op_t *o)
                 if ((is_certain ? bad : written) & WHYS[i]) { say_what(aTHX_ r, k, WHYS[i], is_certain); n++; }
         }
     }
-    if (o->says && !o->fine) {
+    if (o->says && !o->fine && !o->differs) {
         PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->says_line ? o->says_line : o->line);
         n++;
     }

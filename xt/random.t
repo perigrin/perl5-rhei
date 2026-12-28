@@ -179,21 +179,24 @@ sub pattern () {
     );
 }
 
+# What a pattern is tried on: mostly something that it can match
+sub subject () { return rand() < .6 ? pick( map { qq("$_") } 'w', 'b', 'w1', '77', 'aw', '(b', 'x x', 'ww3 w' ) : place() }
+
 my @CAPTURES = qw($1 $1 $2 $& $+ $+{a} $+{b} $-[0] $+[1] ${^CAPTURE}[0]);
 
 sub pattern_expr ($l) {
     my $way = int rand 9;
     return pick(@CAPTURES) if $way < 4;
-    return '(' . place() . ' =~ m{' . pattern() . '}' . pick( '', '', 'g' ) . ')' if $way < 6;
-    return '(' . place() . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', '$&$&' ) . '}' . pick( 'r', 'gr' ) . ')' if $way == 6;
+    return '(' . subject() . ' =~ m{' . pattern() . '}' . pick( '', '', 'g' ) . ')' if $way < 6;
+    return '(' . subject() . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', '$&$&' ) . '}' . pick( 'r', 'gr' ) . ')' if $way == 6;
     return pick( '(' . place() . ' =~ tr/a-w0-9/b-x1-9/r)', '(ref $re)', '"$re"', '(' . pick(@VARS) . ' =~ tr/a-z//)', 'pos(' . pick(@VARS) . ')', '(exists $+{a})', 'join("", %+)' ) if $way == 7;
-    return '((() = ' . place() . ' =~ m{' . pattern() . '}g)[0])';
+    return '((() = ' . subject() . ' =~ m{' . pattern() . '}g)[0])';
 }
 
 sub pattern_statement () {
     my $way  = int rand 14;
     my $seen = 'PROBE(' . join( ', ', @CAPTURES, 'scalar(@{^CAPTURE})' ) . ");\n";
-    my $of   = place() . ' =~ m{' . pattern() . '}';
+    my $of   = subject() . ' =~ m{' . pattern() . '}';
     return $of . pick( '', 'g', 'i' ) . ";\n$seen" if $way == 0;
     return "if ($of) {\n$seen" . statement() . "} else {\n$seen" . statement() . "}\n" if $way < 4;
     my ( $x, $y ) = ( pick(@VARS), pick(@VARS) );
@@ -202,11 +205,11 @@ sub pattern_statement () {
     return pick( '', pick(@VARS) . ' = ' ) . pick( @VARS, part() ) . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', $y ) . '}' . pick( '', 'g', 'r' ) . ";\n$seen" if $way < 8;
     return pick(@VARS) . ' =~ s{' . pattern() . '}{' . expr(1) . '}' . pick( 'e', 'ge' ) . ";\n$seen" if $way == 8;
     return pick(@VARS) . ' =~ tr/' . pick( 'a-w0-9/b-x1-9/', 'a-z//', 'a-z//d' ) . ";\n" if $way == 9;
-    return pick( '@l1', '@k1', '@$ra', "($x, $y)", $x ) . ' = split ' . pick( 'm{' . pattern() . '}', 'q( )', '$re' ) . ', ' . place() . pick( '', ', 2' ) . ";\nPROBE(\$l1[0], \$k1[1], $x, $y);\n" if $way == 10;
+    return pick( '@l1', '@k1', '@$ra', "($x, $y)", $x ) . ' = split ' . pick( 'm{' . pattern() . '}', 'q( )', '$re' ) . ', ' . subject() . pick( '', ', 2' ) . ";\nPROBE(\$l1[0], \$k1[1], $x, $y);\n" if $way == 10;
     return '$re = ' . pick( 'qr{' . pattern() . '}', 'qr{' . pattern() . '}i', '"(\\\\d)|w"' ) . ";\n" if $way == 11;
     if ( $way == 12 ) {
         local $in_loop = $in_loop + 1;
-        return "L$in_loop: while ($of" . 'g) ' . block('last if $turns++ > 60;') . "\n";
+        return "L$in_loop: while (" . pick(@VARS) . ' =~ m{' . pattern() . '}g) ' . block('last if $turns++ > 60;') . "\n";
     }
     return pick(@VARS) . ' = ' . call_to( $main . 'f' . pick( 1, 2, 3 ) ) =~ s/\((?=[^()]*\)$)/(\$1, /r . ";\n$seen";
 }

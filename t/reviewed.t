@@ -319,4 +319,61 @@ is_types <<~'P', { 3 => 'Undef, Undef', 5 => 'ArrayRef' }, 'sort in scalar conte
 finds "sub f (\$x) { return }\nif (\@ARGV < 1) {\n    f();\n}", q(certain: Too few arguments for subroutine 'main::f' (got 0; expected 1) at FILE line 3.), 'the line that perl gives a call which is alone in its block';
 finds 'sub f (:$a, :$b, :$c, :$d, :$e, :$g) { return } f();', q(certain: Missing required named parameters 'a', 'b', 'c', 'd', 'e', ... to subroutine 'main::f' at FILE line 2.), 'at most five names';
 
+# Found by the review of the objects
+is_types <<~'P', { 4 => 'Blessed[Ref[Hash]]', 5 => 'Blessed[Ref[Hash]]', 6 => 'ArrayRef | Int' }, 'isa knows what an object is made of';
+    use builtin 'blessed'; no warnings; my $o = bless {}, "Dog";
+    my $x = @ARGV ? bless({ a => [] }, "Dog") : { a => 1 }; my $r = blessed $x && $x->isa("HASH") ? $x->{a} : 1;
+    if ($o->isa("HASH")) { PROBE($o) }
+    if ($o isa HASH) { PROBE($o) }
+    PROBE($r);
+    P
+is_types <<~'P', { 3 => 'Blessed[Ref[Hash]]', 4 => 'Blessed[Ref[Hash]]', 5 => 'Blessed[Ref[Hash]]', 6 => 'Blessed[Ref[Hash]]' }, 'isa with a class that has no package, and with UNIVERSAL';
+    no warnings; package Dog { our @ISA = ("Role") } my $o = bless {}, "Dog";
+    if ($o->isa("Role")) { PROBE($o) }
+    if ($o isa Role) { PROBE($o) }
+    if ($o->isa("UNIVERSAL")) { PROBE($o) }
+    if ($o isa UNIVERSAL) { PROBE($o) }
+    P
+gives_up 'package Mock { sub isa { return 1 } } my $o = bless {}, "Mock"; if ($o isa Dog) { PROBE($o) }', 'isa, where a class has an isa method of its own at FILE line 2', 'an isa method of its own';
+is_types <<~'P', { 5 => 'ArrayRef', 7 => 'Blessed[Ref]' }, 'a sub that captures nothing is one thing';
+    package A1 { sub m { return 1 } } package B1 { sub m { return [] } }
+    sub mk { return bless sub { 1 }, $_[0] } sub mk2 { return sub { 1 } }
+    my $p = mk("A1"); my $q = mk("B1");
+    PROBE($p->m);
+    $p = mk2(); $q = mk2(); bless $p, "X";
+    PROBE($q);
+    P
+is_types <<~'P', { 3 => 'Int', 4 => 'Int', 5 => 'Blessed[Ref[Hash]]' }, 'main:: before the name of a class';
+    package Dog { sub new { return bless {}, shift } sub m { return ref $_[0] eq "Dog" ? 1 : [] } } package main;
+    PROBE("main::Dog"->new->m);
+    PROBE("::Dog"->new->m);
+    my $o = "main::Dog"->new; if (ref($o) eq "Dog") { PROBE($o) }
+    P
+gives_up 'my $g = 1; sub a { $g = [] } my $f = main->can($ARGV[0] // "none"); $f->() if $f; PROBE($g);', 'a name that is made at run time at FILE line 2', 'can with an unknown name';
+is_types <<~'P', { 3 => 'ArrayRef | Int' }, 'can on an unknown class';
+    package a { my $g = 1; sub foo { $g = []; return } sub g { return $g } } package main; if (@ARGV) { my $f = $ARGV[0]->can("foo"); $f->() }
+    PROBE(scalar a::g());
+    P
+is_types 'package Dog { sub run; } my $f = Dog->can("run"); PROBE($f);', { 2 => 'Scalar' }, 'can of a sub that is only declared';
+is_types <<~'P', { 3 => 'Blessed[Ref[Hash]]' }, 'a test with can of a sub that is only declared';
+    package Dog { sub run; } my $d = bless {}, "Dog";
+    if ($d->can("run")) { PROBE($d) }
+    P
+is_types <<~'P', { 3 => 'Str | Undef' }, '$AUTOLOAD when the class is unknown';
+    package a { our $AUTOLOAD; sub DESTROY { } sub AUTOLOAD { return $AUTOLOAD } } package main; my $r = @ARGV ? $ARGV[0]->foo : 1;
+    PROBE($r);
+    P
+is_types <<~'P', { 4 => 'ArrayRef' }, '$AUTOLOAD in a call of SUPER';
+    package Base { our $AUTOLOAD; sub DESTROY { } sub AUTOLOAD { return $AUTOLOAD eq "Dog::foo" ? 1 : [] } }
+    package Dog { our @ISA = "Base"; sub foo { return $_[0]->SUPER::foo } } package main;
+    PROBE(scalar Dog->foo);
+    P
+finds "package K { sub m (\$s, \$x) { return 1 } } package main;\nsub t {\n    return K->m(\@_) }\neval { t() }; eval { t(1, 2) };", '', 'a line that dies in two ways';
+finds "use feature 'class'; no warnings; class P { field \$r :param; field \$s :param; }\nsub mk {\n    return P->new(\@_) }\neval { mk(r => 1) }; eval { mk(s => 1) };", '', 'and an object that lacks one or another';
+finds "use feature 'class'; no warnings; class P { } P->new(a => 1, b => 2);", '', 'perl gives several names in any order';
+finds 'package Dog { sub run; } Dog->run;', q(certain: Undefined subroutine &Dog::run called at FILE line 2.), 'a method that is only declared';
+finds "use feature 'class'; no warnings; class A { method m { 1 } } class B { }\nA::m(B->new);", q(certain: Cannot invoke a method of "A" on an instance of "B" at FILE line 3.), 'a method and an object of another class';
+finds "use feature 'class'; no warnings; class A 1.2 { } class B :isa(A 1.0) { }\nB->new;", q(certain: Cannot invoke a method of "A" on an instance of "B" at FILE line 3.), 'a parent with a version';
+finds 'my $u; my $o = bless {}, $u;', q(certain: Use of uninitialized value $u in bless at FILE line 2.), 'an undefined class';
+
 done_testing;
