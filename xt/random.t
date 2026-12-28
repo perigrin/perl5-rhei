@@ -16,7 +16,7 @@ our $nest = 0;               # how many expressions this one is in
 
 sub pick (@from) { return $from[ rand @from ] }
 
-sub constant () { return pick( qw(1 0 2.5 (undef) [] {} "w" "" "7" "0" !!1 !!0 9**9**9), '-3', '"3.0"' ) }
+sub constant () { return pick( qw(1 0 2.5 (undef) [] +{} "w" "" "7" "0" !!1 !!0 9**9**9), '-3', '"3.0"' ) }
 
 sub part () {
     return pick( map { ( "\$ra->[$_]", "\$\$ra[$_]" ) } 0, 1, -1 ) if rand() < .2;

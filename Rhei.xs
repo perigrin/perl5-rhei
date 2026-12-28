@@ -945,6 +945,7 @@ typedef struct item {
     atom path;                      /* where it was read, if that has a name */
     UV born;                        /* and when. Once something on the path was written, it names another place */
     set_t needs;                    /* the things on that path */
+    set_t via;                      /* those before its end */
     atom holder, part;              /* the container that the cell is in, if there is just one */
     const shape *pairs;             /* the keys and values of a hash */
     value_t *settled;               /* what those values were, with that of the rest last. NULL: read them */
@@ -1330,6 +1331,8 @@ name_now(const state *s, atom name)
 static void
 put_name(pTHX_ rhei *r, state *s, atom name, set_t to)
 {
+    r->atoms[name].touched = ++r->now;
+    if (s->facts) forget(aTHX_ r, s, just(aTHX_ r, name));      /* also for the same ones: it is another of them */
     if (name_now(s, name) == to) return;
     if (to) {
         leaf *l = new_leaf(aTHX_ r, s, name);
@@ -1337,7 +1340,6 @@ put_name(pTHX_ rhei *r, state *s, atom name, set_t to)
         put(aTHX_ r, s, l);
     }
     else s->map = without_leaf(aTHX_ r, s->map, name);
-    if (s->facts) forget(aTHX_ r, s, just(aTHX_ r, name));
 }
 
 static void
@@ -1534,7 +1536,8 @@ walk_names(pTHX_ rhei *r, const state *s, const node *n)
         walk_names(aTHX_ r, s, n->kid[0]);
         walk_names(aTHX_ r, s, n->kid[1]);
     }
-    else if ((r->atoms[n->key].kind == NAME && r->atoms[n->key].how != BY_PART) || n->key == WORLD) walk_set(aTHX_ r, s, ((const leaf *)n)->v.set);
+    else if ((r->atoms[n->key].kind == NAME && (r->atoms[n->key].how != BY_PART
+        || (r->atoms[r->atoms[n->key].a].kind == CODE && !find(s->map, (atom)r->atoms[n->key].a)))) || n->key == WORLD) walk_set(aTHX_ r, s, ((const leaf *)n)->v.set);
 }
 
 static bool
@@ -1839,6 +1842,7 @@ cells_at(pTHX_ rhei *r, set_t cells, atom path, set_t needs)
     i->e.cells = cells;
     i->path = path;
     i->needs = both(aTHX_ r, needs, cells);
+    i->via = needs;
     return is;
 }
 
@@ -2458,10 +2462,11 @@ static void
 write_item(pTHX_ rhei *r, state *s, const item *i, value_t v)
 {
     item now = *i;
-    const bool old = is_old(r, i);
+    bool old = is_old(r, i);
     U32 k;
     atom a;
     EACH(r, i->e.cells, k, a) if (in_env(r, a)) { v = as_env(v); break; }
+    EACH(r, i->e.cells, k, a) if (has_atom(r, i->via, a)) old = TRUE;      /* it writes its own key */
     write_cells(aTHX_ r, s, i->e.cells, v);
     now.born = r->now;
     if (old) return;
@@ -3018,7 +3023,8 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
     takes(k, o, look(r, s, v), KNOWN | UNDEFS | TEXTS, 0);
     k->bad &= ~kind_as_type(kind);
     k->texts = both(aTHX_ r, k->texts, texts_only(aTHX_ r, v.set, TRUE));
-    if (v.type & TEXTS && !(v.type & WILD) && !(o->private & HINT_STRICT_REFS)) { give_up(aTHX_ r, "a name that is made at run time"); return 0; }
+    if (v.type & TEXTS && !(v.type & LISTED)) k->texts = both(aTHX_ r, k->texts, both(aTHX_ r, just(aTHX_ r, ABSENT), just(aTHX_ r, WORLD)));     /* others too */
+    if (v.type & TEXTS && (o->type == OP_RV2CV || !(o->private & HINT_STRICT_REFS))) { give_up(aTHX_ r, "a name that is made at run time"); return 0; }
     if (!to || fits.type != v.type || fits.set != v.set) may_die(aTHX_ r, s);
     if (!to) { s->dead = TRUE; return 0; }
     if (is.last && is.last->kind == ONE && (fits.type != v.type || fits.set != v.set)) know(aTHX_ r, s, is.last, fits);    /* it came back */
@@ -3026,10 +3032,24 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
 }
 
 /* @$x, %$x and $$x: what the reference leads to. If the op is told to, it makes one where there is none. */
+/* Does this make the reference that is missing, in the variable that it gives? */
+static bool
+makes_ref(const op_t *o)
+{
+    if (!o) return FALSE;
+    if (o->type == OP_COND_EXPR) return o->first && o->first->sibling && (makes_ref(o->first->sibling) || makes_ref(o->first->sibling->sibling));
+    if (o->type == OP_NULL || o->type == OP_SCOPE || o->type == OP_LEAVE || o->type == OP_LINESEQ) {
+        const op_t *in = o->first;
+        while (in && in->sibling) in = in->sibling;
+        return makes_ref(in);
+    }
+    return o->private & OPpDEREF && (is_target(o) || o->type == OP_ENTERSUB);
+}
+
 static items
 follow_ref(pTHX_ rhei *r, state *s, op_t *o, int kind)
 {
-    op_t *k = o->first, *in;
+    op_t *k = o->first;
     items is, got;
     value_t v;
     set_t to;
@@ -3037,9 +3057,7 @@ follow_ref(pTHX_ rhei *r, state *s, op_t *o, int kind)
     is = op(aTHX_ r, s, k);
     if (s->dead || r->gave_up) return NOTHING;
     v = scalar_of(aTHX_ r, s, is);
-    for (in = k; in && (in->type == OP_NULL || in->type == OP_SCOPE || in->type == OP_LEAVE || in->type == OP_LINESEQ); )
-        for (in = in->first; in && in->sibling; in = in->sibling) NOOP;
-    if (v.type & UNDEFS && in && in->private & OPpDEREF && (is_target(in) || in->type == OP_ENTERSUB)) {
+    if (v.type & UNDEFS && makes_ref(k)) {
         const atom new = at_op(aTHX_ r, o, kind, 0);
         value_t made;
         pin p;
@@ -3052,11 +3070,12 @@ follow_ref(pTHX_ rhei *r, state *s, op_t *o, int kind)
         v = join(aTHX_ r, limit(aTHX_ r, v, ~(type_t)UNDEFS), made);
         if (is.last && is.last->kind == ONE && is.last->e.cells) {
             const members m = r->sets[is.last->e.cells];
-            write_cells(aTHX_ r, s, is.last->e.cells, m.n == 1 && !r->atoms[m.at[0]].many ? v : made);
+            write_cells(aTHX_ r, s, is.last->e.cells, m.n != 1 || r->atoms[m.at[0]].many ? made
+                : is.last->e.mixed ? join(aTHX_ r, contents(aTHX_ r, s, is.last->e.cells), made) : v);
             if (is.last->path) know(aTHX_ r, s, is.last, v);
         }
     }
-    else if (v.type & UNDEFS && !(v.type & WILD) && !(o->private & HINT_STRICT_REFS)) {
+    else if (v.type & UNDEFS && !(o->private & HINT_STRICT_REFS)) {
         give_up(aTHX_ r, "undef as a reference where strict refs is off");
         return NOTHING;
     }
@@ -3065,7 +3084,8 @@ follow_ref(pTHX_ rhei *r, state *s, op_t *o, int kind)
     got = cells_at(aTHX_ r, to, 0, 0);
     if (is.last && is.last->kind == ONE && is.last->path) {
         got.first->path = atom_by(aTHX_ r, BY_PART, NAME, is.last->path, THE_REST - kind);
-        got.first->needs = both(aTHX_ r, got.first->needs, both(aTHX_ r, is.last->needs, is.last->e.cells));
+        got.first->via = is.last->needs;
+        got.first->needs = both(aTHX_ r, got.first->needs, is.last->needs);
     }
     return got;
 }
@@ -3432,6 +3452,7 @@ elem(pTHX_ rhei *r, state *s, op_t *o)
         by_name.path = atom_by(aTHX_ r, BY_PART, NAME, is[0].first->path, is[1].first->path);
         if (!got.first->path || fact_of(aTHX_ r, s, &by_name)) got.first->path = atom_by(aTHX_ r, BY_PART, NAME, is[0].first->path, is[1].first->path);        /* $h{$k}, whatever $k has */
         got.first->needs = both(aTHX_ r, got.first->needs, is[1].first->needs);
+        got.first->via = both(aTHX_ r, got.first->via, is[1].first->needs);
     }
     if (lval && !got.first->e.cells) { s->dead = TRUE; return NOTHING; }    /* perl dies: it is before the first */
     if (o->flags & OPf_MOD && !lval && has_atom(r, got.first->e.cells, ABSENT)) {   /* an argument, which is there once it is written to */
@@ -3801,6 +3822,7 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
     pin p;
     U32 i = 0;
     list_t *l;
+    value_t odd = NOTHING_YET;                  /* keys that are no strings: the list that comes back has them as they were */
     int want = want_of(r, o);
     if (!left || left->type != OP_NULL || left->was != OP_LIST) { no_rule(aTHX_ r, o); return NOTHING; }
     from = op(aTHX_ r, s, right);
@@ -3858,11 +3880,19 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
                 items rest = i ? a_list(aTHX_ r, list_from(aTHX_ r, l, i)) : all[0];
                 const list_t *its = i ? rest.first->list : l;
                 op_t *says = o;
+                const char *said = says->says;
+                says->says = NULL;
                 if (its->n == 1 && its->always == 1 && !its->more && !(look(r, s, its->at[0].v) & ~(type_t)(KNOWN | WILD)))
                     says->says = "Reference found where even-sized list expected";
-                else if (its->parity == 2 && !says->says) says->says = "Odd number of elements in hash assignment";
+                else if (its->parity == 2) says->says = "Odd number of elements in hash assignment";
                 else if (its->parity != 2) says->fine = TRUE;
+                if (said && said != says->says) {       /* not the same each time */
+                    says->fine = TRUE;
+                    says->says = said;
+                }
                 put_pairs(aTHX_ r, s, t->e.cells, &rest);
+                odd = list_any(aTHX_ r, its).v;
+                if (!(odd.type & (REFS | BOOL_ | UNDEFS | FLOAT | DUAL | GLOB))) odd = NOTHING_YET;
             }
             else push_list(aTHX_ r, s, t->e.cells, i ? list_from(aTHX_ r, l, i) : l);
             i = MOST_LIST + 1;
@@ -3882,8 +3912,14 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
         const item *t;
         for (t = all[1].first; t; t = t->next) {
             const op_t *in = (const op_t *)t->settled;
-            if (in) append(&targets, is_hash(in) ? pairs_of(aTHX_ r, s, t->e.cells) : elements_of(aTHX_ r, s, t->e.cells));
-            else append(&targets, t->e.cells ? cells_at(aTHX_ r, t->e.cells, t->path, t->needs) : one_value(aTHX_ r, t->e.v));
+            if (in && is_hash(in) && odd.type) {
+                const list_t *pairs = list_of(aTHX_ r, pairs_of(aTHX_ r, s, t->e.cells));
+                entry any = list_any(aTHX_ r, pairs);
+                any = entry_of(join(aTHX_ r, read_entry(aTHX_ r, s, &any), odd));
+                append(&targets, any_number(aTHX_ r, any));
+            }
+            else if (in) append(&targets, is_hash(in) ? pairs_of(aTHX_ r, s, t->e.cells) : elements_of(aTHX_ r, s, t->e.cells));
+            else append(&targets, t->e.cells ? cells_at(aTHX_ r, t->e.cells, t->path, t->via) : one_value(aTHX_ r, t->e.v));
         }
         return targets;
     }
@@ -4149,7 +4185,7 @@ logic(pTHX_ rhei *r, state *s, op_t *o)
             LET_GO(r, p);
             if (!run->dead) {
                 write_item(aTHX_ r, run, is.last, scalar_of(aTHX_ r, run, b_is));
-                gave = cells_at(aTHX_ r, is.last->e.cells, is.last->path, is.last->needs);
+                gave = cells_at(aTHX_ r, is.last->e.cells, is.last->path, is.last->via);
             }
             else gave = NOTHING;
         }
@@ -4337,6 +4373,7 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
     if (is_foreach) {
         int i;
         if (!l) { no_rule(aTHX_ r, enter); return NOTHING; }
+        if (l->first->type == OP_ITER && l->first->private & OPpITER_REFALIAS) { give_up(aTHX_ r, "a foreach that aliases by reference"); return NOTHING; }
         if (!over_what(aTHX_ r, s, enter, &each, &may_skip)) return s->dead ? NOTHING : anything(aTHX_ r);
         for (i = -1; i < enter->nmore; i++) keep_name(aTHX_ r, s, r->vars[i < 0 ? enter->var : enter->more[i]].key);
         HOLD(r, p, &each.over, 1);
@@ -4933,8 +4970,11 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
         r->caller->fine = TRUE;
         r->caller = NULL;
     }
-    for (v = 0; sub->run && !of && sub->times <= MOST_TIMES && v < sub->nowns; v++) {
+    for (v = 0; !of && sub->times <= MOST_TIMES && v < sub->nowns; v++) {
         const atom own = r->vars[sub->owns[v]].key;
+        const undo *u = s->undo;
+        while (u && u->name != own) u = u->next;
+        if (!sub->run && !u) continue;              /* (a closure that has some of them may be running) */
         keep_name(aTHX_ r, s, own);
         put_name(aTHX_ r, s, own, 0);
     }
@@ -5846,6 +5886,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     }
     case OP_RUNCV:                                   /* __SUB__ */
         if (o->private & OPpOFFBYONE) break;
+        if (r->here->tree->type == OP_LEAVE) return value(aTHX_ r, UNDEF);
         return one_value(aTHX_ r, made_here(aTHX_ r, s, code_of(aTHX_ r, r->here), TRUE));
     case OP_INTROCV:
         return NOTHING;
@@ -6135,7 +6176,7 @@ op(pTHX_ rhei *r, state *s, op_t *o)
 {
     items is = NOTHING;
     const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);     /* (one that follows a reference says itself where it dies) */
-    if (r->scratch && r->scratch->all > MOST_SCRATCH) give_up(aTHX_ r, "it takes too much memory to read");
+    if ((r->scratch && r->scratch->all > MOST_SCRATCH) || (r->memory && r->memory->all > MOST_SCRATCH)) give_up(aTHX_ r, "it takes too much memory to read");
     if (r->gave_up) s->dead = TRUE;
     if (s->dead || !o) return is;
     if (o->line) { r->line = o->line; r->file = o->file; }

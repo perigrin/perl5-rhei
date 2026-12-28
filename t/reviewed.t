@@ -127,6 +127,11 @@ is_types <<~'P', { 3 => 'Str', 4 => 'Str', 5 => 'False | Str', 7 => 'Int | Undef
     while (defined(my $v = shift @q)) { $x2 = $v } PROBE($x2);
     P
 
+is_types <<~'P', { 2 => 'CodeRef | Str | Undef', 3 => 'Str' }, 'the list that an assignment to a hash gives has the keys as they were';
+    no warnings; my %h; my ($x) = (%h = (sub { }, 1)); PROBE($x);
+    my ($y) = (%h = ("a", "b")); PROBE($y);
+    P
+
 for my $use (
     'my $s = join ",", @u', 'my $s = "@u"', 'my $s = sprintf "%%", @u', 'my @s = sort @u', 'my %h; my @s = @h{@u}', 'my @l = (1); my @s = @l[@u]',
     'my @s = (1,2)[@u]', 'my %h; delete @h{@u}', 'my %h; my %s = %h{@u}', q{my $u; my $s = sprintf '%2$s', $u, 1},
@@ -150,5 +155,71 @@ for my $first ( 'my $r = sprintf "%d", $w', 'my $r = "a" x $w', 'my @l = ($w, 1)
         P
     unlike $err, qr/certain:.* line 3\.|not checked/, 'and of an element';
 }
+
+# ---- references and closures
+
+is_types <<~'P', { 4 => 'Int', 7 => 'Int' }, 'a closure that calls the sub that made it keeps its variables';
+    sub outer { my $x = shift; return sub { outer([]) if @_; return $x } }
+    my $c = outer(1); my $v = $c->(1);
+    PROBE($v);
+    sub other { my @x = @_; return sub { other([]) if @_; return $x[0] } }
+    my $d = other(1); my $w = $d->(1);
+    PROBE($w);
+    P
+is_types <<~'P', { 4 => 'Int', 7 => 'Int' }, 'a named sub in a sub keeps the first of its variables';
+    no warnings; sub outer { my $x = shift; sub inner { return $x } return inner() }
+    outer(1); my $r = outer([]);
+    PROBE($r);
+    sub f { my $x = shift; state sub g { return $x } return g() }
+    f(1); my $s = f([]);
+    PROBE($s);
+    P
+is_types <<~'P', { 3 => 'ArrayRef | Undef, ArrayRef | Undef', 5 => 'HashRef | Undef, HashRef | Undef', 7 => 'ArrayRef' }, 'a condition gives the variable that a reference is made in';
+    my ($p, $q); push @{ @ARGV ? $p : $q }, 1;
+    PROBE($p, $q);
+    my ($m, $n); (@ARGV ? $m : $n)->{k} = 1;
+    PROBE($m, $n);
+    my $x; for (@{ @ARGV ? $x : $x }) { }
+    PROBE($x);
+    P
+is_types <<~'P', { 3 => 'Int | Undef', 5 => 'Int | Undef' }, 'a loop in a loop over the same array has other elements';
+    my $l = [1, undef]; for (@$l) { if (defined $_) { for (@$l) {
+    PROBE($_); } } }
+    my @a = (1, undef); my @m = map { if (defined $_) { map {
+    PROBE($_); 1 } @a } } @a;
+    P
+is_types <<~'P', { 3 => 'Int', 5 => 'ArrayRef | Int', 7 => 'Int | Undef', 9 => 'Int', 12 => 'ArrayRef | Str | Undef' }, 'what a path named before it was changed';
+    my ($p, $q) = ({ x => 1 }, { x => 2 }); my $r = @ARGV ? $p : $q; my @l = ($r->{x}, do { $r = @ARGV ? $q : $p; $r->{x} = 3; 1 });
+    PROBE($l[0]);
+    ($r, $r->{x}) = (@ARGV ? $q : $p, []);
+    PROBE($r->{x});
+    my ($s, $t) = ({ x => undef }, { x => undef }); my $u = @ARGV ? $s : $t; $u->{x} //= do { $u = @ARGV ? $t : $s; 5 };
+    PROBE($u->{x});
+    my $h = { a => 1, b => 2 }; my $k = @ARGV ? 'a' : 'b'; my @m = ($h->{$k}, do { $k = @ARGV ? 'b' : 'a'; $h->{$k} = 1; 1 });
+    PROBE($m[0]);
+    no warnings;
+    my $i = { a => 'a', b => 'b' }; for my $k (values %$i) { $i->{$k} = [];
+    PROBE($i->{$k}); }
+    P
+is_types <<~'P', { 3 => 'ArrayRef | Int', 5 => 'ArrayRef | Int' }, 'a do block with statements gives a copy, or not';
+    my $x = 1; my $r = \do { my $z; $x }; $$r = [];
+    PROBE($x);
+    my $y = 1; for (do { 1; $y }) { $_ = [] }
+    PROBE($y);
+    P
+is_types <<~'P', { 3 => 'ArrayRef | Undef', 5 => 'ArrayRef | Undef' }, 'a reference to the last index cuts the array';
+    my @a = (1, []); my $r = \$#a; $$r = 0;
+    PROBE($a[1]);
+    my @b = (1, []); for ($#b) { $_ = 0 }
+    PROBE($b[1]);
+    P
+is_types "PROBE(__SUB__);", { 2 => 'Undef' }, 'the program is no sub to __SUB__';
+
+gives_up 'sub foo { 5 } my $n = "foo"; my $r = \&$n; PROBE($r);', 'a name that is made at run time at FILE line 2', 'strict refs lets \&$name by';
+gives_up 'our $linux = 1; no strict "refs"; my $n = $^O; $$n = []; PROBE($linux);', 'a name that is made at run time at FILE line 2', 'any value may be a name without strict refs';
+gives_up 'use feature "refaliasing"; no warnings; my $y = 1; foreach \my $g (\$y) { $g = [] } PROBE($y);', 'a foreach that aliases by reference at FILE line 2', 'a foreach that aliases by reference';
+gives_up 'my $x;' . '$x=[$x];' x 20_000, 'it takes too much memory to read at FILE line 2', 'a chain of references without end';
+finds 'sub f { my %h = @_; return } f([]); f(1);', '', 'two calls with two complaints';
+finds 'sub f { my @x = @{$_[0]}; return } eval { f("abc") }; eval { f("$0") };', 'certain: Can\'t use a string as an ARRAY ref at FILE line 2.', 'two calls with two texts';
 
 done_testing;
