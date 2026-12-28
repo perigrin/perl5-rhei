@@ -2,10 +2,19 @@
 # ABOUTME: All of the work is in C. This file has the documentation.
 package Devel::Rhei;
 use v5.44;
-use XSLoader;
 
 our $VERSION = '0.001';
-XSLoader::load( __PACKAGE__, $VERSION );
+
+# XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
+{
+    package DynaLoader;
+    boot_DynaLoader('DynaLoader') if defined &boot_DynaLoader && !defined &dl_error;
+    my ($file) = grep { -f } map { my $dir = $_; map { "$dir/auto/Devel/Rhei/Rhei.$_" } qw(so bundle xs.dll dll) } grep { !ref } @INC;
+    die "Devel::Rhei: its C code is not in \@INC (\@INC has: @INC)\n" if !$file;
+    my $lib  = dl_load_file( $file, 0 )                     or die "Devel::Rhei: $file: ", dl_error(), "\n";
+    my $boot = dl_find_symbol( $lib, 'boot_Devel__Rhei' ) or die "Devel::Rhei: $file: ", dl_error(), "\n";
+    dl_install_xsub( 'Devel::Rhei::bootstrap', $boot, $file )->( 'Devel::Rhei', $VERSION );
+}
 
 1;
 
@@ -127,11 +136,6 @@ leave something behind that runs later: a handler in C<%SIG>, a tied variable, o
 
 Load it with C<-MDevel::Rhei>. A C<use Devel::Rhei> line in the program comes too late to see what is before it,
 so the program is then not checked.
-
-=item *
-
-It loads C<XSLoader>, which loads C<strict>. So a program that calls C<< strict->import >> and has forgotten
-C<use strict> works with this module and not without it.
 
 =item *
 

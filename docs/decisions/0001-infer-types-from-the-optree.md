@@ -36,7 +36,8 @@ The risk is that perl has thrown away something the analysis needs.
 6. **CPAN-ready from the first commit**: the usual layout, POD, a MANIFEST, core dependencies only.
 7. **All of the analysis is C** in one file, `Rhei.xs`, and uses the perl API. The first draft copied the ops with `B`
    and did the analysis in Perl. C needs no `B` and no Perl code inside the hook, so less is loaded beside the
-   program. What stays is `XSLoader`, which loads `strict`. A program that forgot to load `strict` itself does not notice. *Accepted as a limit.* The `.pm` file loads the C code and has the documentation.
+   program. The module does not use `XSLoader` either, as that loads `strict`: it calls the
+   functions in perl that `XSLoader` calls. The `.pm` file loads the C code and has the documentation.
 8. **Nothing from the private repository is copied here.** The code is written from the rules
    and stands by itself. The tests here are our own programs. The shared cases run only
    if `RHEI_FLOW_CASES` names the directory that holds them.

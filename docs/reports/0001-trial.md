@@ -40,7 +40,7 @@ Then an independent review tried to break the module by hand, with what the rand
 - the second use of a word as a number was "certain", and perl warns only for the first;
 - some lines were wrong after a nested block.
 
-15 are fixed, each with a test. The other is in "Known limits": loading the module also loads `strict`. **So expect more faults of
+All are fixed, each with a test. **So expect more faults of
 this kind.** They come from what perl does and hardly anyone writes down, not from the method.
 
 ## What the optree has lost
@@ -144,8 +144,7 @@ Not possible from the optree, whatever the effort:
 - "Certain" means that the place goes wrong if the program comes to it, not that the program does.
 - The cost grows with variables times branches, as each state has a slot for every variable. About 4,000 statements with a variable each is the
   most it reads. It then says that it takes too much memory. Nested `defer` blocks get there much earlier.
-- Loading the module loads `XSLoader`, and that loads `strict`. A program that calls `strict->import` without `use strict` works with
-  the module and fails without it. This is the one known way in which a program can notice the module.
+- A program that prints `%INC` sees `Devel/Rhei.pm` there. It sees no other module that it did not load.
 - Code in a module that perl runs at any time (a handler, a tie, an `INIT` block) stops the check.
 - It is tied to perl 5.44. Another version may have other ops.
 
@@ -154,8 +153,8 @@ Not possible from the optree, whatever the effort:
 | Part | Lines |
 |---|---|
 | `Rhei.xs`, all of the module | 1964 |
-| `lib/Devel/Rhei.pm` without its documentation | 10 |
-| Tests in `t/` | 581 |
+| `lib/Devel/Rhei.pm` without its documentation | 16 |
+| Tests in `t/` | 586 |
 | Checks in `xt/` | 199 |
 
 The first draft was in Perl with a hook in C. It was replaced, as the module was to be all C.
