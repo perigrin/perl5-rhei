@@ -13,6 +13,34 @@ sub finds ( $code, $want, $name ) {
 
 # to scalars
 is_types 'my $x = 1; my $r = \$x; $$r = []; PROBE($r, $x, $$r);', { 2 => 'ScalarRef, ArrayRef, ArrayRef' }, 'a write through a reference';
+is_types <<~'P', { 5 => 'ArrayRef | Undef, HashRef', 7 => 'ArrayRef' }, 'sort by a sub that takes its two values as arguments';
+    our ($saw, $w); $a = {};
+    sub by : prototype($$) { my ($p, $q) = @_; $saw = $p; $w = $a; return 0 }
+    my @s = sort by @ARGV > 5 ? () : ([], []);
+    PROBE($saw, $a);
+    my $f = \&by; my @t = sort $f @{[ [], [] ]};
+    PROBE($t[0]);
+    P
+
+is_types <<~'P', { 3 => 'Undef, False, Int', 6 => 'False | True', 7 => 'CodeRef' }, 'asking whether a sub is there';
+    my $f; no warnings; my $n = 1;
+    my $is = defined &$f; PROBE($f, $is, $n);
+    sub g { } my $g = \&g;
+    my $m; my $has = defined &{ $m = $g };
+    PROBE($has);
+    PROBE($m);
+    P
+finds "my \$f;\nif (defined &\$f) { }", 'certain: Use of uninitialized value $f in subroutine dereference at FILE line 3.', 'and of undef';
+finds "my \$f = [];\nif (defined &\$f) { }", 'certain: Not a subroutine reference at FILE line 3.', 'and of an array';
+
+is_types <<~'P', { 2 => 'Int, Int, Undef', 4 => 'Int, Undef', 6 => 'Int | Undef' }, 'a range that perl made when it compiled';
+    my @r = 1 .. 3; PROBE($r[0], $r[2], $r[3]);
+    my ($x, $y) = 1 .. 1;
+    PROBE($x, $y);
+    my @many = 1 .. 100;
+    PROBE($many[80]);
+    P
+
 is_types <<~'P', { 3 => 'ScalarRef | Undef', 4 => 'Undef', 5 => 'Str' }, 'what delete gives, though nothing was there';
     my %h; my $r = \delete $h{a};
     my ($q) = @ARGV > 5 ? () : \(delete @h{"a", "b"}); PROBE($q);

@@ -166,6 +166,8 @@ typedef struct op_t {
     SV *callee;                     /* of a gv: its glob, or the sub itself */
     value_t constant;
     bool is_ref;                    /* and that is a reference to it */
+    U32 count;                      /* and to a list of so many */
+    bool is_list;
     bool in_many;                   /* its sub is made more than once */
     type_t has;                     /* what its value may be when an operator takes it */
     const struct op_t *taker;       /* that operator */
@@ -188,6 +190,7 @@ typedef struct sub_t {
     int index;
     bool is_main, was_read, is_named, is_loose;    /* is_named: another sub calls it by name. is_loose: nothing calls it */
     struct run *shared;             /* once it was read too often, one for each context */
+    bool by_args;                   /* sort gives it its two values in @_ */
     int times;                      /* it was read for a call */
     run *run;                       /* the call of it that is open, or NULL */
     int *sees, nsees;               /* the variables of subs around it */
@@ -655,6 +658,18 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             to->is_ref = TRUE;
             sv = SvRV(sv);
         }
+        else if (sv && SvTYPE(sv) == SVt_PVAV) {      /* perl made a list when it compiled */
+            AV *list = (AV *)sv;
+            type_t all = NONE;
+            to->is_list = TRUE;
+            to->count = (U32)av_count(list);
+            for (U32 i = 0; i < to->count; i++) {
+                SV **at = av_fetch(list, i, 0);
+                all |= at && !SvROK(*at) ? type_of(aTHX_ *at) : at ? KNOWN : UNSET;
+            }
+            to->constant = of_type(all);
+            break;
+        }
         to->constant = sv && SvOK(sv) && !SvROK(sv) ? of_text(aTHX_ r, sv_mortalcopy(sv)) : of_type(type_of(aTHX_ sv));
         break;
     }
@@ -823,6 +838,7 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     }
     sub = TAKE(&r->memory, 1, sub_t);
     sub->root = root;
+    sub->by_args = SvPOK(cv) && strEQ(SvPV_nolen((SV *)cv), "$$");
     sub->name = newSVpv(name, 0);
     av_push(r->keep, sub->name);
     sub->tree = tree;
@@ -4206,6 +4222,7 @@ run_for_each(pTHX_ rhei *r, state *s, op_t *block, atom by, const int *names, in
     held[0] = over;
     held[1] = NOTHING;
     HOLD(r, p, held, 2);
+    if (by && r->sub_at[r->atoms[by].b]->by_args) n = 0;
     for (i = 0; i < n; i++) keep_name(aTHX_ r, top, r->vars[names[i]].key);
     do {
         state *turn = copy_state(aTHX_ r, top), *no;
@@ -4219,7 +4236,13 @@ run_for_each(pTHX_ rhei *r, state *s, op_t *block, atom by, const int *names, in
             meet(aTHX_ r, &turn, no);
         }
         else {
-            const items is = by ? call_sub(aTHX_ r, turn, by, NULL, o, G_SCALAR) : op(aTHX_ r, turn, block);
+            items is = NOTHING;
+            if (by && !n) {
+                const set_t cells = alias_of(aTHX_ r, turn, &one, o, 0, FALSE);
+                append(&is, cells_at(aTHX_ r, cells, 0, 0));
+                append(&is, cells_at(aTHX_ r, cells, 0, 0));
+            }
+            is = by ? call_sub(aTHX_ r, turn, by, n ? NULL : &is, o, G_SCALAR) : op(aTHX_ r, turn, block);
             if (!turn->dead) {
                 list_t *all = read_list(aTHX_ r, turn, is);     /* map gives copies */
                 *gave = *gave ? list_join(aTHX_ r, *gave, all) : all;
@@ -4300,7 +4323,7 @@ sort_list(pTHX_ rhei *r, state *s, op_t *o)
         if (!(o->flags & OPf_SPECIAL)) {
             CV *cv = o->callee ? GvCV((GV *)o->callee) : NULL;
             const sub_t *sub = find_sub(r, cv);
-            if (sub && !SvPOK(cv)) by = code_of(aTHX_ r, sub);
+            if (sub) by = code_of(aTHX_ r, sub);
             else if (!cv) {
                 items is = op(aTHX_ r, s, block);
                 value_t fits;
@@ -4758,6 +4781,16 @@ my_sub(pTHX_ rhei *r, const state *s, int var)
     return ref_to(aTHX_ r, code_of(aTHX_ r, sub));
 }
 
+/* What a rv2cv is for. */
+static op_t *
+code_kid(op_t *o)
+{
+    op_t *k = o->first;
+    if (k && k->type == OP_NULL && k->was == OP_LIST) for (k = k->first; k && k->sibling; k = k->sibling) NOOP;
+    while (k && k->type == OP_NULL && k->first && !k->first->sibling) k = k->first;
+    return k;
+}
+
 /* A sub that is made here has the variables around it as they are now. */
 static value_t
 made_here(pTHX_ rhei *r, state *s, atom new, bool again)
@@ -4773,6 +4806,21 @@ made_here(pTHX_ rhei *r, state *s, atom new, bool again)
         put_name(aTHX_ r, s, name, again ? both(aTHX_ r, name_now(s, name), cells) : cells);
     }
     return ref_to(aTHX_ r, new);
+}
+
+/* defined &f and exists &f. perl warns of undef there, and no more. */
+static type_t
+is_there(pTHX_ rhei *r, state *s, op_t *o, op_t *k)
+{
+    value_t v;
+    k = code_kid(k);
+    if (!k) { no_rule(aTHX_ r, o); return NONE; }
+    if (k->type == OP_GV || k->type == OP_PADCV) return BOOL_;
+    v = scalar_of(aTHX_ r, s, op(aTHX_ r, s, k));
+    if (s->dead || r->gave_up) return NONE;
+    takes(k, o, look(r, s, v), UNDEFS | (KNOWN & ~kind_as_type(CODE)), 0);
+    if (v.type & ~UNDEFS) may_die(aTHX_ r, s);
+    return v.type & ~UNDEFS ? BOOL_ : FALSE_;
 }
 
 /* What stands after & or before ->( ): a name, or anything that gives a reference to a sub. */
@@ -5385,6 +5433,12 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             put_value(aTHX_ r, s, cell, o->constant.type == UNDEF ? of_type(UNSET) : o->constant);
             return one_value(aTHX_ r, refs_to(aTHX_ r, just(aTHX_ r, cell)));
         }
+        if (o->is_list && !(o->constant.type & REFS)) {
+            const atom list = make(aTHX_ r, s, at_op(aTHX_ r, o, ARRAY, 0));
+            U32 i;
+            for (i = 0; i < o->count && i <= MOST_AT; i++) push_value(aTHX_ r, s, list, o->constant, TRUE);
+            return one_value(aTHX_ r, refs_to(aTHX_ r, just(aTHX_ r, list)));
+        }
         if (o->constant.type & REFS) { give_up(aTHX_ r, "a constant that is a reference"); return NOTHING; }
         return one_value(aTHX_ r, o->constant.type == UNDEF ? of_type(UNSET) : o->constant);
     case OP_UNDEF:
@@ -5446,8 +5500,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     }
     case OP_RV2CV:
-        if (k && k->type == OP_NULL && k->was == OP_LIST) for (k = k->first; k && k->sibling; k = k->sibling) NOOP;
-        while (k && k->type == OP_NULL && k->first && !k->first->sibling) k = k->first;
+        k = code_kid(o);
         if (!k) break;
         is = code_at(aTHX_ r, s, k);
         if (s->dead || r->gave_up) return NOTHING;
@@ -5510,7 +5563,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         v = scalar_of(aTHX_ r, s, is);
         return value(aTHX_ r, (that_is(aTHX_ r, v, FALSE).type ? TRUE_ : NONE) | (that_is(aTHX_ r, v, TRUE).type ? FALSE_ : NONE));
     case OP_DEFINED:
-        if (k && k->type == OP_RV2CV) return value(aTHX_ r, BOOL_);      /* (it asks for the body of a sub) */
+        if (k && k->type == OP_RV2CV) return value(aTHX_ r, is_there(aTHX_ r, s, o, k));
         if (!k || !(is_target(k) || k->type == OP_CONST || k->type == OP_NULL || k->type == OP_ENTERSUB || k->type == OP_SHIFT || k->type == OP_POP)) break;
         is = op(aTHX_ r, s, k);
         if (s->dead) return NOTHING;
@@ -5550,7 +5603,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_EXISTS: {
         state *no;
         items if_yes, if_no;
-        if (k && k->type == OP_RV2CV) return value(aTHX_ r, BOOL_);
+        if (k && k->type == OP_RV2CV) return value(aTHX_ r, is_there(aTHX_ r, s, o, k));
         if (!k || (k->was != OP_HELEM && k->was != OP_AELEM)) break;
         test(aTHX_ r, s, o, FALSE, &no, &if_yes, &if_no);
         return ways_meet(aTHX_ r, s, no, if_yes, if_no);
@@ -5923,9 +5976,14 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
     const OPCODE taker = k->taker->type;
     const char *kind = taker == OP_RV2AV ? "an ARRAY" : taker == OP_RV2HV ? "a HASH" : taker == OP_RV2SV ? "a SCALAR"
         : taker == OP_ENTERSUB || taker == OP_RV2CV ? "a subroutine" : NULL;
+    if (taker == OP_DEFINED) {              /* defined &$f */
+        desc = "subroutine dereference";
+        if (t & KNOWN) kind = "a subroutine";
+    }
+    if (taker == OP_EXISTS && k->taker->first && k->taker->first->type == OP_RV2CV && t & KNOWN) kind = "a subroutine";
     if (kind) {
         if (t & UNDEFS) sv_setpvf(what, "Can't use an undefined value as %s reference", kind);
-        else if (t & KNOWN) sv_setpvf(what, "Not %s reference", *kind == 'a' && kind[2] == 's' ? "a CODE" : kind);
+        else if (t & KNOWN) sv_setpvf(what, "Not %s reference", taker == OP_ENTERSUB ? "a CODE" : kind);
         else if (r->sets[k->texts].n == 1) sv_setpvf(what, "Can't use string (\"%" SVf "\") as %s ref", SVfARG(r->atoms[r->sets[k->texts].at[0]].text), kind);
         else sv_setpvf(what, "Can't use a string as %s ref", kind);
     }
