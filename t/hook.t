@@ -49,6 +49,7 @@ my %program = (
 );
 $program{'threads'} = q{use v5.44; use threads; my $x = 1; BEGIN { threads->create( sub { eval 'sub g { 1 }'; print "in\n" } )->join } threads->create( sub { $x++; print "in $x\n" } )->join; say $x}
     if $Config{useithreads};
+$program{"$_, and a new line"} = "$program{$_}\n\n" for keys %program;    # perl clears $! at the end of a file, so an error must come before
 for my $name ( sort keys %program ) {
     my @with = run_perl( $program{$name}, '-MDevel::Rhei' );
     $with[1] =~ s/^(?:FILE types |certain: |possible: ).*\n//mg;

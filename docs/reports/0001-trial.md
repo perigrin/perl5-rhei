@@ -146,6 +146,7 @@ Not possible from the optree, whatever the effort:
   most it reads. It then says that it takes too much memory. Nested `defer` blocks get there much earlier.
 - A program that prints `%INC` sees `Devel/Rhei.pm` there. It sees no other module that it did not load.
 - Code in a module that perl runs at any time (a handler, a tie, an `INIT` block) stops the check.
+- A program with a `BEGIN` block of its own is not checked. This is what stops most of the 29 scripts.
 - It is tied to perl 5.44. Another version may have other ops.
 
 ## Quantity of code
@@ -153,8 +154,8 @@ Not possible from the optree, whatever the effort:
 | Part | Lines |
 |---|---|
 | `Rhei.xs`, all of the module | 1964 |
-| `lib/Devel/Rhei.pm` without its documentation | 16 |
-| Tests in `t/` | 586 |
+| `lib/Devel/Rhei.pm` without its documentation | 17 |
+| Tests in `t/` | 587 |
 | Checks in `xt/` | 199 |
 
 The first draft was in Perl with a hook in C. It was replaced, as the module was to be all C.

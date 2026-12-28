@@ -8,6 +8,7 @@ our $VERSION = '0.001';
 # XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
 {
     package DynaLoader;
+    local $!;    # the search sets it, and perl ends with it as the status if the program does not compile
     boot_DynaLoader('DynaLoader') if defined &boot_DynaLoader && !defined &dl_error;
     my ($file) = grep { -f } map { my $dir = $_; map { "$dir/auto/Devel/Rhei/Rhei.$_" } qw(so bundle xs.dll dll) } grep { !ref } @INC;
     die "Devel::Rhei: its C code is not in \@INC (\@INC has: @INC)\n" if !$file;
@@ -69,8 +70,8 @@ All of the program was read, and nothing was found. That does not say that the p
     certain: Reference $x used as a number in numeric gt (>) at FILE line 7.
 
 I<certain>: no value that can come to this place fits. If the program comes there, it goes wrong.
-A word that is used as a number twice is listed once. After the first time perl keeps the number with the
-word, and does not warn again.
+After perl has used a word as a number it keeps the number with the word, and does not warn again. So only the
+first use in a row is listed. If the variable is one that several subs use, each place is listed, as I<possible>.
 
 I<possible>: some values that can come there fit, and some do not. This is said only of an undef, a word or a
 reference that the program itself makes. Of a value from outside, such as one from C<@ARGV>, nothing is said.
@@ -126,6 +127,11 @@ expressions, C<defined>, or most of perl's functions.
 
 It does not see code that perl removed when it compiled the program, such as the block of C<if (0)>. So the
 answer holds for this compile, with its constants and its environment.
+
+=item *
+
+It does not check a program with a C<BEGIN> block of its own, or one that prints to a handle that is not open
+when the program has compiled. C<use> lines are fine.
 
 =item *
 
