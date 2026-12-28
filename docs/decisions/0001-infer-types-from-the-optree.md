@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: accepted
 date: 2026-12-28
 covers:
   - lib/
@@ -23,14 +23,16 @@ The risk is that perl has thrown away something the analysis needs.
    enough detail for the algorithm? It ends with a report, and perigrin decides whether to go on.
 2. **It is a checker.** It reports to a person. It does not make programs faster, and it is
    separate from `B::SoN`, which makes a graph for a compiler.
-3. **Capture before the optimiser.** A small XS part wraps `PL_peepp`, which perl calls once for each
+3. **Capture before the peephole optimiser.** A small XS part wraps `PL_peepp`, which perl calls once for each
    sub when it has compiled. The hook calls Perl code, which copies the ops with `B` into plain
-   data, and then calls the original. The program that runs is the one perl would have run.
+   data, and then calls the original. The ops that run are the ones perl would have run.
+   Some work is done by then: constants are folded, dead arms are gone, and strings are joined by one op.
+   So the types hold for this compile, with its constants and its environment.
 4. **Analyse once, when the main program has compiled** and before it runs. Until then, a sub that is
    called may not exist.
-5. **Wide, never wrong.** An op without a rule gives the widest type, and every variable is
-   taken to have been written by it. A type that is too wide is a loss of precision. One that is
-   too narrow is a bug.
+5. **Give up out loud.** An op without a rule may write, jump, make an alias or run hidden code. So if
+   the program has one, every type in it is Scalar, and the output names the op and its line. A later version can
+   give up on less.
 6. **CPAN-ready from the first commit**: the usual layout, POD, a MANIFEST, core dependencies only.
 7. **Nothing from the private repository is copied here.** The code is written from the rules
    and stands by itself. The tests here are our own programs. The shared cases run only
@@ -48,8 +50,8 @@ A throwaway spike on perl 5.44.0 with threads showed:
 ## Acceptance criteria
 
 - Of the 15 shared cases on paths, each passes, or the report says why it does not.
-- An op without a rule never makes a type narrower.
-- A program that is analysed and then run behaves as it does without the module.
+- A program with an op without a rule gets Scalar everywhere, and is told why.
+- A program that is analysed and then run behaves as it does without the module: output, exit code, `$@`, `$!` and compile errors.
 - `make distcheck` and `make disttest` pass.
 - The report gives what passes, what the optree has lost with a small program for each,
   which further areas look reachable, and how much code it took.
