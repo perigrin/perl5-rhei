@@ -105,7 +105,7 @@ sub object_statement () {
     return "if ($test) { PROBE($it, ref $it);\n" . statement() . "} else { PROBE($it);\n" . statement() . "}\n" if $way < 7;
     return pick( '$q->set', '$o->m1', '$p->m1' ) . '(' . items() . ");\n"          if $way == 7;
     return 'PROBE(); $z1 = eval { ' . pick( object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . ") }; warn \$@ if \$@;\n" if $way == 8;
-    return 'PROBE($o, $p, $q, $q->x, $q->get, $q->all, $o->{n}, $p->[0], ref $o, blessed $p, reftype $q);' . "\n";
+    return 'PROBE($o, $p, $q, scalar($q->x), scalar($q->get), scalar($q->all), $o->{n}, $p->[0], ref $o, blessed $p, reftype $q);' . "\n";
 }
 
 # The packages and classes, each with some methods
