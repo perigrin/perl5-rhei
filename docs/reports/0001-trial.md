@@ -111,7 +111,8 @@ block, the order is right. The optree shows this, so the module says "types not 
     eval { f() };
 
 `die` runs the `defer` blocks while it holds a pointer into perl's context stack. If a block needs a larger stack, the
-stack moves. valgrind shows the read in `Perl_dounwind`. With fewer calls there is no crash and variables may have wrong values.
+stack moves. valgrind shows the read in `Perl_dounwind`. With a limit of 20 calls
+in place of 100 there is no crash, and valgrind still shows the fault. With 10 there is none.
 
 ## What is possible next
 
