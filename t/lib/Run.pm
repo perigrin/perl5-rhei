@@ -8,7 +8,7 @@ use Test2::V0 ();
 our @EXPORT = qw(run_perl types_in is_types gives_up missing);
 our @ARGS;    # for the program
 
-my $limit = 5;    # seconds of processor time for a program; it may have 400 MB, and write 10 MB
+my $limit = 5;    # seconds of processor time for a program; it may have 1 GB, and write 10 MB
 my $dir = tempdir( CLEANUP => 1 );
 
 # What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.
@@ -20,7 +20,7 @@ sub run_perl ( $code, @options ) {
     my $said = "$dir/said";
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
-    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 400000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} @INC ), @options, $file, @ARGS or die $!;
+    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} @INC ), @options, $file, @ARGS or die $!;
     my $printed = do { local $/; <$out> } // '';
     close $out;
     my $status = $?;
@@ -47,6 +47,8 @@ sub missing ( $code, $types ) {
         next if $err =~ /Out of memory/;    # perl then ends the program at any place, and runs its defer blocks
         for ( $err =~ /^(real \d+: .*)$/mg ) {
             my ( $line, $kinds ) = /^real (\d+): (.*)$/;
+            # caller gives the line of the `if` for a lone statement in its block, where a warning gives that of the statement
+            $line++ while !$types->{$line} && grep { $_ > $line } keys %$types;
             my @types = split /, /, $types->{$line} // 'None';
             for my $kind ( split /, /, $kinds ) {
                 my $type = shift @types // 'None';

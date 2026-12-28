@@ -328,7 +328,7 @@ glob_var(pTHX_ rhei *r, GV *gv)
 
 /* shortcut: a defer block is read again for each place that leaves it, which is slow for one in another in another.
  * Join the states that leave with the same blocks to run when a real program comes to this. */
-#define MOST_SCRATCH ((size_t)128 << 20)
+#define MOST_SCRATCH ((size_t)512 << 20)
 #define DEEPEST 1000    /* the copy and the rules call themselves for each level of the program */
 
 static op_t *
@@ -346,6 +346,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     switch (o->op_type) {
     case OP_NULL:
         to->was = (OPCODE)o->op_targ;
+        if (to->was == OP_NEXTSTATE || to->was == OP_DBSTATE) r->line = CopLINE(cCOPo);     /* as that of an elsif */
         break;
     case OP_NEXTSTATE: case OP_DBSTATE: {
         const char *label = CopLABEL(cCOPo), *file = CopFILE(cCOPo);

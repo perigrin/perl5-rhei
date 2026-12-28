@@ -34,6 +34,7 @@ my %certain = (
     'a word in +='             => [ 'my $x = "abc";' . "\n" . '$x += 1;', q{Argument $x isn't numeric in addition (+)} ],
     'undef in *='              => [ 'my $x;' . "\n" . '$x *= 2;', 'Use of uninitialized value $x in multiplication (*)' ],
     'undef on the right of .=' => [ 'my $x; my $y = "a";' . "\n" . '$y .= $x;', 'Use of uninitialized value $x in concatenation (.) or string' ],
+    'undef in an elsif'        => [ 'my $x; my $z = 1; if ($z == 2) { print 1 }' . "\n" . 'elsif ($x + 1) { print 1 }', 'Use of uninitialized value $x in addition (+)' ],
     'undef in minus'           => [ 'my $x;' . "\n" . 'my $y = -$x;', 'Use of uninitialized value $x in negation (-)' ],
 );
 for my $name ( sort keys %certain ) {
