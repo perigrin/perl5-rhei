@@ -422,6 +422,47 @@ just(pTHX_ rhei *r, atom a)
     return set_of(aTHX_ r, &a, 1);
 }
 
+/* The union of many sets, without a number for each on the way. */
+typedef struct { atom few[64], *at; U32 n, cap; } pile;
+static void pile_start(pile *p) { p->at = p->few; p->n = 0; p->cap = 64; }
+
+static void
+pile_on(pTHX_ pile *p, const atom *at, U32 n)
+{
+    if (p->n + n > p->cap) {
+        const U32 cap = (p->n + n) * 2;
+        if (p->at == p->few) { Newx(p->at, cap, atom); Copy(p->few, p->at, p->n, atom); }
+        else Renew(p->at, cap, atom);
+        p->cap = cap;
+    }
+    Copy(at, p->at + p->n, n, atom);
+    p->n += n;
+}
+
+static int
+by_number(const void *a, const void *b)
+{
+    const atom x = *(const atom *)a, y = *(const atom *)b;
+    return x < y ? -1 : x > y;
+}
+
+static set_t
+pile_done(pTHX_ rhei *r, pile *p)
+{
+    U32 i, n = 0;
+    set_t s;
+    bool sorted = TRUE;
+    for (i = 1; i < p->n && sorted; i++) sorted = p->at[i - 1] < p->at[i];
+    if (sorted) n = p->n;
+    else {
+        qsort(p->at, p->n, sizeof(atom), by_number);
+        for (i = 0; i < p->n; i++) if (!n || p->at[n - 1] != p->at[i]) p->at[n++] = p->at[i];
+    }
+    s = set_of(aTHX_ r, p->at, n);
+    if (p->at != p->few) Safefree(p->at);
+    return s;
+}
+
 static set_t
 both(pTHX_ rhei *r, set_t a, set_t b)
 {
@@ -720,6 +761,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         break;
     case OP_METHSTART: {
         r->is_method = TRUE;
+        to->is_list = OpHAS_SIBLING(o) && OpSIBLING(o)->op_type == OP_STUB;     /* nothing else is in it */
         const UNOP_AUX_item *aux = cUNOP_AUXo->op_aux;
         const int n = aux ? (int)aux[0].uv : 0, params = o->op_private & OPpINITFIELDS ? pad_var(aTHX_ r, cv, 2) : -1;
         int i;
@@ -1539,12 +1581,16 @@ static set_t
 aged_set(pTHX_ rhei *r, const aging *g, set_t s)
 {
     U32 i;
-    set_t to = 0;
+    pile to;
     bool some = FALSE;
     for (i = 0; i < r->sets[s].n && !some; i++) some = aged(aTHX_ r, g, r->sets[s].at[i]) != r->sets[s].at[i];
     if (!some) return s;
-    for (i = 0; i < r->sets[s].n; i++) to = both(aTHX_ r, to, just(aTHX_ r, aged(aTHX_ r, g, r->sets[s].at[i])));
-    return to;
+    pile_start(&to);
+    for (i = 0; i < r->sets[s].n; i++) {
+        const atom a = aged(aTHX_ r, g, r->sets[s].at[i]);
+        pile_on(aTHX_ &to, &a, 1);
+    }
+    return pile_done(aTHX_ r, &to);
 }
 
 static void
@@ -2370,11 +2416,19 @@ static set_t
 cells_in(pTHX_ rhei *r, const state *s, atom holder)
 {
     const shape *h = parts(s, holder);
-    set_t all = h->rest;
+    set_t cells;
+    pile all;
     U32 i;
     if (holder == WORLD) return just(aTHX_ r, WORLD);
-    for (i = 0; i < h->n; i++) all = both(aTHX_ r, all, h->at[i].cells);
-    return without(aTHX_ r, all, ABSENT);
+    if (!h->n) return h->rest;
+    pile_start(&all);
+    pile_on(aTHX_ &all, r->sets[h->rest].at, r->sets[h->rest].n);
+    for (i = 0; i < h->n; i++) {
+        cells = h->at[i].cells;
+        pile_on(aTHX_ &all, r->sets[cells].at, r->sets[cells].n);
+    }
+    for (i = 0; i < all.n; i++) if (all.at[i] == ABSENT) all.at[i--] = all.at[--all.n];
+    return pile_done(aTHX_ r, &all);
 }
 
 /* The part gets these cells: {ABSENT} is a part that is not there. */
@@ -3011,6 +3065,7 @@ static items
 statements(pTHX_ rhei *r, state *s, op_t *k)
 {
     items is = NOTHING;
+    if (k && k->type == OP_METHSTART && k->is_list && r->want == G_LIST) return op(aTHX_ r, s, k);
     for (; k; k = k->sibling) {
         if (IS_STATEMENT(k)) r->label = k->label;
         if (IS_STATEMENT(k) || k->type == OP_ENTER || k->type == OP_ENTERTRY || k->type == OP_UNSTACK) continue;
@@ -3164,8 +3219,11 @@ led_to(pTHX_ rhei *r, value_t v, int kind, value_t *fits)
 {
     U32 i;
     atom a;
-    set_t to = 0;
-    EACH(r, v.set, i, a) if (r->atoms[a].kind == kind) to = both(aTHX_ r, to, just(aTHX_ r, a));
+    set_t to;
+    pile all;
+    pile_start(&all);
+    EACH(r, v.set, i, a) if (r->atoms[a].kind == kind) pile_on(aTHX_ &all, &a, 1);
+    to = pile_done(aTHX_ r, &all);
     *fits = refs_to(aTHX_ r, to);
     if (v.type & WILD) {
         fits->type |= WILD;
@@ -3310,17 +3368,29 @@ reached(pTHX_ rhei *r, const state *s, set_t all)
     do {
         U32 i, k;
         atom a;
+        pile more;
         was = all;
+        pile_start(&more);
+        pile_on(aTHX_ &more, r->sets[was].at, r->sets[was].n);
         EACH(r, was, i, a) {
             const leaf *l = find(s->map, a);
+            set_t to;
             if (a == WORLD || a == ABSENT || !l) continue;
-            all = both(aTHX_ r, all, texts_only(aTHX_ r, content(aTHX_ r, s, a).set, FALSE));
-            if (l->shape) all = both(aTHX_ r, all, cells_in(aTHX_ r, s, a));
+            to = texts_only(aTHX_ r, content(aTHX_ r, s, a).set, FALSE);
+            pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
+            if (l->shape) {
+                to = cells_in(aTHX_ r, s, a);
+                pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
+            }
             if (r->atoms[a].kind == CODE) {
                 const sub_t *sub = r->sub_at[r->atoms[a].b];
-                for (k = 0; k < (U32)sub->nsees; k++) all = both(aTHX_ r, all, name_now(s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->sees[k])));
+                for (k = 0; k < (U32)sub->nsees; k++) {
+                    to = name_now(s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->sees[k]));
+                    pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
+                }
             }
         }
+        all = pile_done(aTHX_ r, &more);
     } while (all != was);
     return without(aTHX_ r, without(aTHX_ r, all, ABSENT), WORLD);
 }
@@ -5996,13 +6066,15 @@ instances(pTHX_ rhei *r, state *s, value_t v, HV *stash)
     return to;
 }
 
-static void
+static items
 method_starts(pTHX_ rhei *r, state *s, op_t *o)
 {
     HV *stash = r->here->stash;
     value_t v;
     set_t self, params = 0;
     int i;
+    items left = NOTHING;
+    pin p;
     if (o->private & OPpSELF_IN_PAD) v = contents(aTHX_ r, s, lead(aTHX_ r, s, o->var));
     else {
         const set_t arrays = lead(aTHX_ r, s, r->args);
@@ -6011,15 +6083,18 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
         atom a;
         v = !l->n && !l->more ? of_type(UNDEF) : read_entry(aTHX_ r, s, l->n ? &l->at[0] : &l->rest[0]);
         if (o->private & OPpINITFIELDS && l->n > 1) params = texts_only(aTHX_ r, read_entry(aTHX_ r, s, &l->at[1]).set, FALSE);
+        if (o->is_list && r->want == G_LIST) left = a_list(aTHX_ r, l);     /* perl leaves its arguments on the stack */
         l = list_from(aTHX_ r, l, 1);
         EACH(r, arrays, k, a) if (a != WORLD && a != ABSENT) put_shape(aTHX_ r, s, a, shape_of(aTHX_ r, l));
+        HOLD(r, p, &left, 1);
         open_my(aTHX_ r, s, o, o->var);
+        LET_GO(r, p);
     }
     self = instances(aTHX_ r, s, v, stash);
-    if (r->gave_up) return;
+    if (r->gave_up) return NOTHING;
     if (!self) {
         wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Cannot invoke method \"%" SVf "\" on a non-instance", SVfARG(r->here->name))));
-        return;
+        return NOTHING;
     }
     if (r->caller) r->caller->fine = TRUE;
     may_die(aTHX_ r, s);
@@ -6043,6 +6118,7 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
         keep_name(aTHX_ r, s, name);
         put_name(aTHX_ r, s, name, params);
     }
+    return left;
 }
 
 static void
@@ -7188,8 +7264,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_BLESS:
         return bless_rule(aTHX_ r, s, o);
     case OP_METHSTART:
-        method_starts(aTHX_ r, s, o);
-        return NOTHING;
+        return method_starts(aTHX_ r, s, o);
     case OP_INITFIELD:
         field_starts(aTHX_ r, s, o);
         return NOTHING;

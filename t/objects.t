@@ -233,4 +233,16 @@ finds <<~'P', q(possible: Can't locate object method "run" via package "Fake" at
 
 finds 'my $u; warn $u, 1; warn bless({}, "Dog");', 'certain: Use of uninitialized value $u in warn at FILE line 2.', 'warn';
 
+is_types <<~'P', { 3 => 'Undef', 5 => 'Blessed[Ref]', 6 => 'Int', 9 => 'ArrayRef' }, 'an empty method gives its arguments in a list, as perl does';
+    use experimental 'class'; class Pt { method x {} }
+    my $q = Pt->new; my $one = $q->x(3);
+    PROBE($one);
+    my @all = $q->x(3);
+    PROBE($all[0]);
+    PROBE($all[1]);
+    my $n = 1;
+    $_ = [] for $q->x($n);
+    PROBE($n);
+    P
+
 done_testing;
