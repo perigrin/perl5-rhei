@@ -130,8 +130,8 @@ answer holds for this compile, with its constants and its environment.
 
 =item *
 
-It does not check a program with a C<BEGIN> block of its own, or one that prints to a handle that is not open
-when the program has compiled. C<use> lines are fine.
+It does not check a program with a C<BEGIN> block of its own, one with both C<exit> and C<defer>, or one that
+prints to a handle that is not open when the program has compiled. C<use> lines are fine.
 
 =item *
 

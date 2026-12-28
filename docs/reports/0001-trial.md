@@ -119,15 +119,17 @@ In order of how many of the shared cases each one holds up. A case may need more
 
 | Next | Held up first by it | In the optree? |
 |---|---|---|
-| Arrays, hashes and their elements | about 125 | Yes: constant keys and indexes are constants in the op |
-| Signatures and `@_` | about 50 | Yes: 5.44 has ops for the parameters and their defaults |
-| Objects: `bless`, `class`, methods | about 60 | Partly: the name of a method is there, the class must be inferred |
-| `BEGIN` blocks and modules | about 30 | The subs of a module can be read from memory if it is Perl. C code cannot |
-| References to variables, closures that are called | about 30 | Yes, but one unknown reference can write any variable that was given out |
-| `defined`, `ref`, `length` and other functions | about 20 | Yes, a rule for each |
-| Regular expressions and `s///` | about 10 | The op is there. Code in a pattern is there too |
+| Arrays, hashes and their elements | 142 | Yes: constant keys and indexes are constants in the op |
+| Objects: `bless`, `class`, methods | 62 | Partly: the name of a method is there, the class must be inferred |
+| Signatures and `@_` | 56 | Yes: 5.44 has ops for the parameters and their defaults |
+| `BEGIN` blocks and modules | 42 | The subs of a module can be read from memory if it is Perl. C code cannot |
+| References to variables, closures that are called | 29 | Yes, but one unknown reference can write any variable that was given out |
+| `defined`, `ref`, `length` and other functions | 29 | Yes, a rule for each |
+| Regular expressions and `s///` | 11 | The op is there. Code in a pattern is there too |
+| Other: `state`, `try`, a format and more | 14 | Yes, a rule for each |
 
-I would take arrays and hashes first, then signatures. They hold up the most, and the scripts above need them.
+I would take arrays and hashes first, then signatures. They hold up the most cases, and objects need both. For real
+programs `BEGIN` blocks and modules come first: 23 of the 29 scripts stop there, before anything else is tried.
 
 Not possible from the optree, whatever the effort:
 
