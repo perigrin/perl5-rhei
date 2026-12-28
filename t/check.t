@@ -35,6 +35,8 @@ my %certain = (
     'undef in *='              => [ 'my $x;' . "\n" . '$x *= 2;', 'Use of uninitialized value $x in multiplication (*)' ],
     'undef on the right of .=' => [ 'my $x; my $y = "a";' . "\n" . '$y .= $x;', 'Use of uninitialized value $x in concatenation (.) or string' ],
     'undef in an elsif'        => [ 'my $x; my $z = 1; if ($z == 2) { print 1 }' . "\n" . 'elsif ($x + 1) { print 1 }', 'Use of uninitialized value $x in addition (+)' ],
+    'undef after a block'      => [ 'my $x; my $c = 0;' . "\n" . 'my $y = $c ? do { 1;' . "\n" . '2 } : $x + 1;', 'Use of uninitialized value $x in addition (+)' ],
+    'undef in the step'        => [ 'my $x; my $c = 0;' . "\n" . 'for (my $i = 0; $i < 2; $i += 1 + $x) {' . "\n" . '$c = 1; if ($c) {' . "\n" . '$c = 2 } }', 'Use of uninitialized value $x in addition (+)' ],
     'undef in minus'           => [ 'my $x;' . "\n" . 'my $y = -$x;', 'Use of uninitialized value $x in negation (-)' ],
 );
 for my $name ( sort keys %certain ) {
@@ -62,6 +64,14 @@ is [ answer("my \$x; \$x = 1 if \@ARGV;\nmy \$y = \$x + 1;") ],
     [ "possible: Use of uninitialized value \$x in addition (+) at FILE line 3.\n", 1 ], 'undef on one way only';
 is [ answer("my \$x = 1; \$x = 'abc' if \@ARGV;\nmy \$y = \$x + 1; \$y = \$x . 'a';") ],
     [ "possible: Argument \$x isn't numeric in addition (+) at FILE line 3.\n", 1 ], 'a word on one way only';
+is [ answer('my $x = "abc"; my $y = $x + 1; $y = $x * 2; $y = $x == $x;') ],
+    [ "certain: Argument \$x isn't numeric in addition (+) at FILE line 2.\n", 1 ], 'perl warns once for a word, and then knows its number';
+is [ answer('our $g = "abc"; sub f { return $g + 1 } f(); f(); my $y = $g + 1;') ],
+    [ "possible: Argument \$g isn't numeric in addition (+) at FILE line 2.\n" x 2, 1 ], 'a sub may have read the number of a word';
+is [ answer('my $x; my $y = $x . ($x = "a") . "c"; print STDERR $x, ($x = "b"); undef;') ], [ "FILE types OK\nFILE syntax OK\n", 0 ], 'an operand is read when its operator runs';
+is [ answer('my $x; print $x, ($x = "a"), "\n";') ], [ "FILE types OK\nFILE syntax OK\n", 0 ], 'and so in a print';
+is [ ( run_perl( 'my $x; print NOPE $x;', '-c', '-MDevel::Rhei' ) )[ 1, 2 ] ], [ "FILE types not checked: print to NOPE, which is not open for that at FILE line 1.\n", 512 ], 'print to a handle that is not open';
+is [ answer('my $x; print STDIN $x;') ], [ "FILE types not checked: print to STDIN, which is not open for that at FILE line 2.\n", 2 ], 'or not for output';
 is [ answer("my \$x;\nfor my \$i (1, 2) { my \$y = \$x . 'a'; \$x = 1 }") ],
     [ "possible: Use of uninitialized value \$x in concatenation (.) or string at FILE line 3.\n", 1 ], 'undef in the first turn only is not certain';
 is [ answer("my \$x;\nmy \$y = \$x + 1;\n\$y = \$x . 'a';") ],
@@ -100,6 +110,33 @@ for (
     is [ ( run_perl( 'sub f { my $x; return $x + 1 }', '-c', '-MDevel::Rhei' ) )[ 1, 2 ] ],
         [ 'certain: Use of uninitialized value $x in addition (+) at FILE line 1.' . "\n", 256 ], 'also without a use line';
     is( ( run_perl( '', '-c', '-MDevel::Rhei' ) )[1], "FILE types OK\nFILE syntax OK\n", 'and one with nothing at all' );
+}
+is [ ( run_perl( "sub f { my \@a = (1); return \$a[0] }\nuse Devel::Rhei; print 1;", '-c' ) )[ 1, 2 ] ],
+    [ "FILE types not checked: it was loaded when part of the program had been read, so use -MDevel::Rhei at FILE line 2.\n", 512 ], 'a use line in the program is too late';
+is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1], "PROBE(Int) at FILE line 1.\nFILE types OK\nFILE syntax OK\n", 'loaded twice' );
+{
+    my %module = (
+        'a tied variable'  => [ 'package M; sub TIESCALAR { bless [] } sub FETCH { $main::g = "s" } tie $main::t, "M"; 1', '\$t, which is tied' ],
+        'a warn handler'   => [ '$SIG{__WARN__} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
+        'a signal handler' => [ '$SIG{USR1} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
+        'an INIT block'    => [ 'INIT { $main::g = "s" } 1', 'an INIT block' ],
+        'a constant'       => [ '$main::g = 1; Internals::SvREADONLY($main::g, 1); 1', '\$g, which cannot be written' ],
+        'another name'     => [ 'package main; our $t; *g = \$t; 1', '\$t, which has another name too' ],
+    );
+    my $lib = "$Run::dir/lib";
+    mkdir $lib or die $!;
+    for my $name ( sort keys %module ) {
+        my ( $code, $why ) = $module{$name}->@*;
+        open my $fh, '>', "$lib/M.pm" or die $!;
+        print $fh $code;
+        close $fh or die $!;
+        my ( undef, $err, $status ) = run_perl( 'use v5.44; use M; our ($g, $t); $g = 1; my $x = $t; $x = $g + 1;', "-I$lib", '-c', '-MDevel::Rhei' );
+        like $err, qr/^FILE types not checked: $why at FILE line 1\.$/, "$name that a module leaves behind";
+    }
+    open my $fh, '>', "$lib/M.pm" or die $!;
+    print $fh 'push @ARGV, undef, []; 1';
+    close $fh or die $!;
+    like( ( run_perl( 'use M; PROBE(@ARGV)', "-I$lib", '-c', '-MDevel::Rhei=PROBE' ) )[1], qr/^PROBE\(Ref \| Str \| Undef\)/, 'what a module puts in @ARGV' );
 }
 {
     my ( $out, $err, $status ) = run_perl( "use v5.44; my \$x; no warnings; my \$y = \$x + 1; say 'ran'; exit 5", '-MDevel::Rhei' );

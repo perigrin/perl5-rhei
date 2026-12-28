@@ -19,7 +19,7 @@ sub expr ( $left = 2 ) {
     return rand() < .6 ? pick(@VARS) : constant() if $left <= 0;
     my $l = $left - 1;
     my $way = int rand 26;
-    return pick(@VARS) if $way < 6;
+    return pick( @VARS, @VARS, '$c1', '$d1' ) if $way < 6;
     return constant()  if $way < 9;
     return '(' . expr($l) . pick(' + ', ' - ', ' * ', ' . ', ' < ', ' == ', ' eq ', ' <=> ', ' cmp ') . expr($l) . ')' if $way < 12;
     return '(' . expr($l) . pick( ' || ', ' && ', ' // ' ) . expr($l) . ')' if $way < 15;
@@ -53,7 +53,7 @@ sub statement () {
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
     return expr() . ";\n" if $way == 3;
     return '(' . join( ', ', pick(@VARS), pick( 'undef', @VARS ), pick(@VARS) ) . ') = (' . list() . ");\n" if $way == 4;
-    return 'PROBE(' . join( ', ', @VARS ) . ");\n" if $way < 7;
+    return 'PROBE(' . join( ', ', @VARS, rand() < .3 ? expr(1) : () ) . ");\n" if $way < 7;
     return pick(@VARS) . ' = ' . expr(1) . pick( ' if ', ' unless ' ) . expr(1) . ";\n" if $way == 7;
     return 'if (' . expr() . ') ' . block() . ( rand() < .5 ? ' else ' . block() : '' ) . "\n" if $way < 11;
     if ( $way < 15 ) {
@@ -63,7 +63,7 @@ sub statement () {
         my $body  = sub { block( $guard->() ) };
         return "$label: while (" . expr(1) . ') ' . $body->() . ( rand() < .3 ? do { local $in_loop = 0; ' continue ' . block() } : '' ) . "\n" if $kind == 0;
         return "$label: until (" . expr(1) . ') ' . $body->() . "\n" if $kind == 1;
-        return "$label: for my \$i$in_loop (" . pick( '@ARGV', '1 .. 2', '1, "a", undef', '[], {}', '@ARGV, @ARGV' ) . ') ' . $body->() . "\n" if $kind == 2;
+        return "$label: for " . ( rand() < .1 ? pick( q($c1), q($d1) ) : "my \$i$in_loop" ) . " (" . pick( '@ARGV', '1 .. 2', '1, "a", undef', '[], {}', '@ARGV, @ARGV' ) . ') ' . $body->() . "\n" if $kind == 2;
         return "$label: for (" . expr(1) . '; ' . expr(1) . '; ' . expr(1) . ') ' . $body->() . "\n" if $kind == 3;
         return "$label: { " . ( $guard->() ) . "\n" . join( '', map { statement() } 1 .. 3 ) . "}\n" if $kind == 4;
         return "$label: while (\$turns++ < 60) " . $body->() . "\n";
@@ -86,7 +86,7 @@ sub statement () {
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
     my $code = "use v5.44; use feature 'defer'; no warnings;\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
-    $code =~ s/our \(\$g1, \$h1\);/our \$g1; our \$h1;/;
+    $code =~ s/our \(\$g1, \$h1\);/our \$g1; our \$h1; my \$c1; our \$d1;/;
     $code .= statement() for 1 .. 4;
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
@@ -97,7 +97,7 @@ sub program () {
         $code .= "}\n";
     }
     $code .= statement() for 1 .. 4;
-    return $code . 'PROBE(' . join( ', ', @VARS ) . ");\n";
+    return $code . "PROBE(\$c1, \$d1);\n" . q{PROBE(} . join( ', ', @VARS ) . ");\n";
 }
 
 # (A call goes only 8 deep: perl 5.44.0 uses freed memory when a defer block that runs for a die needs a larger stack.)

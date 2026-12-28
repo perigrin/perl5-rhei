@@ -13,6 +13,15 @@ is_types 'sub f { if (@ARGV) { [] } } my $x = f(); PROBE($x);', { 2 => 'ArrayRef
 is_types 'sub f { return @ARGV ? undef : 1 } if ((my ($x) = f())) { PROBE($x) }', { 2 => 'Int | Undef' }, 'a list assignment as a test';
 is_types 'my ($x, $y); my ($z) = (($x, $y, $x) = ("w", 1)); PROBE($z);', { 2 => 'Undef' }, 'a list assignment gives its variables, as they are at the end';
 is_types 'my ($x, $y); my ($z) = ((($x, $y) = ("w", 1)), $x = {}); PROBE($z);', { 2 => 'HashRef | Str' }, 'and a later write to one is seen';
+is_types 'g(); my $y; PROBE($y); sub g { $y = "s" }', { 2 => 'Str | Undef' }, 'a my leaves what a sub wrote before it ran';
+is_types 'sub f { my $y; sub g { $y = "s" } PROBE($y) } g(); f();', { 2 => 'Str | Undef' }, 'and so in a sub';
+is_types 'my $x = 1; PROBE($x, $x = "s");', { 2 => 'Str, Str' }, 'an argument is the variable, read when the call begins';
+is_types "sub f { return ('a', 1) }\nPROBE(f());\nPROBE(\@ARGV);", { 3 => 'Str', 4 => 'Str' }, 'an argument that is a list has the types of all its items';
+is_types 'use integer; my $x = 9**9**9; my $y = -$x; PROBE($y);', { 2 => 'Int' }, 'a minus gives a whole number under use integer';
+gives_up 'sub f { 1 } INIT { main->f }', 'an INIT block at FILE line 2', 'a block that runs after the answer';
+gives_up 'my $x; sub f { $x = "s" } BEGIN { main->f } PROBE($x);', 'a BEGIN block at FILE line 2', 'a BEGIN block that calls the program';
+gives_up 'my $x; sub Foo::import { $x = "s" } use Carp; PROBE($x);', 'a sub named import, which a `use` line may call at FILE line 2', 'a sub that a use line may call';
+gives_up 'use English; $_ = 1; $English::ARG = "s"; PROBE($_);', '\$English::ARG, which has another name too at FILE line 2', 'one variable with two names';
 is_types 'sub f { } my $x = f(); my ($y) = f(); PROBE($x, $y);', { 2 => 'Undef, Undef' }, 'an empty sub';
 
 is_types 'my $x = 1; sub f { $x = [] if @ARGV } f(); PROBE($x);', { 2 => 'ArrayRef | Int' }, 'a call may write a captured variable';

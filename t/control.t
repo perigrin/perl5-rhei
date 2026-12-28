@@ -34,6 +34,24 @@ is_types <<~'P', { 3 => 'Str', 4 => 'Str | Undef' }, 'a foreach over the argumen
     for my $i (@ARGV) { PROBE($i); $x = $i }
     PROBE($x);
     P
+is_types <<~'P', { 3 => 'Undef', 5 => 'Undef', 7 => 'Undef', 8 => 'Int | Undef' }, 'a foreach gives its variable back however it is left';
+    my $x; eval { for $x (1, 2) { die "z" } };
+    PROBE($x);
+    O: for my $i (1, 2) { for $x (1, 2) { next O } }
+    PROBE($x);
+    our $y; O: { for $y (1, 2) { last O } }
+    PROBE($y);
+    sub f { for $y (1, 2) { return } } f(); PROBE($y);
+    P
+is_types <<~'P', { 3 => 'Int' }, 'and not before the continue block';
+    my $x; for $x (1, 2) { next if @ARGV; my $z = 1 } continue {
+    PROBE($x) }
+    P
+is_types 'my $x = []; eval { for my $i (1 .. 1e30) { last } $x = 1; }; PROBE($x);', { 2 => 'ArrayRef | Int' }, 'a range may die';
+is_types 'use warnings FATAL => "all"; my $u; eval { exit $u }; PROBE(1);', { 2 => 'Int' }, 'a warning at an exit may die';
+is_types 'use warnings FATAL => "all"; for my $i (1) { eval { last }; PROBE(1) }', { 2 => 'Int' }, 'and at a last that leaves an eval';
+gives_up "use feature 'defer'; no warnings; my \$x = 1; my \$y; {" . 'defer { $y = $x + 1 }' x 6000 . '}',
+    'it takes too much memory to read at FILE line 2', 'thousands of defer blocks';
 is_types <<~'P', { 4 => 'Inf | Int | NaN' }, 'a product stays whole';
     my $x = 1; my $n = 0;
     while ($n++ < 3) { $x *= 2 }

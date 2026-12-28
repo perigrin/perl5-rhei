@@ -9,7 +9,7 @@ our @EXPORT = qw(run_perl types_in is_types gives_up missing);
 our @ARGS;    # for the program
 
 my $limit = 5;    # seconds of processor time for a program; it may have 1 GB, and write 10 MB
-my $dir = tempdir( CLEANUP => 1 );
+our $dir = tempdir( CLEANUP => 1 );
 
 # What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.
 sub run_perl ( $code, @options ) {
@@ -51,7 +51,7 @@ sub missing ( $code, $types ) {
             $line++ while !$types->{$line} && grep { $_ > $line } keys %$types;
             my @types = split /, /, $types->{$line} // 'None';
             for my $kind ( split /, /, $kinds ) {
-                my $type = shift @types // 'None';
+                my $type = ( @types > 1 ? shift @types : $types[0] ) // 'None';    # (the last may be a list)
                 push @missing, "line $line has $kind and not $type" if !grep { " $type " =~ / \Q$_\E / } split( /\|/, $kind ), 'Scalar';
             }
         }

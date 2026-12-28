@@ -60,11 +60,14 @@ All of the program was read, and nothing was found. That does not say that the p
     certain: Reference $x used as a number in numeric gt (>) at FILE line 7.
 
 I<certain>: no value that can come to this place fits. If the program comes there, it goes wrong.
+A word that is used as a number twice is listed once. After the first time perl keeps the number with the
+word, and does not warn again.
 
 I<possible>: some values that can come there fit, and some do not. This is said only of an undef, a word or a
 reference that the program itself makes. Of a value from outside, such as one from C<@ARGV>, nothing is said.
 
-The first two are warnings that perl gives when the program runs. perl does not warn about the third.
+The first two are warnings that perl gives when the program runs, if warnings are on. perl does not warn about
+the third.
 
 =item C<FILE types not checked: WHY at FILE line N.>, status 2
 
@@ -93,7 +96,9 @@ arguments have there. The sub need not exist, and a call of it does nothing to t
 
 The types are C<Undef>, C<True>, C<False>, C<Int>, C<Num>, C<Inf>, C<NaN>, C<Str>, C<DualVar>, C<Glob>,
 C<ArrayRef>, C<HashRef>, C<CodeRef>, C<Ref> for another reference, C<Scalar> for any of these, and C<None> where
-the program never comes.
+the program never comes. A type that is part of another one in the list is left out: C<Int> is part of C<Num>,
+C<Num> of C<Str>, C<False> of C<DualVar>, and C<ArrayRef>, C<HashRef> and C<CodeRef> of C<Ref>. For an argument that is a list,
+this is what any of its items may have.
 
 A type may be wider than what can be there. It is never meant to be narrower: that is a bug, so please report it.
 
@@ -115,7 +120,18 @@ answer holds for this compile, with its constants and its environment.
 
 =item *
 
-It does not see code in modules. A program that calls a sub in a module is not checked.
+It does not see code in modules. A program that calls a sub in a module is not checked. Nor is one whose modules
+leave something behind that runs later: a handler in C<%SIG>, a tied variable, or an C<INIT> block.
+
+=item *
+
+Load it with C<-MDevel::Rhei>. A C<use Devel::Rhei> line in the program comes too late to see what is before it,
+so the program is then not checked.
+
+=item *
+
+It loads C<XSLoader>, which loads C<strict>. So a program that calls C<< strict->import >> and has forgotten
+C<use strict> works with this module and not without it.
 
 =item *
 

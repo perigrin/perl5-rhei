@@ -250,6 +250,8 @@ typedef struct {
     frame *frame;
     bool changed;
     bool defers;                    /* the program has a defer block */
+    bool fatal;                     /* a warning about a way out of an eval may die */
+    int leaving;                    /* how many leave_to are at work, one in another */
     U32 stamp;                      /* the last write */
 } rhei;
 
@@ -324,6 +326,8 @@ glob_var(pTHX_ rhei *r, GV *gv)
     return new_var(aTHX_ r, NULL, gv, SvPVX(full), SvCUR(full));
 }
 
+#define IS_STATEMENT(o) ((o)->type == OP_NEXTSTATE || (o)->type == OP_DBSTATE || \
+                         ((o)->type == OP_NULL && ((o)->was == OP_NEXTSTATE || (o)->was == OP_DBSTATE)))
 #define IS_LOOP_EXIT(type) ((type) == OP_LAST || (type) == OP_NEXT || (type) == OP_REDO)
 
 /* shortcut: a defer block is read again for each place that leaves it, which is slow for one in another in another.
@@ -334,6 +338,8 @@ glob_var(pTHX_ rhei *r, GV *gv)
 static op_t *
 copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
 {
+    const char *was_file = r->file;
+    const line_t was_line = r->line;
     op_t *to = TAKE(&r->memory, 1, op_t), **kid = &to->first;
     OP *from;
     to->type = o->op_type;
@@ -353,6 +359,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         r->line = CopLINE(cCOPo);
         if (!r->first_line) r->first_line = r->line;
         if (file && (!r->file || strNE(file, r->file))) r->file = copy_text(aTHX_ r, file, strlen(file));
+        if (!specialWARN(cCOPo->cop_warnings) && isWARNf_on(cCOPo->cop_warnings, WARN_EXITING)) r->fatal = TRUE;
         if (label) to->label = copy_text(aTHX_ r, label, strlen(label));
         break;
     }
@@ -382,6 +389,10 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             *kid = copy_op(aTHX_ r, cv, from, depth + 1);
             kid = &(*kid)->sibling;
         }
+    if (!IS_STATEMENT(to) && was_line) {        /* a statement has its line up to the end of its block, as perl sees it */
+        r->line = was_line;
+        r->file = was_file;
+    }
     if ((o->op_type == OP_RV2SV || o->op_type == OP_RV2GV) && to->first && to->first->type == OP_GV
         && to->first->callee && isGV_with_GP(to->first->callee))
         to->var = glob_var(aTHX_ r, (GV *)to->first->callee);
@@ -392,6 +403,16 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         else if (k && k->type == OP_GV && k->callee && isGV_with_GP(k->callee)) to->var = glob_var(aTHX_ r, (GV *)k->callee);
     }
     return to;
+}
+
+static bool
+has_require(const op_t *o)
+{
+    const op_t *k;
+    if (o->type == OP_REQUIRE) return TRUE;
+    for (k = o->first; k; k = k->sibling)
+        if (has_require(k)) return TRUE;
+    return FALSE;
 }
 
 /* A `use` line is a BEGIN block of a known shape. By now it has run, and only the code of a module had a part in it. */
@@ -408,6 +429,7 @@ is_use(const op_t *o)
         return FALSE;
     }
     if (o->var >= 0) return FALSE;
+    if (o->type == OP_LEAVESUB && !has_require(o)) return FALSE;
     for (k = o->first; k; k = k->sibling)
         if (!is_use(k)) return FALSE;
     return TRUE;
@@ -429,9 +451,13 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     r->line = r->first_line;
     for (i = 0; i < C_ARRAY_LENGTH(BLOCKS); i++)
         if (strEQ(name, BLOCKS[i])) {
-            if (!is_use(tree)) give_up(aTHX_ r, "%s %s block", name[0] == 'I' ? "an" : "a", name);
+            if (i || !is_use(tree)) give_up(aTHX_ r, "%s %s block", name[0] == 'I' ? "an" : "a", name);
             return;
         }
+    if (strEQ(name, "import") || strEQ(name, "unimport") || strEQ(name, "VERSION")) {
+        give_up(aTHX_ r, "a sub named %s, which a `use` line may call", name);
+        return;
+    }
     sub = TAKE(&r->memory, 1, sub_t);
     sub->root = root;
     sub->name = newSVpv(name, 0);
@@ -581,9 +607,12 @@ leave_to(pTHX_ rhei *r, frame *f, state **way, const state *s)
     if (DEPTH(s) > f->depth) {
         state *copy = copy_state(aTHX_ r, s);
         frame *was = r->frame;
+        if (r->leaving == DEEPEST) { give_up(aTHX_ r, "it takes too much memory to read"); return; }
+        r->leaving++;
         r->frame = f;
         unwind(aTHX_ r, copy, f->depth);
         r->frame = was;
+        r->leaving--;
         s = copy;
     }
     meet(aTHX_ r, way, s);
@@ -782,6 +811,28 @@ takes(op_t *kid, const op_t *taker, type_t t, type_t bad, type_t may)
     kid->may = may;
 }
 
+/* perl warns once for a string that is no number. From then on the variable has its number too. */
+static void
+converted(rhei *r, state *s, items is)
+{
+    const item *i = is.last;
+    const held *h;
+    held one;
+    if (!i) return;
+    one.next = NULL;
+    one.var = i->var;
+    for (h = i->kind == VARIABLE ? &one : i->held; h; h = h->next)
+        if (s->vars[h->var].type & WORD) {
+            if (i->kind == VARIABLE && !r->vars[h->var].hides) s->vars[h->var].type &= ~WORD;
+            s->vars[h->var].type |= STR;
+            if (!(r->here->writes[h->var] & STR)) {
+                r->here->writes[h->var] |= STR;
+                r->vars[h->var].total |= STR;
+                r->changed = TRUE;
+            }
+        }
+}
+
 /* What an arithmetic operator gives. */
 static type_t
 sum_of(OPCODE type, type_t a, type_t b)
@@ -827,9 +878,6 @@ no_rule(pTHX_ rhei *r, const op_t *o)
     else give_up(aTHX_ r, "no rule for %s", PL_op_name[o->type]);
 }
 
-#define IS_STATEMENT(o) ((o)->type == OP_NEXTSTATE || (o)->type == OP_DBSTATE || \
-                         ((o)->type == OP_NULL && ((o)->was == OP_NEXTSTATE || (o)->was == OP_DBSTATE)))
-
 /* The ops from k on, one after another. The last one gives the value. */
 static items
 statements(pTHX_ rhei *r, state *s, op_t *k)
@@ -859,6 +907,14 @@ block_of(pTHX_ rhei *r, state *s, op_t *first, bool has_scope)
     return is;
 }
 
+static int
+kids(const op_t *k)
+{
+    int n = 1;                      /* (one to spare, as there may be none) */
+    for (; k; k = k->sibling) n++;
+    return n;
+}
+
 /* All kids: a list. */
 static items
 all_of(pTHX_ rhei *r, state *s, op_t *k)
@@ -866,6 +922,18 @@ all_of(pTHX_ rhei *r, state *s, op_t *k)
     items is = NOTHING;
     for (; k; k = k->sibling) append(&is, op(aTHX_ r, s, k));
     return is;
+}
+
+/* The variable gets the value back that it has now, on each way out of this scope. */
+static void
+keep_var(pTHX_ rhei *r, state *s, int var)
+{
+    undo *u = TAKE(&r->scratch, 1, undo);
+    u->next = s->undo;
+    u->depth = DEPTH(s) + 1;
+    u->var = var;
+    u->was = s->vars[var];
+    s->undo = u;
 }
 
 /* The variable that an op names. `is_target`: it is about to be written, so a new one need not be undef first. */
@@ -883,15 +951,9 @@ name_var(pTHX_ rhei *r, state *s, op_t *o, bool is_target)
             if (o->private & OPpPAD_STATE) give_up(aTHX_ r, "a state variable");
         }
         else if (r->vars[var].perls) give_up(aTHX_ r, "local %s", r->vars[var].name);
-        else {
-            undo *u = TAKE(&r->scratch, 1, undo);
-            u->next = s->undo;
-            u->depth = DEPTH(s) + 1;
-            u->var = var;
-            u->was = s->vars[var];
-            s->undo = u;
-        }
-        if (!is_target) set(aTHX_ r, s, var, UNSET);
+        else keep_var(aTHX_ r, s, var);
+        /* a `my` clears nothing: what another sub wrote before is still there */
+        if (!is_target) set(aTHX_ r, s, var, r->vars[var].pad && r->vars[var].shared ? (s->vars[var].type & ~UNDEFS) | UNSET : UNSET);
     }
     return var;
 }
@@ -1096,7 +1158,7 @@ static items
 loop(pTHX_ rhei *r, state *s, op_t *o)
 {
     op_t *enter = o->first, *rest = enter ? enter->sibling : NULL, *l = loop_test(rest);
-    slot was;
+    const int depth = DEPTH(s);
     type_t each = NONE;
     bool may_skip = FALSE;
     frame f;
@@ -1104,8 +1166,6 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
     Zero(&f, 1, frame);
     f.kind = IN_LOOP;
     f.label = r->label;
-    was.type = NONE;
-    was.stamp = 0;
     if (enter->type == OP_ENTERITER) {
         op_t *k = enter->first;
         bool is_range;
@@ -1129,8 +1189,9 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
             return NOTHING;
         }
         may_skip = is_range || !list.always;
-        was = s->vars[enter->var];
         if (!each) return NOTHING;      /* for () */
+        if (is_range) may_die(aTHX_ r, s);      /* its ends may be too large */
+        keep_var(aTHX_ r, s, enter->var);
     }
     else if (enter->type != OP_ENTERLOOP) { no_rule(aTHX_ r, enter); return NOTHING; }
     f.up = r->frame;
@@ -1138,7 +1199,7 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
     r->frame = &f;
     go_round(aTHX_ r, s, &f, l && !each ? l->first : NULL, l && l->type == OP_OR, l ? l->first->sibling : rest, enter->var, each, may_skip);
     r->frame = f.up;
-    if (each) s->vars[enter->var] = was;
+    unwind(aTHX_ r, s, depth);
     return s->dead ? NOTHING : anything(aTHX_ r);
 }
 
@@ -1225,6 +1286,7 @@ jump(pTHX_ rhei *r, state *s, op_t *o)
             give_up(aTHX_ r, "no rule for %s with a name that is computed", PL_op_name[o->type]);
             return NOTHING;
         }
+        if (f->kind == EVAL && r->fatal) may_die(aTHX_ r, s);
         while (f->kind == EVAL || (f->kind == IN_LOOP && o->label && (!f->label || strNE(f->label, o->label)))) f = f->up;
         if (f->kind != IN_LOOP) give_up(aTHX_ r, "%s leaves the %s", PL_op_name[o->type], f->kind == SUB ? "sub" : "defer block");
         else leave_to(aTHX_ r, f, o->type == OP_LAST ? &f->last : o->type == OP_NEXT ? &f->next : &f->redo, s);
@@ -1256,11 +1318,12 @@ written_by(rhei *r, state *s, const sub_t *sub, char *seen)
 static items
 call(pTHX_ rhei *r, state *s, op_t *o)
 {
-    op_t *k = o->first, *what = NULL, *last;
+    op_t *k = o->first, *what = NULL, *first, *last;
     sub_t *sub, *found = NULL;
     CV *cv;
     GV *gv;
-    items is = NOTHING;
+    items *is, gives = NOTHING;
+    int i;
     if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
     for (last = k; last && last->sibling; last = last->sibling) NOOP;
     if (last && last->type == OP_NULL && last->was == OP_RV2CV && last->first && last->first->type == OP_GV)
@@ -1269,11 +1332,13 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     cv = isGV_with_GP(what->callee) ? GvCV((GV *)what->callee) : (CV *)what->callee;
     gv = cv ? CvGV(cv) : (GV *)what->callee;
 
-    for (; k != last; k = k->sibling) {
-        const items one = op(aTHX_ r, s, k);
-        if (s->dead) return NOTHING;
-        k->has |= k->type == OP_PUSHMARK ? NONE : scalar_of(r, s, one);
-        append(&is, one);
+    first = k;
+    is = TAKE(&r->scratch, kids(k), items);
+    for (i = 0; k != last; k = k->sibling, i++) is[i] = op(aTHX_ r, s, k);
+    if (s->dead) return NOTHING;
+    for (k = first, i = 0; k != last; k = k->sibling, i++) {        /* the call gets the variables, as they are now */
+        const list_t list = list_of(r, s, is[i]);
+        if (k->type != OP_PUSHMARK) k->has |= list_any(&list);
     }
     for (sub = r->subs; sub; sub = sub->next)       /* the last one, if its address was in use before */
         if (cv && !CvISXSUB(cv) && CvROOT(cv) && sub->root == CvROOT(cv) && strEQ(SvPVX(sub->name), GvNAME(CvGV(cv)))) found = sub;
@@ -1292,15 +1357,14 @@ call(pTHX_ rhei *r, state *s, op_t *o)
         written_by(r, s, found, seen);
     }
     may_die(aTHX_ r, s);
-    is = NOTHING;
     if (!found->gives) s->dead = TRUE;              /* it has not come back so far */
     else {
-        item *i = add_item(aTHX_ r, &is);
-        i->kind = SOME;
-        i->type = found->scalar;
-        i->list = found->list;
+        item *one = add_item(aTHX_ r, &gives);
+        one->kind = SOME;
+        one->type = found->scalar;
+        one->list = found->list;
     }
-    return is;
+    return gives;
 }
 
 /* ---- operators that take values */
@@ -1321,8 +1385,10 @@ binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
     is_b = op(aTHX_ r, s, b);
     if (s->dead) return NOTHING;
     ta = scalar_of(r, s, is_a);
-    tb = scalar_of(r, s, is_b);
     takes(a, o, ta, from_undef ? bad & ~UNDEFS : bad, may);
+    if (!is_string) converted(r, s, is_a);
+    tb = scalar_of(r, s, is_b);
+    if (!is_string) converted(r, s, is_b);
     takes(b, o, tb, bad, may);
     t = sum_of(o->type, ta, tb);
     if (!is_assign) return result(aTHX_ r, s, o, t);
@@ -1351,15 +1417,17 @@ join_strings(pTHX_ rhei *r, state *s, op_t *o)
 {
     const bool is_append = cBOOL(o->private & OPpMULTICONCAT_APPEND), has_target = cBOOL(o->flags & OPf_STACKED);
     op_t *k, *target = NULL;
-    for (k = o->first; k; k = k->sibling) {
-        items is;
+    items *is = TAKE(&r->scratch, kids(o->first), items);
+    int i;
+    for (k = o->first, i = 0; k; k = k->sibling, i++) {
         if (k->type == OP_NULL && !k->first) continue;       /* a constant, which is in the op now */
         if (has_target && (is_append ? k == o->first : !k->sibling)) { target = k; continue; }
         if (k->type == OP_NULL && k->was == OP_PADSV) continue;
-        is = op(aTHX_ r, s, k);
+        is[i] = op(aTHX_ r, s, k);
         if (s->dead) return NOTHING;
-        takes(k, o, scalar_of(r, s, is), NOT_A_STRING, MAYBE_STRING);
     }
+    for (k = o->first, i = 0; k; k = k->sibling, i++)       /* all are there before the first is read */
+        if (is[i].last) takes(k, o, scalar_of(r, s, is[i]), NOT_A_STRING, MAYBE_STRING);
     if (!target) return result(aTHX_ r, s, o, STR);
     if (is_append) takes(target, o, target->var < 0 ? NONE : read_var(r, s, target->var), REFS, MAYBE_STRING);
     return assign_to(aTHX_ r, s, target, STR);
@@ -1368,20 +1436,28 @@ join_strings(pTHX_ rhei *r, state *s, op_t *o)
 static items
 print(pTHX_ rhei *r, state *s, op_t *o)
 {
-    op_t *k = o->first;
+    op_t *k = o->first, *first;
+    items *is;
+    int i;
     if (k && k->type == OP_PUSHMARK) k = k->sibling;
     if (o->flags & OPf_STACKED) {                             /* a handle comes first */
         if (!k || k->type != OP_RV2GV || !k->first || k->first->type != OP_GV) {
             give_up(aTHX_ r, "%s to a handle that is computed", PL_op_name[o->type]);
             return NOTHING;
         }
+        if (!isGV_with_GP(k->first->callee) || !GvIO((GV *)k->first->callee) || !IoOFP(GvIOp((GV *)k->first->callee))) {
+            give_up(aTHX_ r, "%s to %s, which is not open for that", PL_op_name[o->type],
+                    isGV_with_GP(k->first->callee) ? GvNAME((GV *)k->first->callee) : "a handle");
+            return NOTHING;
+        }
         k = k->sibling;
     }
-    for (; k; k = k->sibling) {
-        const items is = op(aTHX_ r, s, k);
-        list_t list;
-        if (s->dead) return NOTHING;
-        list = list_of(r, s, is);
+    first = k;
+    is = TAKE(&r->scratch, kids(k), items);
+    for (i = 0; k; k = k->sibling, i++) is[i] = op(aTHX_ r, s, k);
+    if (s->dead) return NOTHING;
+    for (k = first, i = 0; k; k = k->sibling, i++) {        /* print gets the variables, as they are now */
+        const list_t list = list_of(r, s, is[i]);
         takes(k, o, list_any(&list) | (list.always ? NONE : DUAL), NOT_A_STRING, MAYBE_STRING);
     }
     return value(aTHX_ r, TRUE_ | UNDEF);
@@ -1394,6 +1470,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
 {
     items is;
     type_t t;
+    Size_t i;
     op_t *k = o->first;
     switch (o->type) {
     case OP_PUSHMARK: case OP_ENTER: case OP_UNSTACK: case OP_STUB: case OP_NEXTSTATE: case OP_DBSTATE:
@@ -1441,7 +1518,10 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_EXIT:                                    /* no eval catches it, and the defer blocks of each caller run */
         if (r->defers) { give_up(aTHX_ r, "exit in a program with a defer block"); return NOTHING; }
         is = all_of(aTHX_ r, s, k);
-        if (k && !s->dead) takes(k, o, scalar_of(r, s, is), NOT_A_NUMBER, MAYBE_NUMBER);
+        if (k && !s->dead) {
+            takes(k, o, scalar_of(r, s, is), NOT_A_NUMBER, MAYBE_NUMBER);
+            may_die(aTHX_ r, s);
+        }
         s->dead = TRUE;
         return NOTHING;
 
@@ -1467,6 +1547,10 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         is = value(aTHX_ r, INT);
         is.last->kind = SOME;
         is.last->list.rest = STR;
+        for (i = 0; i < av_count(GvAVn(PL_argvgv)); i++) {   /* a module may have put something there */
+            SV **sv = av_fetch(GvAVn(PL_argvgv), i, 0);
+            is.last->list.rest |= sv ? type_of(aTHX_ *sv) : UNDEF;
+        }
         return is;
 
     case OP_PADSV: case OP_RV2SV: {
@@ -1513,7 +1597,9 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (s->dead) return NOTHING;
         t = scalar_of(r, s, is);
         takes(k, o, t, NOT_A_NUMBER & ~WORD, MAYBE_NUMBER);
-        return result(aTHX_ r, s, o, step_of(t, FALSE, TRUE));
+        t = step_of(t, FALSE, TRUE);
+        if (o->type == OP_I_NEGATE && t & FLOAT) t = (t & ~FLOAT) | INT;
+        return result(aTHX_ r, s, o, t);
     case OP_STRINGIFY:
         while (k && k->type == OP_NULL && !k->first) k = k->sibling;
         if (!k || k->sibling) break;
@@ -1578,7 +1664,7 @@ look_through(pTHX_ rhei *r, sub_t *sub, op_t *o, int *named_by)
         named_by[o->var] = sub->index;
         if (v->pad && o->private & OPpLVAL_INTRO) v->owner = sub->index;
         if (v->gv && o->private & OPpLVAL_INTRO) v->hides = TRUE;
-        if (o->type == OP_ENTERITER) v->loops = TRUE;
+        if (o->type == OP_ENTERITER) v->loops = v->hides = TRUE;
     }
     if (o->type == OP_PUSHDEFER) r->defers = TRUE;
     if (o->type == OP_ENTERSUB) {
@@ -1599,7 +1685,13 @@ look_through(pTHX_ rhei *r, sub_t *sub, op_t *o, int *named_by)
 static void
 look_at_vars(pTHX_ rhei *r)
 {
-    int i;
+    int i, k;
+    /* code of a module that perl runs later, between any two ops */
+    if (PL_warnhook || PL_diehook) give_up(aTHX_ r, "a handler in %%SIG");
+    for (i = 0; PL_psig_ptr && i < SIG_SIZE; i++)
+        if (PL_psig_ptr[i]) give_up(aTHX_ r, "a handler in %%SIG");
+    if (PL_initav && av_count(PL_initav)) give_up(aTHX_ r, "an INIT block");
+    if (PL_main_root && PL_checkav && av_count(PL_checkav)) give_up(aTHX_ r, "a CHECK block");
     for (i = 0; i < r->nvars; i++) {
         var_t *v = &r->vars[i];
         v->first = UNDEF;
@@ -1607,9 +1699,14 @@ look_at_vars(pTHX_ rhei *r)
         if (v->gv) {
             const char *name = GvNAME(v->gv);
             SV *sv = GvSV(v->gv);
+            if (sv && SvTYPE(sv) >= SVt_PVMG && mg_find(sv, PERL_MAGIC_tiedscalar)) give_up(aTHX_ r, "%s, which is tied", v->name);
             v->perls = (GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && SvMAGICAL(sv));
             if (v->perls) continue;
             if (GvIMPORTED_SV(v->gv)) give_up(aTHX_ r, "%s, which is imported", v->name);
+            for (k = 0; k < i; k++)
+                if (r->vars[k].gv && (GvGP(r->vars[k].gv) == GvGP(v->gv) || (sv && GvSV(r->vars[k].gv) == sv)))
+                    give_up(aTHX_ r, "%s, which has another name too", v->name);
+            if (sv && SvREADONLY(sv)) give_up(aTHX_ r, "%s, which cannot be written", v->name);
             v->first = type_of(aTHX_ sv);
             if (v->first & REFS) give_up(aTHX_ r, "%s, which had a reference before the program ran", v->name);
         }
@@ -1829,12 +1926,17 @@ import(const char *class, ...)
     int i;
   CODE:
     PERL_UNUSED_VAR(class);
+    if (MY_CXT.program) for (i = 1; i < items; i++) av_push(MY_CXT.program->asked, newSVsv(ST(i)));
     if (PL_phase != PERL_PHASE_START || MY_CXT.program) XSRETURN_EMPTY;
     Newxz(r, 1, rhei);
     r->last_sub = &r->subs;
     r->keep = newAV();
     r->asked = newAV();
     for (i = 1; i < items; i++) av_push(r->asked, newSVsv(ST(i)));
+    if (CopLINE(PL_curcop)) {       /* it is 0 for -M */
+        r->line = CopLINE(PL_curcop);
+        give_up(aTHX_ r, "it was loaded when part of the program had been read, so use -MDevel::Rhei");
+    }
     MY_CXT.program = r;
     MY_CXT.original = PL_peepp;
     PL_peepp = rhei_peep;

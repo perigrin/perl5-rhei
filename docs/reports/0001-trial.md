@@ -19,12 +19,12 @@ nothing that the analysis must have was missing. The open question is not the op
 |---|---|
 | Shared cases on paths | 15 of 15 |
 | All other shared cases | 41 pass, 385 are not checked, as they have something without a rule, 3 get a type that is right and wider than the case wants |
-| Random programs, with each type held to the values perl has | more than 20,000 programs. A type was too narrow in some, for four different reasons; all are dealt with |
+| Random programs, with each type held to the values perl has | more than 30,000 programs. A type was too narrow in some, for four different reasons; all are dealt with |
 | `make test`, `make distcheck`, `make disttest` on perl 5.44.0 with threads | pass |
 
 Two notes on how the cases are counted:
 
-- A case may allow a type that is wider than what perl can show. The module sometimes gives a narrower one, such as
+- A case may accept a wider type than perl can show. The module sometimes gives a narrower one, such as
   after a `local` ends. That passes only if it leaves out no value that perl has when the case runs.
 - The three wider types are safe answers. They are not among the 15.
 
@@ -32,6 +32,16 @@ The random programs come from `xt/random.t`. They found faults that neither the 
 The four reasons: `defer` when a sub dies; `exit` with a `defer` open; a variable that a list assignment sets
 twice; and `defer` in a block without a scope, which is perl's own fault (below). A shared case that is not on paths gave
 a fifth: a value that `local` hides before it is read.
+
+Then an independent review tried to break the module by hand, with what the random programs do not have. It found 16 more faults. The worst:
+
+- `my $y` was taken to clear what another sub had written to `$y`. It does not;
+- `last`, `die` or `return` out of `for $x (…)` did not give `$x` its old value back;
+- the second use of a word as a number was "certain", and perl warns only for the first;
+- some lines were wrong after a nested block.
+
+15 are fixed, each with a test. The other is in "Known limits": loading the module also loads `strict`. **So expect more faults of
+this kind.** They come from what perl does and hardly anyone writes down, not from the method.
 
 ## What the optree has lost
 
@@ -134,16 +144,19 @@ Not possible from the optree, whatever the effort:
 - "Certain" means that the place goes wrong if the program comes to it, not that the program does.
 - The cost grows with variables times branches, as each state has a slot for every variable. About 4,000 statements with a variable each is the
   most it reads. It then says that it takes too much memory. Nested `defer` blocks get there much earlier.
+- Loading the module loads `XSLoader`, and that loads `strict`. A program that calls `strict->import` without `use strict` works with
+  the module and fails without it. This is the one known way in which a program can notice the module.
+- Code in a module that perl runs at any time (a handler, a tie, an `INIT` block) stops the check.
 - It is tied to perl 5.44. Another version may have other ops.
 
 ## Quantity of code
 
 | Part | Lines |
 |---|---|
-| `Rhei.xs`, all of the module | 1,862 |
+| `Rhei.xs`, all of the module | 1964 |
 | `lib/Devel/Rhei.pm` without its documentation | 10 |
-| Tests in `t/` | 517 |
-| Checks in `xt/` | X517 |
+| Tests in `t/` | 581 |
+| Checks in `xt/` | 199 |
 
 The first draft was in Perl with a hook in C. It was replaced, as the module was to be all C.
 
