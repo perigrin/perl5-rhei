@@ -150,7 +150,7 @@ enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_
 /* touched: when it was last written, in any state. fixed: it may be a constant, and then a write to it dies. */
 /* many: it stands for any number of things, so a write to it adds. taken: something else than its own name or container
  * leads to it, on some way. */
-typedef struct { U8 how, kind; bool many, taken, fixed; UV touched; UV a; U32 b; SV *text; } atom_t;
+typedef struct { U8 how, kind; bool many, taken, fixed, deferred; UV touched; UV a; U32 b; SV *text; } atom_t;
 typedef struct { U32 n; const atom *at; } members;
 
 typedef struct { type_t type; set_t set; } value_t;
@@ -171,6 +171,7 @@ typedef struct op_t {
     PADOFFSET targ;
     int var;                        /* the variable it works on, or -1 */
     int *more, nmore;               /* those of a foreach with several, or $a and $b of a sort */
+    line_t cop_line;                /* of the statement that perl runs then, which gives its line to a wrong call */
     SV *callee;                     /* of a gv: its glob, or the sub itself */
     SV *method, *klass;             /* the method that is called, and the class where the search starts if it says so */
     HV *stash;                      /* the package it is in */
@@ -185,6 +186,7 @@ typedef struct op_t {
     const struct op_t *taker;       /* that operator */
     type_t bad, may;                /* what does not fit there, and what may not */
     set_t texts;                    /* the strings that were followed as a reference */
+    line_t says_line;               /* or 0, for its own */
     const char *says;               /* what is always wrong here, unless it is */
     const signature_t *sig;
     bool is_join;                   /* a stringify that was a join of one scalar */
@@ -251,6 +253,7 @@ typedef struct {
     const char *file, *label;
     line_t line;
     line_t first_line;              /* of the sub that is copied */
+    line_t cop_line;                /* of the last statement that is still there */
     HV *stash;                      /* and its package */
     bool is_method;                 /* and whether it starts as a method of a class with fields does */
     sub_t *here;
@@ -515,9 +518,12 @@ join(pTHX_ rhei *r, value_t a, value_t b)
     v.set = both(aTHX_ r, a.set, b.set);
     if (v.type & TEXTS && a_listed && b_listed) v.type |= LISTED;
     if (v.set && !(v.type & LISTED)) v.set = texts_only(aTHX_ r, v.set, FALSE);
-    else if (r->sets[v.set].n > MOST_TEXTS && r->sets[texts_only(aTHX_ r, v.set, TRUE)].n > MOST_TEXTS) {
-        v.type &= ~LISTED;
-        v.set = texts_only(aTHX_ r, v.set, FALSE);
+    else if (r->sets[v.set].n > MOST_TEXTS) {
+        const set_t texts = texts_only(aTHX_ r, v.set, TRUE);       /* (which may move the sets) */
+        if (r->sets[texts].n > MOST_TEXTS) {
+            v.type &= ~LISTED;
+            v.set = texts_only(aTHX_ r, v.set, FALSE);
+        }
     }
     return v;
 }
@@ -656,6 +662,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
 {
     const char *was_file = r->file;
     const line_t was_line = r->line;
+    line_t cop_line = r->cop_line;
     op_t *to = TAKE(&r->memory, 1, op_t), **kid = &to->first;
     OP *from;
     to->type = o->op_type;
@@ -664,6 +671,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     to->targ = o->op_targ;
     to->var = -1;
     to->stash = r->stash;
+    to->cop_line = r->cop_line;
     if (depth > DEEPEST) { give_up(aTHX_ r, "it is nested too deeply"); return to; }
 
     switch (o->op_type) {
@@ -673,7 +681,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         break;
     case OP_NEXTSTATE: case OP_DBSTATE: {
         const char *label = CopLABEL(cCOPo), *file = CopFILE(cCOPo);
-        r->line = CopLINE(cCOPo);
+        r->line = r->cop_line = CopLINE(cCOPo);
         if (!r->first_line) r->first_line = r->line;
         if (file && (!r->file || strNE(file, r->file))) r->file = copy_text(aTHX_ r, file, strlen(file));
         if (!specialWARN(cCOPo->cop_warnings) && isWARNf_on(cCOPo->cop_warnings, WARN_EXITING)) r->fatal = TRUE;
@@ -785,7 +793,12 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         for (from = cUNOPo->op_first; from; from = OpSIBLING(from)) {
             *kid = copy_op(aTHX_ r, cv, from, depth + 1);
             kid = &(*kid)->sibling;
+            if ((PL_opargs[o->op_type] & OA_CLASS_MASK) == OA_LOGOP) {        /* each way starts after the test */
+                if (from == cUNOPo->op_first) cop_line = r->cop_line;
+                else r->cop_line = cop_line;
+            }
         }
+    if (o->op_type == OP_LEAVE || o->op_type == OP_LEAVETRY || o->op_type == OP_LEAVELOOP) r->cop_line = to->cop_line;
     if (!IS_STATEMENT(to) && was_line) {        /* a statement has its line up to the end of its block, as perl sees it */
         r->line = was_line;
         r->file = was_file;
@@ -925,7 +938,7 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     unsigned i;
     if (r->gave_up) return;
     r->file = NULL;
-    r->line = r->first_line = 0;
+    r->line = r->first_line = r->cop_line = 0;
     r->is_method = FALSE;
     ENTER;
     SAVETMPS;
@@ -980,6 +993,7 @@ typedef struct {
     node node;
     value_t v;                      /* of a cell; or the set that a name leads to */
     set_t classes;                  /* what it is blessed into, with ABSENT if it may not be */
+    set_t bound;                    /* of a BY_WRITE cell: what was there once, which perl may have made it for good when it was read */
     const shape *shape;             /* of an array or a hash */
 } leaf;
 
@@ -1035,7 +1049,7 @@ struct pin { pin *up; const items *is; int n; };        /* what is held while so
 /* A loop, an eval or a sub that is open, or a defer block that runs, with the states that leave it on each way */
 struct frame {
     frame *up;
-    enum { SUB, IN_LOOP, EVAL, DEFER } kind;
+    enum { SUB, IN_LOOP, EVAL, DEFER, SORT } kind;
     const char *label;
     int depth;
     state *next, *last, *redo, *dies, *out;
@@ -1186,9 +1200,10 @@ meet_leaves(pTHX_ rhei *r, const leaf *a, const leaf *b)
     if (a == b) return a;
     l.v = join(aTHX_ r, a->v, b->v);
     l.classes = meet_classes(aTHX_ r, a->classes, b->classes);
+    l.bound = both(aTHX_ r, a->bound, b->bound);
     if (a->shape && b->shape && a->shape != b->shape)
         l.shape = (r->atoms[a->node.key].kind == ARRAY ? meet_arrays : meet_hashes)(aTHX_ r, a->shape, b->shape);
-    if (l.v.type == a->v.type && l.v.set == a->v.set && l.classes == a->classes && l.shape == a->shape) return a;
+    if (l.v.type == a->v.type && l.v.set == a->v.set && l.classes == a->classes && l.bound == a->bound && l.shape == a->shape) return a;
     to = TAKE(&r->scratch, 1, leaf);
     *to = l;
     r->grew = TRUE;
@@ -1268,7 +1283,7 @@ content(pTHX_ rhei *r, const state *s, atom cell)
     if (cell == ABSENT) return of_type(UNDEF);
     l = find(s->map, cell);
     if (r->atoms[cell].how == BY_WRITE) {       /* what is there now, as another argument may have put something there */
-        set_t all = just(aTHX_ r, cell), was;
+        set_t all = both(aTHX_ r, just(aTHX_ r, cell), l ? l->bound : 0), was;
         value_t v = l ? l->v : of_type(UNDEF);
         U32 i;
         atom c;
@@ -1276,7 +1291,9 @@ content(pTHX_ rhei *r, const state *s, atom cell)
             was = all;
             EACH(r, was, i, c) if (r->atoms[c].how == BY_WRITE) {
                 const atom holder = (atom)r->atoms[c].a, part = r->atoms[c].b;
+                const leaf *at = find(s->map, c);
                 all = both(aTHX_ r, all, part == THE_REST ? cells_in(aTHX_ r, s, holder) : cells_of_part(aTHX_ r, s, holder, part));
+                if (at) all = both(aTHX_ r, all, at->bound);
             }
         } while (all != was);
         EACH(r, all, i, c) if (c != cell) {
@@ -1391,6 +1408,19 @@ put_shape(pTHX_ rhei *r, state *s, atom container, const shape *to)
         r->atoms[container].touched = ++r->now;
         return;
     }
+    if (r->atoms[container].deferred) {         /* an argument may have been read when the part was there */
+        const shape *was = parts(s, container);
+        U32 i;
+        for (i = 0; i <= was->n; i++) {
+            const atom later = atom_by(aTHX_ r, BY_WRITE, CELL, container, i < was->n ? was->at[i].part : THE_REST);
+            const set_t there = without(aTHX_ r, i < was->n ? was->at[i].cells : cells_in(aTHX_ r, s, container), ABSENT);
+            if (!there || !find(s->map, later)) continue;
+            l = new_leaf(aTHX_ r, s, later);
+            if (both(aTHX_ r, l->bound, there) == l->bound) continue;
+            l->bound = both(aTHX_ r, l->bound, there);
+            put(aTHX_ r, s, l);
+        }
+    }
     l = new_leaf(aTHX_ r, s, container);
     l->shape = to;
     put(aTHX_ r, s, l);
@@ -1456,7 +1486,11 @@ typedef struct { atom a; set_t own; } aging;       /* the thing, and the parts t
 static atom
 aged(pTHX_ rhei *r, const aging *g, atom a)
 {
-    if ((r->atoms[a].how == BY_WRITE || r->atoms[a].how == BY_PIECE || r->atoms[a].how == BY_LAST) && r->atoms[a].a == g->a) return atom_by(aTHX_ r, r->atoms[a].how, CELL, older(aTHX_ r, g->a), r->atoms[a].b);
+    if ((r->atoms[a].how == BY_WRITE || r->atoms[a].how == BY_PIECE || r->atoms[a].how == BY_LAST) && r->atoms[a].a == g->a) {
+        const atom old = older(aTHX_ r, g->a);
+        r->atoms[old].deferred = r->atoms[g->a].deferred;
+        return atom_by(aTHX_ r, r->atoms[a].how, CELL, old, r->atoms[a].b);
+    }
     return a == g->a || has_atom(r, g->own, a) ? older(aTHX_ r, a) : a;
 }
 
@@ -1486,6 +1520,7 @@ age_leaves(pTHX_ rhei *r, const aging *g, const node *n, state *to)
         leaf new = *l;
         U32 i;
         new.v.set = aged_set(aTHX_ r, g, l->v.set);
+        new.bound = aged_set(aTHX_ r, g, l->bound);
         if (l->shape) {
             shape *copy = NULL;
             const set_t rest = aged_set(aTHX_ r, g, l->shape->rest);
@@ -1504,7 +1539,7 @@ age_leaves(pTHX_ rhei *r, const aging *g, const node *n, state *to)
         new.node.key = aged(aTHX_ r, g, l->node.key);
         if (r->atoms[l->node.key].how == BY_PART && r->atoms[l->node.key].kind == NAME)     /* what a closure sees */
             if (r->atoms[l->node.key].a == g->a) new.node.key = atom_by(aTHX_ r, BY_PART, NAME, older(aTHX_ r, g->a), r->atoms[l->node.key].b);
-        if (new.node.key != l->node.key || new.v.set != l->v.set || new.shape != l->shape) {
+        if (new.node.key != l->node.key || new.v.set != l->v.set || new.bound != l->bound || new.shape != l->shape) {
             const leaf *old = new.node.key != l->node.key ? find(to->map, new.node.key) : NULL;
             leaf *it = TAKE(&r->scratch, 1, leaf);
             *it = new;
@@ -1596,6 +1631,7 @@ walk_set(pTHX_ rhei *r, const state *s, set_t set)
             int v;
             for (v = 0; v < sub->nsees; v++) walk_set(aTHX_ r, s, name_now(s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->sees[v])));
         }
+        walk_set(aTHX_ r, s, l->bound);
         walk_set(aTHX_ r, s, l->v.set);         /* shortcut: goes as deep as the longest chain of references, which is that of atoms */
         if (l->shape) {
             for (k = 0; k < l->shape->n; k++) walk_set(aTHX_ r, s, l->shape->at[k].cells);
@@ -2438,6 +2474,7 @@ made_now(pTHX_ rhei *r, state *s, set_t cells)
     atom a;
     do {
         was = cells;
+        EACH(r, was, i, a) if (r->atoms[a].how == BY_WRITE && find(s->map, a)) cells = both(aTHX_ r, cells, ((const leaf *)find(s->map, a))->bound);
         EACH(r, was, i, a) if (r->atoms[a].how == BY_WRITE)
             cells = both(aTHX_ r, cells, without(aTHX_ r, vivify_part(aTHX_ r, s, (atom)r->atoms[a].a, r->atoms[a].b, FALSE), ABSENT));
     } while (cells != was);
@@ -3567,6 +3604,7 @@ elem(pTHX_ rhei *r, state *s, op_t *o)
         EACH(r, is[0].first->e.cells, i, h) if (h != WORLD && h != ABSENT) {
             const atom later = atom_by(aTHX_ r, BY_WRITE, CELL, h, got.first->holder ? got.first->part : THE_REST);
             make(aTHX_ r, s, later);
+            r->atoms[h].deferred = TRUE;
             got.first->e.cells = both(aTHX_ r, got.first->e.cells, just(aTHX_ r, later));
         }
         got.first->path = 0;
@@ -3825,9 +3863,15 @@ list_slice(pTHX_ rhei *r, state *s, op_t *o)
     }
     if (at->always < at->n || at->more) got->parity = 3;
     if (want_of(r, o) != G_LIST) {
-        if (got->n == got->always && !got->more && got->n && l->always) is[0] = a_list(aTHX_ r, list_from(aTHX_ r, got, got->n - 1));
-        else { const entry e = list_any(aTHX_ r, got); return one_value(aTHX_ r, with_type(aTHX_ r, read_entry(aTHX_ r, s, &e), UNDEF)); }
-        return one_value(aTHX_ r, scalar_of(aTHX_ r, s, is[0]));
+        items last = NOTHING;                   /* the last, which is still the variable that it was */
+        entry e;
+        if (got->n == got->always && !got->more && got->n && l->always) e = got->at[got->n - 1];
+        else {
+            const entry any = list_any(aTHX_ r, got), undef = entry_of(of_type(UNDEF));
+            e = join_entries(aTHX_ r, &any, &undef);
+        }
+        add_item(aTHX_ r, &last)->e = e;
+        return last;
     }
     if (!l->n && !l->more) return NOTHING;                      /* nothing gives nothing */
     return l->always ? a_list(aTHX_ r, got) : any_number(aTHX_ r, list_any(aTHX_ r, got));
@@ -4545,7 +4589,7 @@ static items
 loop(pTHX_ rhei *r, state *s, op_t *o)
 {
     op_t *enter = o->first, *rest = enter ? enter->sibling : NULL, *l = loop_test(rest);
-    const int depth = DEPTH(s);
+    int depth;
     bool may_skip = FALSE;
     const bool is_foreach = enter && enter->type == OP_ENTERITER;
     rounds each;
@@ -4561,11 +4605,13 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
         if (!l) { no_rule(aTHX_ r, enter); return NOTHING; }
         if (l->first->type == OP_ITER && l->first->private & OPpITER_REFALIAS) { give_up(aTHX_ r, "a foreach that aliases by reference"); return NOTHING; }
         if (!over_what(aTHX_ r, s, enter, &each, &may_skip)) return s->dead ? NOTHING : anything(aTHX_ r);
+        depth = DEPTH(s);                       /* (a `local` in the list lasts longer) */
         for (i = -1; i < enter->nmore; i++) keep_name(aTHX_ r, s, r->vars[i < 0 ? enter->var : enter->more[i]].key);
         HOLD(r, p, &each.over, 1);
         HOLD(r, q, &each.array, 1);
     }
     else if (enter->type != OP_ENTERLOOP) { no_rule(aTHX_ r, enter); return NOTHING; }
+    if (!is_foreach) depth = DEPTH(s);
     f.up = r->frame;
     f.depth = DEPTH(s);
     r->frame = &f;
@@ -4603,6 +4649,9 @@ static atom code_of(pTHX_ rhei *r, const sub_t *sub);
 
 /* A block that runs once for each item: of a map, a grep or a sort. names: they lead to the items while it runs.
  * Gives what the block gave. is_test: the state in *yes is where it held. */
+static void leave_with(pTHX_ rhei *r, frame *f, state *s, items is);
+static items given_by(pTHX_ rhei *r, const frame *f, int want);
+
 static void
 run_for_each(pTHX_ rhei *r, state *s, op_t *block, atom by, const int *names, int n, items over, entry one, const op_t *o, state **yes, list_t **gave)
 {
@@ -4635,7 +4684,23 @@ run_for_each(pTHX_ rhei *r, state *s, op_t *block, atom by, const int *names, in
                 append(&is, cells_at(aTHX_ r, cells, 0, 0));
                 append(&is, cells_at(aTHX_ r, cells, 0, 0));
             }
-            is = by ? call_sub(aTHX_ r, turn, by, n ? NULL : &is, o, G_SCALAR) : op(aTHX_ r, turn, block);
+            if (o->type == OP_SORT && !by) {        /* `return` ends the block alone */
+                const int want = r->want;
+                frame f;
+                Zero(&f, 1, frame);
+                f.kind = SORT;
+                f.up = r->frame;
+                f.depth = DEPTH(turn);
+                r->frame = &f;
+                r->want = G_VOID;               /* (so says wantarray there) */
+                is = op(aTHX_ r, turn, block);
+                leave_with(aTHX_ r, &f, turn, is);
+                r->frame = f.up;
+                r->want = want;
+                if (f.out) *turn = *f.out;
+                is = given_by(aTHX_ r, &f, G_SCALAR);
+            }
+            else is = by ? call_sub(aTHX_ r, turn, by, n ? NULL : &is, o, G_SCALAR) : op(aTHX_ r, turn, block);
             if (!turn->dead) {
                 list_t *all = read_list(aTHX_ r, turn, is);     /* map gives copies */
                 *gave = *gave ? list_join(aTHX_ r, *gave, all) : all;
@@ -4731,6 +4796,7 @@ sort_list(pTHX_ rhei *r, state *s, op_t *o)
     }
     over = all_of(aTHX_ r, s, k);
     if (s->dead) return NOTHING;
+    if (want_of(r, o) == G_SCALAR) return value(aTHX_ r, UNDEF);        /* perl does not sort then */
     l = list_of(aTHX_ r, over);
     if (!l->n && !l->more) return NOTHING;
     one = list_any(aTHX_ r, l);
@@ -4846,7 +4912,8 @@ jump(pTHX_ rhei *r, state *s, op_t *o)
         }
         if (f->kind == EVAL && r->fatal) may_die(aTHX_ r, s);
         while (f->kind == EVAL || (f->kind == IN_LOOP && o->label && (!f->label || strNE(f->label, o->label)))) f = f->up;
-        if (f->kind != IN_LOOP) give_up(aTHX_ r, "%s leaves the %s", PL_op_name[o->type], f->kind == SUB ? "sub" : "defer block");
+        if (f->kind == SORT) may_die(aTHX_ r, s);               /* perl finds no loop there */
+        else if (f->kind != IN_LOOP) give_up(aTHX_ r, "%s leaves the %s", PL_op_name[o->type], f->kind == SUB ? "sub" : "defer block");
         else leave_to(aTHX_ r, f, o->type == OP_LAST ? &f->last : o->type == OP_NEXT ? &f->next : &f->redo, s);
     }
     s->dead = TRUE;
@@ -5241,6 +5308,8 @@ code_at(pTHX_ rhei *r, state *s, op_t *k)
     return op(aTHX_ r, s, k);
 }
 
+static atom first_atom(const rhei *r, set_t set) { return r->sets[set].at[0]; }
+
 /* A call of what a value leads to. If that may be several subs, each is a way of its own. */
 static items
 call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
@@ -5270,7 +5339,7 @@ call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     EACH(r, to, i, a) {
         state *way = copy_state(aTHX_ r, s);
         items got;
-        if (a == WORLD) got = unseen(aTHX_ r, way, o->flags & OPf_STACKED ? args : cells_at(aTHX_ r, cells_in(aTHX_ r, s, r->sets[lead(aTHX_ r, s, r->args)].at[0]), 0, 0), o, want);
+        if (a == WORLD) got = unseen(aTHX_ r, way, o->flags & OPf_STACKED ? args : cells_at(aTHX_ r, cells_in(aTHX_ r, s, first_atom(r, lead(aTHX_ r, s, r->args))), 0, 0), o, want);
         else got = call_sub(aTHX_ r, way, a, o->flags & OPf_STACKED ? &args : NULL, o, want);
         if (r->gave_up) { s->dead = TRUE; return NOTHING; }
         if (way->dead) continue;
@@ -5287,9 +5356,10 @@ call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
 static void
 wrong_call(pTHX_ rhei *r, state *s, SV *why)
 {
-    if (r->caller && !r->caller->says) {
+    if (why && r->caller && !r->caller->says) {
         av_push(r->keep, SvREFCNT_inc_simple_NN(why));
         r->caller->says = SvPV_nolen(why);
+        r->caller->says_line = r->caller->cop_line;
     }
     may_die(aTHX_ r, s);
     s->dead = TRUE;
@@ -5308,6 +5378,15 @@ parameter(pTHX_ rhei *r, state *s, const op_t *o, int var, value_t v, bool may_m
 }
 
 /* A signature takes the arguments from @_, as copies. */
+/* perl names five, and then has three dots. */
+static void
+one_more_name(pTHX_ SV *names, SV *name, U32 *n)
+{
+    ++*n;
+    if (*n <= 5) Perl_sv_catpvf(aTHX_ names, "%s'%" SVf "'", *n > 1 ? ", " : "", SVfARG(name));
+    else if (*n == 6) sv_catpvs(names, ", ...");
+}
+
 static void
 signature(pTHX_ rhei *r, state *s, const op_t *o)
 {
@@ -5358,40 +5437,44 @@ signature(pTHX_ rhei *r, state *s, const op_t *o)
         SV *names = sv_newmortal();
         const shape *h;
         U32 wrong = 0;
-        bool maybe = FALSE;
+        bool dies = FALSE, exact = TRUE;        /* exact: perl's text is known */
         sv_setpvs(names, "");
+        if (!sig->slurpy) {                     /* those that it does not know, in the order in which they are given */
+            const list_t *tail = held[0].first->list;
+            exact = tail->n == tail->always && !tail->more;
+            for (k = 0; k < tail->n; k += 2) {
+                set_t texts;
+                U32 j;
+                if (!known_texts(aTHX_ r, tail->at[k].v, &texts) || r->sets[texts].n != 1) { exact = FALSE; continue; }
+                for (j = 0; j < sig->nnamed && sig->named[j].name != r->sets[texts].at[0]; j++) NOOP;
+                if (j == sig->nnamed) one_more_name(aTHX_ names, r->atoms[r->sets[texts].at[0]].text, &wrong);
+            }
+        }
         put_pairs(aTHX_ r, s, just(aTHX_ r, all), &held[0]);
+        if (wrong && exact) {
+            wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Unrecognized named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))));
+            LET_GO(r, p);
+            return;
+        }
+        sv_setpvs(names, "");
+        wrong = 0;
         for (k = 0; k < sig->nnamed; k++) {
             const named_t *one = &sig->named[k];
             const set_t cells = cells_of_part(aTHX_ r, s, all, one->name);
             const set_t there = without(aTHX_ r, cells, ABSENT);
-            if (one->required && !there) Perl_sv_catpvf(aTHX_ names, "%s'%" SVf "'", wrong++ ? ", " : "", SVfARG(r->atoms[one->name].text));
-            if (one->required && cells != there) maybe = TRUE;
+            if (one->required && !there) one_more_name(aTHX_ names, r->atoms[one->name].text, &wrong);
+            if (one->required && there && cells != there) exact = FALSE;
             parameter(aTHX_ r, s, o, one->var, contents(aTHX_ r, s, there), !one->required && cells != there);
             put_part(aTHX_ r, s, all, one->name, just(aTHX_ r, ABSENT));
         }
         h = parts(s, all);
-        if (!sig->slurpy) {
-            bool first = TRUE;
-            for (k = 0; k < h->n; k++) {
-                if (h->at[k].cells == just(aTHX_ r, ABSENT)) continue;
-                maybe = TRUE;
-                if (has_atom(r, h->at[k].cells, ABSENT)) continue;
-                if (first) { sv_setpvs(names, ""); wrong = 0; first = FALSE; }
-                Perl_sv_catpvf(aTHX_ names, "%s'%" SVf "'", wrong++ ? ", " : "", SVfARG(r->atoms[h->at[k].part].text));
-            }
-            if (wrong && !first) {
-                wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Unrecognized named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))));
-                LET_GO(r, p);
-                return;
-            }
-        }
-        if (wrong) {
-            wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Missing required named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))));
+        if (!sig->slurpy)
+            for (k = 0; k < h->n; k++) if (!has_atom(r, h->at[k].cells, ABSENT)) { dies = TRUE; exact = FALSE; }
+        if (wrong || dies) {
+            wrong_call(aTHX_ r, s, exact ? sv_2mortal(Perl_newSVpvf(aTHX_ "Missing required named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))) : NULL);
             LET_GO(r, p);
             return;
         }
-        PERL_UNUSED_VAR(maybe);                 /* (that it may die was said above) */
         if (sig->slurpy == '@') {
             const list_t *tail = held[0].first->list;
             held[0] = tail->n || tail->more ? any_number(aTHX_ r, list_any(aTHX_ r, tail)) : NOTHING;
@@ -6204,7 +6287,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         takes(of, o, look(r, s, v), UNDEFS | PLAIN, 0);
         classes = b.names;
         any = b.any;
-        if (v.type & (GLOB | GREF)) { give_up(aTHX_ r, "a method of a file handle"); return NOTHING; }
+        if (v.type & (GLOB | GREF) || look(r, s, v) & GREF) outside = TRUE;         /* a method of IO::File, which perl loads */
         if (v.type & (TEXTS & ~GLOB)) {
             set_t texts;
             if (known_texts(aTHX_ r, limit(aTHX_ r, v, TEXTS), &texts)) classes = both(aTHX_ r, classes, texts);
@@ -6236,7 +6319,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                     w.misses = TRUE;
                     continue;
                 }
-                if (io && isGV_with_GP(io) && GvIOp(io)) { give_up(aTHX_ r, "a method of a file handle"); return NOTHING; }
+                if (io && isGV_with_GP(io) && GvIOp(io)) { outside = TRUE; continue; }
                 w.misses = FALSE;
                 find_method(aTHX_ r, s, class, name, FALSE, TRUE, &w);
                 if (w.misses) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Can't locate object method \"%" SVf "\" via package \"%" SVf "\"", SVfARG(name), SVfARG(class)));
@@ -6397,9 +6480,9 @@ print(pTHX_ rhei *r, state *s, op_t *o)
     if (s->dead) return NOTHING;
     for (; k; k = k->sibling, is++) {                       /* print gets the variables, as they are now */
         const list_t *l = read_list(aTHX_ r, s, *is);
-        takes(k, o, of_list(aTHX_ r, s, l) | MAYBE_NONE(l), NOT_A_STRING, MAYBE_STRING);
+        takes(k, o, of_list(aTHX_ r, s, l) | MAYBE_NONE(l), o->type == OP_WARN ? UNDEFS : NOT_A_STRING, MAYBE_STRING);
     }
-    return value(aTHX_ r, TRUE_ | UNDEF);
+    return value(aTHX_ r, o->type == OP_WARN ? TRUE_ : TRUE_ | UNDEF);
 }
 
 /* -- the functions of arrays and hashes */
@@ -6471,6 +6554,18 @@ push_or_unshift(pTHX_ rhei *r, state *s, op_t *o)
 }
 
 /* shift and pop: the array without that one, which the op gives. */
+/* What shift, pop or delete gives. Where there was none it is an undef like any other, not a part that is missing. */
+static entry
+taken_out(pTHX_ rhei *r, const state *s, const entry *e)
+{
+    entry to = fix(aTHX_ r, s, e);
+    if (has_atom(r, to.cells, ABSENT)) {
+        to.cells = without(aTHX_ r, to.cells, ABSENT);
+        to.mixed = TRUE;
+    }
+    return to;
+}
+
 static items
 shift_or_pop(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -6523,7 +6618,7 @@ shift_or_pop(pTHX_ rhei *r, state *s, op_t *o)
     }
     if (!cells) cells = just(aTHX_ r, ABSENT);
     from = cells_at(aTHX_ r, cells, 0, 0);
-    from.first->e = fix(aTHX_ r, s, &from.first->e);
+    from.first->e = taken_out(aTHX_ r, s, &from.first->e);
     return from;
 }
 
@@ -6674,7 +6769,7 @@ delete_part(pTHX_ rhei *r, state *s, op_t *o)
         if (!key.type) continue;
         one = element(aTHX_ r, s, in.first, key, FALSE);
         one.first->path = 0;
-        one.first->e = fix(aTHX_ r, s, &one.first->e);
+        one.first->e = taken_out(aTHX_ r, s, &one.first->e);
         append(&all, one);
         EACH(r, in.first->e.cells, j, h) {
             const bool sure = r->sets[in.first->e.cells].n == 1 && !r->atoms[h].many && i < l->always;
@@ -6747,6 +6842,28 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
     return result(aTHX_ r, s, o, of_type(gives));
 }
 
+/* A list in parentheses. In scalar context it is its last item, and those before it are only run. */
+static items
+list_or_last(pTHX_ rhei *r, state *s, op_t *o)
+{
+    op_t *k = o->first;
+    items *each;
+    U32 n = 0;
+    if (want_of(r, o) != G_SCALAR) return all_of(aTHX_ r, s, k);
+    each = each_of(aTHX_ r, s, k, NULL);
+    if (!k || s->dead) return NOTHING;
+    for (; k->sibling; k = k->sibling) {
+        if (k->type != OP_PUSHMARK && !(k->type == OP_NULL && !k->first) && want_of(r, k) != G_VOID) break;     /* a list that a function takes */
+        n++;
+    }
+    if (!k->sibling) return each[n];
+    {
+        items all = NOTHING;
+        for (k = o->first; k; k = k->sibling) append(&all, *each++);
+        return all;
+    }
+}
+
 static items
 rule(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -6786,14 +6903,16 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             return block_of(aTHX_ r, s, k, TRUE);
         case OP_AASSIGN:
             return in_place(aTHX_ r, s, o);
-        case OP_NULL: case OP_LIST: case OP_NOT:     /* a test may be turned round in place of its `not` */
+        case OP_LIST:
+            return list_or_last(aTHX_ r, s, o);
+        case OP_NULL: case OP_NOT:                   /* a test may be turned round in place of its `not` */
             return all_of(aTHX_ r, s, k);
         default:
             break;
         }
         break;
     case OP_LIST:
-        return all_of(aTHX_ r, s, k);
+        return list_or_last(aTHX_ r, s, o);
     case OP_LEAVE: case OP_SCOPE: case OP_LINESEQ:
         return block_of(aTHX_ r, s, k, o->type != OP_SCOPE);
     case OP_LEAVELOOP:
@@ -6851,6 +6970,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         else if (is_target(k)) {
             is = target_of(aTHX_ r, s, k);
             if (!s->dead && !r->gave_up) write_item(aTHX_ r, s, is.last, of_type(UNSET));
+            if (k->type == OP_PADSV) return s->dead ? NOTHING : is;     /* undef of a `my` gives the variable */
         }
         else break;
         return value(aTHX_ r, UNSET);
@@ -7093,7 +7213,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         v = taken(aTHX_ r, s, k->sibling, o, each[1], NOT_A_NUMBER, MAYBE_NUMBER);
         converted(aTHX_ r, s, each[1]);
         if (o->private & OPpREPEAT_DOLIST && want_of(r, o) == G_LIST) {
-            const list_t *l = read_list(aTHX_ r, s, each[0]);
+            const list_t *l = list_of(aTHX_ r, each[0]);           /* the same variables each time, and no copies */
             set_t texts;
             if (known_texts(aTHX_ r, v, &texts) && r->sets[texts].n == 1) {
                 const IV n = SvIV(sv_mortalcopy(r->atoms[r->sets[texts].at[0]].text));
@@ -7171,7 +7291,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         return result(aTHX_ r, s, o, of_type(STR));
     case OP_MULTICONCAT:
         return join_strings(aTHX_ r, s, o);
-    case OP_PRINT: case OP_SAY:
+    case OP_PRINT: case OP_SAY: case OP_WARN:            /* (a handler in %SIG stops the reading elsewhere) */
         return print(aTHX_ r, s, o);
     default:
         break;
@@ -7518,7 +7638,7 @@ answer_for(pTHX_ rhei *r, op_t *o)
         }
     }
     if (o->says && !o->fine) {
-        PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->line);
+        PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->says_line ? o->says_line : o->line);
         n++;
     }
     if (o->lost) {

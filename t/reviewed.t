@@ -233,4 +233,90 @@ is_types <<~'P', { 4 => 'Int | Undef', 6 => 'Int | Undef', 7 => 'Str | Undef' },
     for (@a) { $n = 'one' } PROBE($n);
     P
 
+is_types <<~'P', { 3 => 'Undef, Undef', 4 => 'Undef', 5 => 'Undef, Int', 6 => 'Int | Undef' }, 'what an empty array gives is an argument too';
+    my (%h, @l); sub f ($p = 1, $q = 2) {
+        PROBE($p, $q) } f(shift @l, pop @l); sub g {
+        PROBE(@_) } g(delete $h{x}, delete @h{"y"}); sub h ($p = 1, $q = 2) {
+        PROBE($p, $q) } h(pop @l); @l = 1 if @ARGV; sub i ($p = "a") {
+        PROBE($p) } i(pop @l);
+    P
+
+# ---- the review of arguments and signatures
+
+ok ref types_in( "use v5.44;\n" . join( '', map { my $v = $_; "my \$v$v;\n" . join( '', map { "\$v$v = [] if \$ARGV[$_];\n" } 1 .. 18 ) . join '', map { "\$v$v = \"a${v}x$_\" if \$ARGV[$_];\n" } 1 .. 15 } 1 .. 100 ) . "PROBE(\$v1);\n" ), 'many sets of many members';
+
+is_types <<~'P', { 3 => 'ArrayRef', 6 => 'ArrayRef', 8 => 'HashRef' }, 'a list in scalar context is its last item';
+    sub h :prototype($) ($p) { return $p } my ($x, $y) = ([], 1); no warnings; my $r = h(($y, $x));
+    PROBE($r);
+    no feature 'signatures'; sub i ($) { return $_[0] }
+    my $z = []; $r = i((undef, $z));
+    PROBE($r);
+    $r = \(scalar(($y, $x))); $$r = {};
+    PROBE($x);
+    P
+finds 'sub h :prototype($) ($p) { return $p } no warnings; my $r = h((1, 2));', '', 'and counts as one argument';
+is_types <<~'P', { 4 => 'Int, ArrayRef', 6 => 'ArrayRef, ArrayRef' }, 'and so is one of a list slice';
+    no feature 'signatures'; sub h ($) { $_[0] = []; return }
+    my ($x, $y) = (1, 2); h(($x, $y)[1]);
+    PROBE($x, $y);
+    my $r = \(scalar(($x, 2)[0])); $$r = [];
+    PROBE($x, $y);
+    P
+is_types <<~'P', { 3 => 'ArrayRef', 5 => 'HashRef', 7 => 'ArrayRef | Int', 9 => 'ArrayRef | Int, ArrayRef | Int' }, 'x repeats the variables themselves';
+    my $x = 1; sub f { $_[0] = [] } f(($x) x 2);
+    PROBE($x);
+    $_ = {} for ($x) x 2;
+    PROBE($x);
+    my @a = (1, 2); $_ = [] for (@a) x 2; $x = $a[0];
+    PROBE($x);
+    my @b = map { $_ = 3 } ($x) x @a; my @c = ($x) x 2;
+    PROBE($x, $c[1]);
+    P
+is_types <<~'P', { 3 => 'ArrayRef | Int', 5 => 'ArrayRef | Int', 7 => 'Int | Undef' }, 'a sort block is a place of its own';
+    my $m = 1; my @a = sort { $m = []; return 0 } 2, 1;
+    PROBE($m);
+    no warnings; for (1) { my $n = 1; eval { my @b = sort { $n = []; next } 2, 1 };
+        PROBE($n) }
+    my $w = 5; sub f { my @a = sort { $w = wantarray; 0 } 1, 2; return } my $x = f();
+    PROBE($w);
+    P
+is_types <<~'P', { 3 => 'ArrayRef | Int | Undef', 5 => 'ArrayRef | Int | Undef', 7 => 'ArrayRef | Int | Undef' }, 'an argument that was read when it was there stays that one';
+    our %h; sub f { $h{a} = 1; my $s = $_[0]; delete $h{a}; $h{a} = []; return $_[0] } my $r = f($h{a});
+    PROBE($r);
+    our @a; sub g { $a[0] = 1; my $s = $_[0]; shift @a; push @a, []; return $_[0] } $r = g($a[0]);
+    PROBE($r);
+    sub i { $h{b} = 1; my $s = defined $_[0]; delete $h{b}; $h{b} = []; return $_[0] } $r = i($h{b});
+    PROBE($r);
+    P
+is_types <<~'P', { 3 => 'ArrayRef', 5 => 'ArrayRef', 7 => 'Int' }, 'local in the list of a loop lasts longer than the loop';
+    no warnings; our $g = 3; for (local $g = []) { }
+    PROBE($g);
+    sub f { our $h = 1; 1 for local $h = []; return $h } my $x = f();
+    PROBE($x);
+    $_ = 5 for (my $q = []);
+    PROBE($q);
+    P
+is_types <<~'P', { 3 => 'ArrayRef', 5 => 'HashRef', 7 => 'Int' }, 'undef $x gives $x';
+    my $x = 1; $_ = [] for undef $x;
+    PROBE($x);
+    no feature 'signatures'; sub f { $_[0] = {} } f(undef($x));
+    PROBE($x);
+    my $r = \undef($x); $$r = 1;
+    PROBE($x);
+    P
+is_types <<~'P', { 3 => 'Undef, Undef', 5 => 'ArrayRef' }, 'sort in scalar context';
+    no warnings; my @a = (2, 1); sub f { return sort @a } my $s = f(); my $t = sort @a;
+    PROBE($s, $t);
+    $s = f() // [];
+    PROBE($s);
+    P
+{
+    my $chain = "sub f0 { return \$_[0] }\n" . join '', map { "sub f$_ { f${\($_-1)}(\$_[0]); return f${\($_-1)}(\@_) }\n" } 1 .. 40;
+    my $start = time;
+    types_in("use v5.44; no feature 'signatures';\n${chain}my \$x = f40(1);\nPROBE(\$x);\n");
+    ok time - $start < 20, 'a deep chain of calls ends';
+}
+finds "sub f (\$x) { return }\nif (\@ARGV < 1) {\n    f();\n}", q(certain: Too few arguments for subroutine 'main::f' (got 0; expected 1) at FILE line 3.), 'the line that perl gives a call which is alone in its block';
+finds 'sub f (:$a, :$b, :$c, :$d, :$e, :$g) { return } f();', q(certain: Missing required named parameters 'a', 'b', 'c', 'd', 'e', ... to subroutine 'main::f' at FILE line 2.), 'at most five names';
+
 done_testing;

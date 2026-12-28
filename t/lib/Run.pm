@@ -52,7 +52,8 @@ sub missing ( $code, $types ) {
             my ( $line, $kinds ) = /^real (\d+): (.*)$/;
             # caller gives the line of the `if` for a lone statement in its block, where a warning gives that of the statement
             $line++ while !$types->{$line} && grep { $_ > $line } keys %$types;
-            my @types = split /, /, $types->{$line} // 'None';
+            my @types = grep { $_ ne 'None' } split /, /, $types->{$line} // '';     # (None: it gave an empty list there)
+            @types = 'None' if !@types;
             @types = join ' ', @types if ( split /\n/, $code )[ $line - 1 ] =~ /PROBE\(.*[\@%]\w+,/;    # a list before the last may have any length
             for my $kind ( split /, /, $kinds ) {
                 my $type = ( @types > 1 ? shift @types : $types[0] ) // 'None';    # (the last may be a list)

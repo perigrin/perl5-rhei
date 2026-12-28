@@ -10,8 +10,9 @@ my $first    = $ENV{RHEI_SEED}     // 1;
 
 our @VARS = qw($a1 $b1 $g1 $h1);
 our @ARRAYS = qw(@l1 @k1);    # a `my` and an `our`, as the hashes are
-my @HASHES = qw(%m1 %n1);
+our @HASHES = qw(%m1 %n1);
 our ( $depth, $in_loop, $in_sub, $in_defer );
+our $main = '';             # the package of f1, f2 and f3, if it is not this one
 our $nest = 0;               # how many expressions this one is in
 
 sub pick (@from) { return $from[ rand @from ] }
@@ -56,7 +57,7 @@ sub items () {
         'keys ' . pick(@HASHES), 'values ' . pick(@HASHES), 'reverse(' . pick( @ARRAYS, list() ) . ')',
         'map { ' . pick( '$_', '($_, 1)', '()', '$_ => ' . expr(0), expr(1) ) . ' } ' . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ),
         'grep { ' . pick( '$_', 'defined', '!ref', 'ref $_ eq "ARRAY"', expr(1) ) . ' } ' . pick( @ARRAYS, list() ),
-        'sort(' . pick( '', '{ $a <=> $b } ', '{ $b cmp $a } ', 'f1 ', '{ ' . expr(0) . ' } ' ) . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ) . ')',
+        'sort(' . pick( '', '{ $a <=> $b } ', '{ $b cmp $a } ', "${main}f1 ", '{ ' . expr(0) . ' } ' ) . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ) . ')',
         '@l1[0, 1]', '@k1[1, -1]', '@m1{"a", "c"}', '@n1{' . pick(@VARS) . ', "b"}', '%m1{"a", "b"}', '%l1[0, 1]',
         '@$ra', '@{$ra}[0, 1]', 'keys %$rh', 'values %$rh', '%$rh', '$rf->(' . expr(0) . ')',
         'splice(' . pick(@ARRAYS) . pick( '', ', 1', ', 0, 1', ', 1, 1, ' . expr(0) ) . ')',
@@ -64,11 +65,87 @@ sub items () {
     );
 }
 
+my @CLASSES = qw(C1 C1 C2 C2 C3 Pt Kid);
+my @METHODS = qw(m1 m1 m2 m2 m3 set get x size new);
+
+# $o and $p are objects of packages, and $q of a class with fields
+sub object () { return pick( qw($o $o $p $p $q $q), place() ) }
+
+sub arguments_of () {
+    my $way = int rand 4;
+    return $way == 0 ? '' : '(' . ( $way == 1 ? list() : $way == 2 ? place() : items() ) . ')';
+}
+
+sub object_expr ($l) {
+    my $way = int rand 19;    # (a pick would write each of them, and what is in them)
+    return 'eval { ' . object() . '->' . pick(@METHODS) . arguments_of() . ' }' if $way < 5;
+    return 'eval { ' . pick(@CLASSES) . '->' . pick(@METHODS) . arguments_of() . ' }' if $way == 5;
+    return 'eval { ' . pick(@CLASSES) . '->new(' . pick( '', 'x => ' . expr(0), 'a => 1', '@ARGV' ) . ') }' if $way == 6;
+    return pick( '$o->m1', '$p->m1' ) . arguments_of() if $way == 7;
+    return pick( '$q->get', '$q->x', '(scalar($q->all))', '$o->{n}', '$p->[0]' ) if $way < 10;
+    return '$q->set(' . expr($l) . ')' if $way == 10;
+    return '($o->{n} = ' . expr($l) . ')' if $way == 11;
+    return '(bless ' . pick( '{}', '[]', '[' . expr(0) . ']', '$ra', '$rh', '$rs', '$o', '$p', '\\my $new' ) . ', ' . pick( map { qq("$_") } qw(C1 C2 C3 0 ARRAY) ) . ')' if $way == 12;
+    return 'eval { bless ' . place() . ', ' . pick( '"C1"', '"C2"', place() ) . ' }' if $way == 13;
+    return pick(qw(ref blessed reftype)) . '(' . object() . ')' if $way == 14;
+    return '(' . object() . ' isa ' . pick(@CLASSES) . ')' if $way == 15;
+    return 'eval { ' . object() . '->' . pick(qw(can isa)) . '(' . pick( map { qq("$_") } @METHODS, @CLASSES ) . ') }' if $way == 16;
+    return 'eval { my $name = ' . pick( '"m1"', '"m2"', '$rf', '@ARGV ? "m1" : "m2"' ) . '; ' . object() . '->$name' . arguments_of() . ' }';
+}
+
+sub object_statement () {
+    my $way = int rand 10;
+    return '$o = ' . pick( 'C1->new', 'bless({n => ' . expr(1) . '}, "C1")', 'C1->new(' . list() . ')', '(eval { $p->new } // $o)' ) . "\n    if (reftype(\$o) // '') ne 'HASH' || rand() < .5;\n" if $way == 0;
+    return '$p = bless [' . items() . '], ' . pick( '"C2"', '"C1"' ) . ";\n"         if $way == 1;
+    return '$q = ' . pick( 'Pt->new', 'Kid->new', 'Pt->new(x => ' . expr(1) . ')', 'Kid->new(x => ' . expr(1) . ')' ) . ";\n" if $way == 2;
+    return 'bless ' . pick(qw($ra $rh $rs $o $rf)) . ', ' . pick( '"C1"', '"C2"', '"C3"' ) . ";\n" if $way == 3;
+    return '@C2::ISA = ' . pick( '"C1"', '("C3", "C1")', '()' ) . ";\n"             if $way == 4 && rand() < .3;
+    my $it   = pick( '$o', '$p', '$q', pick(@VARS) );
+    my $test = pick( "ref $it", "blessed $it", "defined blessed $it", "$it isa C1", "$it isa Pt", "ref($it) eq 'C1'", "reftype($it) eq 'ARRAY'", "blessed $it && $it->can('m2')", "blessed $it && $it->isa('C1')", "ref $it ne 'C2'" );
+    return "if ($test) { PROBE($it, ref $it);\n" . statement() . "} else { PROBE($it);\n" . statement() . "}\n" if $way < 7;
+    return pick( '$q->set', '$o->m1', '$p->m1' ) . '(' . items() . ");\n"          if $way == 7;
+    return 'PROBE(); $z1 = eval { ' . pick( object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . ") }; warn \$@ if \$@;\n" if $way == 8;
+    return 'PROBE($o, $p, $q, $q->x, $q->get, $q->all, $o->{n}, $p->[0], ref $o, blessed $p, reftype $q);' . "\n";
+}
+
+# The packages and classes, each with some methods
+sub method ( $word, $name, @more ) {
+    local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 1, 0, 0, 1 );
+    my ( $signature, $start, @names ) = parameters();
+    if ( $word eq 'sub' && $signature ) { $signature =~ s/^\(/(\$self = undef, /; $signature =~ s/, \$p1,/, \$p1 = 2,/ }
+    my $self = $word eq 'method' || $signature ? '' : rand() < .5 ? 'my $self = shift; ' : 'my ($self) = @_; ';
+    local @VARS   = ( @VARS, @names, '$self', @more );
+    local @ARRAYS = rand() < .3 ? ( @ARRAYS, '@_' ) : @ARRAYS;
+    return "$word $name $signature { " . ( $start =~ s/(?=my \$p1 = shift|my \(\$p1)/$self/r . ( $start =~ /my \$p1 = shift|my \(\$p1/ ? '' : $self ) ) . "\n" . join( '', map { statement() } 1, 2 ) . "}\n";
+}
+
+sub classes () {
+    local $main = 'main::';
+    my $super = pick( '$self->SUPER::m1(1)', '$self->SUPER::m1(@_)', 'eval { $self->SUPER::m2 }' );
+    my $code  = 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]', 'scalar(@_)' ) . '}, ref($c) || $c }' . "\n" . method( 'sub', 'm1' ) . method( 'sub', 'm2' ) . "}\n";
+    $code .= "package C2 { our \@ISA; BEGIN { }\n" . pick( method( 'sub', 'm1' ), "sub m1 { my \$self = shift; return $super }\n", '' ) . "}\n" =~ s/ BEGIN \{ \}//r;
+    $code =~ s/ BEGIN \{ \}//;
+    $code .= "package C3 { " . method( 'sub', 'm3' ) . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' ) . "}\n";
+    my $param = 'field $x :param ' . pick( '', ':reader ' ) . pick( '= ', '//= ', '||= ' ) . constant() . '; ';
+    my $has_x = $param =~ /reader/;
+    local $depth = 1;
+    $code .= "class Pt { $param field \$y" . pick( '', ' = ' . expr(1), ' = $x' ) . '; field @fl' . pick( '', ' = (' . items() . ')', ' = ($x, $y)' ) . '; field %fh' . pick( '', ' = (a => ' . expr(1) . ')' ) . ";\n";
+    my @fields = qw($x $y $y $fl[0] $fh{a});
+    if ( rand() < .4 ) { local ( @VARS, $in_loop, $in_sub ) = ( @VARS, @fields ); $in_loop = 0; $in_sub = 0; $code .= 'ADJUST { ' . statement() . "}\n" }
+    $code .= ( $has_x ? '' : 'method x { return $x } ' ) . 'method get { return $y } method all { return @fl } method size { return scalar(%fh) } method set ($v = undef, @) { $y = $v; push @fl, $v if @fl < 9; return $self }' . "\n";
+    {
+        local @ARRAYS = ( @ARRAYS, '@fl' );
+        $code .= method( 'method', 'm1', @fields ) . method( 'method', 'm2', @fields );
+    }
+    $code .= "}\nclass Kid :isa(Pt) { field \$z = " . expr(1) . "; method m3 { return \$z } " . pick( '', method( 'method', 'm1', '$z' ), 'method x { return $self->SUPER::x }' ) . "}\n";
+    return $code;
+}
+
 # $ra, $rh, $rs and $rf always lead to an array, a hash, a scalar and a sub
 sub ref_expr ($l) {
     return pick(
         '$$rs', '($$rs ' . pick( '=', '.=', '||=' ) . ' ' . expr($l) . ')', 'scalar(@$ra)', '$#$ra', '$rf->(' . pick( '', list() ) . ')', '&$rf()',
-        '\\' . place(), '\\' . pick( @ARRAYS, @HASHES ), 'sub { ' . expr($l) . ' }', '$ra', '$rh', '$rs', '$rf', '\\&f1', '\\"abc"', '(\\(' . items() . '))[0]',
+        '\\' . place(), '\\' . pick( @ARRAYS, @HASHES ), 'sub { ' . expr($l) . ' }', '$ra', '$rh', '$rs', '$rf', "\\&${main}f1", '\\"abc"', '(\\(' . items() . '))[0]',
         'eval { $rh->{c}{a} }', 'eval { ' . place() . '->[0] }', 'eval { @{' . place() . '} }', 'eval { $$rs->() }', '(ref ' . place() . ' eq ' . pick( '"ARRAY"', '"HASH"', '"CODE"', '"SCALAR"', '""' ) . ')',
     );
 }
@@ -95,6 +172,7 @@ sub ref_statement () {
 }
 
 sub data_expr ($l) {
+    return object_expr($l) if rand() < .25;
     return ref_expr($l) if rand() < .35;
     my $way = int rand 12;
     return part()                                                       if $way < 4;
@@ -108,6 +186,7 @@ sub data_expr ($l) {
 }
 
 sub data_statement () {
+    return object_statement() if rand() < .3;
     return ref_statement() if rand() < .5;
     my $way    = int rand 16;
     my $array  = pick(@ARRAYS);
@@ -162,7 +241,7 @@ sub expr ( $left = 2 ) {
     return '"' . pick(@VARS) . ' x ' . pick(@VARS) . '"' if $way == 21;
     return pick( '++', '--' ) . pick(@VARS) if $way == 22;
     return '(' . pick(@VARS) . pick( '++', '--' ) . ')' if $way == 23;
-    return call_to( 'f' . pick( 1, 2, 3 ) ) if $way == 24;
+    return call_to( $main . 'f' . pick( 1, 2, 3 ) ) if $way == 24;
     return 'do { ' . join( '; ', map { expr($l) } 1 .. pick( 1, 2 ) ) . ' }';
 }
 
@@ -214,13 +293,15 @@ sub statement () {
         local ( $in_loop, $in_defer ) = ( 0, 1 );
         return 'defer ' . block('1;') . "\n";    # (caller gives a wrong line for a lone statement)
     }
-    return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . call_to( 'f' . pick( 1, 2, 3 ) ) . ";\n";
+    return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . call_to( $main . 'f' . pick( 1, 2, 3 ) ) . ";\n";
 }
 
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
-    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\";\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
-    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] };};
+    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
+    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$o; our \$p; my \$q;};
+    $code .= classes();
+    $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
     $code .= statement() for 1 .. 4;
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
@@ -249,6 +330,14 @@ sub unsaid ($code) {
         next if $lines[ $line - 1 ] !~ /^PROBE\(\);/;
         next if $what =~ /^Reference/;    # perl has no warning for that
         $certain++;
+        if ( $what =~ /^C|^Too|^Req|^Unr/ ) {
+            for my $said (@Run::SAID) {
+                my @turns = split /^real $line: *$/m, $said;
+                shift @turns;
+                push @unsaid, "line $line: certain, but perl does not say: $what" if grep { index( $_, "$what at FILE line $line" ) < 0 && index( $_, "$what (perhaps" ) < 0 } @turns;
+            }
+            next;
+        }
         my ( $how, $op ) = $what =~ /^(Use of uninitialized value|Argument).*? (?:isn't numeric )?in (.*)/;
         for my $said (@Run::SAID) {
             my @turns = split /^real $line: *$/m, $said;

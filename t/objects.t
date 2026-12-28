@@ -231,4 +231,6 @@ finds <<~'P', q(possible: Can't locate object method "run" via package "Fake" at
     $db->run;
     P
 
+finds 'my $u; warn $u, 1; warn bless({}, "Dog");', 'certain: Use of uninitialized value $u in warn at FILE line 2.', 'warn';
+
 done_testing;
