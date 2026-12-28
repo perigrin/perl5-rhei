@@ -4,6 +4,9 @@
 #include "EXTERN.h"
 #include "perl.h"
 #include "XSUB.h"
+#ifndef OPpSELF_IN_PAD
+#define OPpSELF_IN_PAD 0x40            /* perl.h takes the name away again */
+#endif
 
 /* ---- memory: blocks that are given back all at once */
 
@@ -135,7 +138,7 @@ type_of(pTHX_ SV *sv)
 
 typedef U32 atom;
 typedef U32 set_t;                  /* 0 is the empty one */
-enum { CELL = 1, ARRAY, HASH, CODE, GLOB_, TEXT, NAME };        /* NAME: which cells or containers a variable leads to */
+enum { CELL = 1, ARRAY, HASH, FIELDS, CODE, GLOB_, TEXT, NAME };        /* NAME: which cells or containers a variable leads to */
 enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_PIECE, BY_LAST };    /* what made it. BY_WRITE: an
                                        element that will be there, once an argument that stands for it is written to.
                                        BY_PIECE: a part of the string in a cell, as substr gives to a sub */
@@ -169,6 +172,10 @@ typedef struct op_t {
     int var;                        /* the variable it works on, or -1 */
     int *more, nmore;               /* those of a foreach with several, or $a and $b of a sort */
     SV *callee;                     /* of a gv: its glob, or the sub itself */
+    SV *method, *klass;             /* the method that is called, and the class where the search starts if it says so */
+    HV *stash;                      /* the package it is in */
+    bool is_super, found;           /* found: the method was there on some way */
+    const char *lost;               /* and what perl says if not */
     value_t constant;
     bool is_ref;                    /* and that is a reference to it */
     U32 count;                      /* and to a list of so many */
@@ -189,6 +196,9 @@ typedef struct run run;
 typedef struct sub_t {
     struct sub_t *next;
     const OP *root;
+    HV *stash;                      /* its package */
+    bool is_method;                 /* of a class with fields */
+    bool is_inner;                  /* and one that perl makes, for the fields or ADJUST */
     SV *name, *full;                /* full: as perl says it when the arguments are wrong */
     op_t *tree;
     line_t line;                    /* its first line, and file */
@@ -242,6 +252,7 @@ typedef struct {
     line_t line;
     line_t first_line;              /* of the sub that is copied */
     HV *stash;                      /* and its package */
+    bool is_method;                 /* and whether it starts as a method of a class with fields does */
     sub_t *here;
     atom env;                       /* %ENV, or 0 */
     UV now;                         /* how many writes there were */
@@ -273,6 +284,14 @@ give_up(pTHX_ rhei *r, const char *why, ...)
     sv_vcatpvf(r->gave_up, why, &args);
     va_end(args);
     Perl_sv_catpvf(aTHX_ r->gave_up, " at %s line %" LINE_Tf, r->file ? r->file : PL_origfilename, r->line);
+}
+
+/* A text that is needed up to the end. */
+static SV *
+keep_text(pTHX_ rhei *r, SV *text)
+{
+    av_push(r->keep, text);
+    return text;
 }
 
 static const char *
@@ -593,7 +612,7 @@ pad_var(pTHX_ rhei *r, CV *cv, PADOFFSET targ)
     if (!targ || (SSize_t)targ > PadnamelistMAX(names)) return -1;
     name = PadnamelistARRAY(names)[targ];
     if (!name || !PadnamePV(name) || !PadnameLEN(name)) return -1;
-    while (PadnameOUTER(name)) {        /* it is declared further out, and this slot says where */
+    while (PadnameOUTER(name) && !(CvIsMETHOD(cv) && PadnameIsFIELD(name))) {   /* it is declared further out, and this slot says where */
         const PADOFFSET at = targ = PARENT_PAD_INDEX(name);
         cv = CvOUTSIDE(cv);
         if (!cv || !CvPADLIST(cv)) { give_up(aTHX_ r, "a variable of a sub that is gone"); return -1; }
@@ -644,6 +663,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     to->private = o->op_private;
     to->targ = o->op_targ;
     to->var = -1;
+    to->stash = r->stash;
     if (depth > DEEPEST) { give_up(aTHX_ r, "it is nested too deeply"); return to; }
 
     switch (o->op_type) {
@@ -682,6 +702,35 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         to->sig = sig;
         break;
     }
+    case OP_METHOD_NAMED: case OP_METHOD_SUPER: case OP_METHOD_REDIR: case OP_METHOD_REDIR_SUPER:
+        to->method = keep_text(aTHX_ r, newSVsv(cMETHOPo_meth));
+        to->is_super = o->op_type == OP_METHOD_SUPER || o->op_type == OP_METHOD_REDIR_SUPER;
+        if (o->op_type == OP_METHOD_REDIR || o->op_type == OP_METHOD_REDIR_SUPER) to->klass = keep_text(aTHX_ r, newSVsv(cMETHOPo_rclass));
+        break;
+    case OP_METHOD:
+        break;
+    case OP_METHSTART: {
+        r->is_method = TRUE;
+        const UNOP_AUX_item *aux = cUNOP_AUXo->op_aux;
+        const int n = aux ? (int)aux[0].uv : 0, params = o->op_private & OPpINITFIELDS ? pad_var(aTHX_ r, cv, 2) : -1;
+        int i;
+        to->var = pad_var(aTHX_ r, cv, 1);
+        to->count = (U32)(params + 1);
+        to->nmore = 2 * n;
+        to->more = TAKE(&r->memory, 2 * n + 1, int);
+        for (i = 0; i < n; i++) {
+            to->more[2 * i] = pad_var(aTHX_ r, cv, aux[2 + 2 * i].uv);
+            to->more[2 * i + 1] = (int)aux[3 + 2 * i].uv;
+        }
+        break;
+    }
+    case OP_INITFIELD:
+        to->var = pad_var(aTHX_ r, cv, o->op_targ);
+        to->count = (U32)cUNOP_AUXo->op_aux[0].uv;
+        to->nmore = 1;
+        to->more = TAKE(&r->memory, 1, int);
+        to->more[0] = pad_var(aTHX_ r, cv, 1);
+        break;
     case OP_PARAMTEST: case OP_PARAMSTORE:
         if (o->op_targ) to->var = pad_var(aTHX_ r, cv, o->op_targ);
         break;
@@ -691,6 +740,10 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         break;
     case OP_CONST: {
         SV *sv = cSVOPo_sv;         /* a copy, as to ask a number for its text changes it */
+        if (sv && SvTYPE(sv) == SVt_PVCV) {             /* the fields of a parent class */
+            to->callee = keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(sv));
+            break;
+        }
         if (sv && SvROK(sv) && !SvOBJECT(SvRV(sv)) && !SvROK(SvRV(sv)) && SvTYPE(SvRV(sv)) < SVt_PVAV && !isGV(SvRV(sv))) {
             to->is_ref = TRUE;
             sv = SvRV(sv);
@@ -820,6 +873,25 @@ is_use(const op_t *o)
     return TRUE;
 }
 
+/* It writes to nothing but its own variables. */
+static bool
+does_nothing(const op_t *o)
+{
+    const op_t *k;
+    switch (o->type) {
+    case OP_LEAVESUB: case OP_LINESEQ: case OP_NEXTSTATE: case OP_DBSTATE: case OP_NULL: case OP_STUB: case OP_RETURN: case OP_PUSHMARK:
+    case OP_CONST: case OP_SHIFT: case OP_SASSIGN: case OP_RV2AV: case OP_GV:
+        break;
+    case OP_PADSV:
+        if (o->private & OPpLVAL_INTRO) break;
+        /* FALLTHROUGH */
+    default:
+        return FALSE;
+    }
+    for (k = o->first; k; k = k->sibling) if (!does_nothing(k)) return FALSE;
+    return TRUE;
+}
+
 /* The names in the pad of a sub: its own, and those of the subs around it. */
 static void
 names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
@@ -837,6 +909,7 @@ names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
             if (CvCLONE(cv) && !PadnameOUTER(name)) r->atoms[r->vars[var].own].many = TRUE;
             continue;
         }
+        if (CvIsMETHOD(cv) && PadnameIsFIELD(name)) continue;       /* it gets them from its object */
         if (PadnameOUTER(name)) sub->sees[sub->nsees++] = var;
         else sub->owns[sub->nowns++] = var;
     }
@@ -853,6 +926,7 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     if (r->gave_up) return;
     r->file = NULL;
     r->line = r->first_line = 0;
+    r->is_method = FALSE;
     ENTER;
     SAVETMPS;
     tree = copy_op(aTHX_ r, cv, root, 0);
@@ -869,12 +943,14 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
         give_up(aTHX_ r, "a sub named %s, which a `use` line may call", name);
         return;
     }
-    if (strEQ(name, "DESTROY") || strEQ(name, "AUTOLOAD")) {
-        give_up(aTHX_ r, "a sub named %s, which perl calls by itself", name);
+    if (strEQ(name, "DESTROY") && !does_nothing(tree)) {
+        give_up(aTHX_ r, "a sub named DESTROY, which perl calls by itself");
         return;
     }
     sub = TAKE(&r->memory, 1, sub_t);
     sub->root = root;
+    sub->stash = CvSTASH(cv);
+    sub->is_method = r->is_method;          /* (the sub that perl makes for the fields has no flag for it yet) */
     sub->by_args = SvPOK(cv) && strEQ(SvPV_nolen((SV *)cv), "$$");
     sub->name = newSVpv(name, 0);
     av_push(r->keep, sub->name);
@@ -1111,7 +1187,7 @@ meet_leaves(pTHX_ rhei *r, const leaf *a, const leaf *b)
     l.v = join(aTHX_ r, a->v, b->v);
     l.classes = meet_classes(aTHX_ r, a->classes, b->classes);
     if (a->shape && b->shape && a->shape != b->shape)
-        l.shape = (r->atoms[a->node.key].kind == HASH ? meet_hashes : meet_arrays)(aTHX_ r, a->shape, b->shape);
+        l.shape = (r->atoms[a->node.key].kind == ARRAY ? meet_arrays : meet_hashes)(aTHX_ r, a->shape, b->shape);
     if (l.v.type == a->v.type && l.v.set == a->v.set && l.classes == a->classes && l.shape == a->shape) return a;
     to = TAKE(&r->scratch, 1, leaf);
     *to = l;
@@ -1587,14 +1663,14 @@ make(pTHX_ rhei *r, state *s, atom a)
         leaf *new = new_leaf(aTHX_ r, NULL, a);
         const leaf *old = find(s->map, a);
         new->v = of_type(r->atoms[a].kind == CELL ? UNDEF : NONE);
-        new->shape = r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH ? new_shape(aTHX_ r, 0) : NULL;
+        new->shape = r->atoms[a].kind >= ARRAY && r->atoms[a].kind <= FIELDS ? new_shape(aTHX_ r, 0) : NULL;
         put(aTHX_ r, s, old ? meet_leaves(aTHX_ r, old, new) : new);
         return a;
     }
     if ((r->atoms[a].taken || r->pins) && find(s->map, a) && in_use(aTHX_ r, s, a)) age(aTHX_ r, s, a);
     l = new_leaf(aTHX_ r, NULL, a);
     l->v = of_type(r->atoms[a].kind == CELL ? UNDEF : NONE);
-    if (r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH) l->shape = new_shape(aTHX_ r, 0);
+    if (r->atoms[a].kind >= ARRAY && r->atoms[a].kind <= FIELDS) l->shape = new_shape(aTHX_ r, 0);
     put(aTHX_ r, s, l);
     return a;
 }
@@ -2470,7 +2546,7 @@ know(pTHX_ rhei *r, state *s, const item *i, value_t v)
 
 /* A write to where an item was read. */
 static void
-write_item(pTHX_ rhei *r, state *s, const item *i, value_t v)
+write_item(pTHX_ rhei *r, state *s, item *i, value_t v)
 {
     item now = *i;
     bool old = is_old(r, i);
@@ -2481,7 +2557,7 @@ write_item(pTHX_ rhei *r, state *s, const item *i, value_t v)
     write_cells(aTHX_ r, s, i->e.cells, v);
     now.born = r->now;
     if (old) return;
-    i = &now;
+    *i = now;                       /* that was its own write */
     if (i->path && r->sets[i->e.cells].n != 1 && !has_atom(r, i->e.cells, WORLD)) know(aTHX_ r, s, i, v);
 }
 
@@ -2707,6 +2783,7 @@ look(const rhei *r, const state *s, value_t v)
         const int kind = r->atoms[a].kind;
         if (kind == TEXT || v.type & WILD) continue;
         l = find(s->map, a);
+        if (kind == FIELDS) { t |= OBJ; continue; }
         if (!l || !l->classes || has_atom(r, l->classes, ABSENT))
             t |= kind == ARRAY ? AREF : kind == HASH ? HREF : kind == CODE ? CREF : kind == GLOB_ ? GREF : SREF;
         if (l) EACH(r, l->classes, k, c) if (c != ABSENT) t |= kind == ARRAY ? AOBJ : kind == HASH ? HOBJ : OBJ;
@@ -3172,6 +3249,8 @@ reached(pTHX_ rhei *r, const state *s, set_t all)
 
 /* Code that nobody can read runs with these arguments. It may write all that they lead to, and all that it was given
  * before, and it may keep it. It may call the subs that are there. */
+static set_t methods_of_all(pTHX_ rhei *r, state *s, set_t things);
+
 static items
 unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
 {
@@ -3181,6 +3260,7 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     U32 i;
     atom a;
     bool grew;
+    set_t methods;
     for (i = 0; i < l->n + 2; i++) {
         const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
         all = both(aTHX_ r, all, both(aTHX_ r, e->cells, texts_only(aTHX_ r, read_entry(aTHX_ r, s, e).set, FALSE)));
@@ -3189,6 +3269,7 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     any.type = ANY | (all ? REF_ : NONE);
     any.set = all;
     put_value(aTHX_ r, s, WORLD, join(aTHX_ r, content(aTHX_ r, s, WORLD), any));
+    methods = methods_of_all(aTHX_ r, s, all);
     mark_taken(r, all);
     EACH(r, all, i, a) {
         if (r->atoms[a].kind == CELL) write_cells(aTHX_ r, s, both(aTHX_ r, just(aTHX_ r, a), just(aTHX_ r, WORLD)), any);
@@ -3201,6 +3282,12 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
         state *before = copy_state(aTHX_ r, s);
         grew = FALSE;
         EACH(r, all, i, a) if (r->atoms[a].kind == CODE && !r->gave_up) {
+            state *turn = copy_state(aTHX_ r, s);
+            const items given = any_number(aTHX_ r, entry_of(any));
+            call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
+            meet(aTHX_ r, &s, turn);
+        }
+        EACH(r, methods, i, a) if (!r->gave_up) {
             state *turn = copy_state(aTHX_ r, s);
             const items given = any_number(aTHX_ r, entry_of(any));
             call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
@@ -3858,7 +3945,7 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
     {
         items held = a_list(aTHX_ r, l);
         pin q;
-        const item *t;
+        item *t;
         HOLD(r, q, &held, 1);
         for (t = all[1].first; t && !s->dead && !r->gave_up; t = t->next) {
             const op_t *in = (const op_t *)t->settled;
@@ -3941,6 +4028,10 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
 
 static items ways_meet(pTHX_ rhei *r, state *s, state *other, items gave, items other_gave);
 
+static value_t class_names(pTHX_ rhei *r, const state *s, value_t v);
+enum { IS_BLESSED, IS_REF, IS_OBJECT, IS_A, CAN, IS_NAMED, IS_KIND };    /* what a test of a reference asks. The text is a class, a method, what ref gives, or what reftype gives */
+static void split_refs(pTHX_ rhei *r, state *s, value_t v, int how, SV *text, value_t *yes, value_t *no);
+
 static void
 fork_on(pTHX_ rhei *r, state *s, state **no, items is, value_t yes_v, value_t no_v, items *if_yes, items *if_no)
 {
@@ -4013,6 +4104,16 @@ test_text(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *if
     atom t;
     if (!b || b->type != OP_CONST || !known_texts(aTHX_ r, b->constant, &texts) || r->sets[texts].n != 1) return FALSE;
     t = r->sets[texts].at[0];
+    if ((a->type == OP_REF || a->type == OP_REFTYPE) && a->first) {     /* ref($x) eq 'ARRAY' tells what $x is */
+        is = op(aTHX_ r, s, a->first);
+        if (s->dead || !is.last) { *no = copy_state(aTHX_ r, s); *if_yes = *if_no = NOTHING; return TRUE; }
+        v = scalar_of(aTHX_ r, s, is);
+        split_refs(aTHX_ r, s, v, a->type == OP_REF ? IS_NAMED : IS_KIND, r->atoms[t].text, is_ne ? &no_v : &yes_v, is_ne ? &yes_v : &no_v);
+        fork_on(aTHX_ r, s, no, is, yes_v, no_v, if_yes, if_no);
+        *if_yes = value(aTHX_ r, TRUE_);
+        *if_no = value(aTHX_ r, FALSE_);
+        return TRUE;
+    }
     is = op(aTHX_ r, s, a);
     if (s->dead) { *no = copy_state(aTHX_ r, s); *if_yes = *if_no = NOTHING; return TRUE; }
     v = taken(aTHX_ r, s, a, o, is, NOT_A_STRING, MAYBE_STRING);
@@ -4039,7 +4140,7 @@ static void
 test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_yes, items *if_no)
 {
     items is;
-    value_t v;
+    value_t v, yes_v, no_v;
     if (s->dead) { *no = copy_state(aTHX_ r, s); *if_yes = *if_no = NOTHING; return; }
     if (o->line) { r->line = o->line; r->file = o->file; }
     if (!is_defined) switch (o->type) {
@@ -4080,6 +4181,20 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         return;
     }
     case OP_DEFINED:
+        if (o->first && !o->first->sibling && (o->first->type == OP_BLESSED || o->first->type == OP_REFTYPE || o->first->type == OP_REFADDR) && o->first->first) {
+            is = op(aTHX_ r, s, o->first->first);
+            v = scalar_of(aTHX_ r, s, is);
+            if (!is.last) break;
+            split_refs(aTHX_ r, s, v, o->first->type == OP_BLESSED ? IS_OBJECT : IS_REF, NULL, &yes_v, &no_v);
+            if (o->first->type != OP_BLESSED) {
+                yes_v = limit(aTHX_ r, v, REFS);
+                no_v = limit(aTHX_ r, v, ~(type_t)REFS);
+            }
+            fork_on(aTHX_ r, s, no, is, yes_v, no_v, if_yes, if_no);
+            *if_yes = value(aTHX_ r, TRUE_);
+            *if_no = value(aTHX_ r, FALSE_);
+            return;
+        }
         if (o->first && (is_target(o->first) || o->first->type == OP_NULL || o->first->type == OP_SASSIGN) && !o->first->sibling) {
             test(aTHX_ r, s, o->first, TRUE, no, if_yes, if_no);
             *if_yes = value(aTHX_ r, TRUE_);
@@ -4092,10 +4207,70 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         is = op(aTHX_ r, s, o->first);
         v = scalar_of(aTHX_ r, s, is);
         if (!is.last) break;
-        fork_on(aTHX_ r, s, no, is, limit(aTHX_ r, v, REFS), limit(aTHX_ r, v, ~(type_t)REFS), if_yes, if_no);
+        split_refs(aTHX_ r, s, v, IS_REF, NULL, &yes_v, &no_v);
+        fork_on(aTHX_ r, s, no, is, yes_v, no_v, if_yes, if_no);
         *if_yes = value(aTHX_ r, STR);
+        *if_no = value(aTHX_ r, limit(aTHX_ r, no_v, REFS).type ? FALSE_ | INT : FALSE_);
+        return;
+    case OP_BLESSED:
+        is = op(aTHX_ r, s, o->first);
+        v = scalar_of(aTHX_ r, s, is);
+        if (!is.last) break;
+        takes(o->first, o, look(r, s, v), 0, 0);
+        split_refs(aTHX_ r, s, v, IS_BLESSED, NULL, &yes_v, &no_v);
+        fork_on(aTHX_ r, s, no, is, yes_v, no_v, if_yes, if_no);
+        *if_yes = value(aTHX_ r, STR);
+        *if_no = value(aTHX_ r, limit(aTHX_ r, no_v, REFS).type ? UNDEF | INT : UNDEF);
+        return;
+    case OP_ENTERSUB: {                             /* $x->can('run') and $x->isa('Dog') */
+        op_t *k = o->first, *what, *last;
+        set_t texts;
+        SV *text;
+        if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
+        if (k && k->type == OP_PUSHMARK) k = k->sibling;
+        what = k ? k->sibling : NULL;
+        last = what ? what->sibling : NULL;
+        if (!last || last->sibling || !last->method || last->klass || last->is_super || what->type != OP_CONST) break;
+        if (k->var < 0 || (k->type != OP_PADSV && k->type != OP_RV2SV) || !known_texts(aTHX_ r, what->constant, &texts) || r->sets[texts].n != 1) break;
+        text = last->method;
+        if (strNE(SvPV_nolen(text), "can") && strNE(SvPV_nolen(text), "isa")) break;
+        {
+            const sub_t *sub;
+            for (sub = r->subs; sub; sub = sub->next) if (sv_eq(sub->name, text)) break;
+            if (sub) break;                         /* it has one of its own */
+        }
+        is = op(aTHX_ r, s, o);
+        if (s->dead || r->gave_up) { *no = copy_state(aTHX_ r, s); *if_yes = *if_no = NOTHING; return; }
+        v = scalar_of(aTHX_ r, s, is);
+        yes_v = that_is(aTHX_ r, v, TRUE);
+        no_v = that_is(aTHX_ r, v, FALSE);
+        {
+            const bool never = !yes_v.type, always = !no_v.type;
+            const items gives = one_value(aTHX_ r, yes_v), gives_not = one_value(aTHX_ r, no_v);
+            value_t named;
+            is = op(aTHX_ r, s, k);
+            v = scalar_of(aTHX_ r, s, is);
+            named = limit(aTHX_ r, v, TEXTS);
+            split_refs(aTHX_ r, s, v, strEQ(SvPV_nolen(text), "can") ? CAN : IS_A, r->atoms[r->sets[texts].at[0]].text, &yes_v, &no_v);
+            fork_on(aTHX_ r, s, no, is, never ? NOTHING_YET : join(aTHX_ r, yes_v, named), always ? NOTHING_YET : no_v, if_yes, if_no);
+            *if_yes = gives;
+            *if_no = gives_not;
+        }
+        return;
+    }
+    case OP_ISA: {
+        const op_t *class = o->first ? o->first->sibling : NULL;
+        set_t texts;
+        if (!class || class->type != OP_CONST || !known_texts(aTHX_ r, class->constant, &texts) || r->sets[texts].n != 1) break;
+        is = op(aTHX_ r, s, o->first);
+        v = scalar_of(aTHX_ r, s, is);
+        if (!is.last) break;
+        split_refs(aTHX_ r, s, v, IS_A, r->atoms[r->sets[texts].at[0]].text, &yes_v, &no_v);
+        fork_on(aTHX_ r, s, no, is, yes_v, no_v, if_yes, if_no);
+        *if_yes = value(aTHX_ r, TRUE_);
         *if_no = value(aTHX_ r, FALSE_);
         return;
+    }
     case OP_SEQ: case OP_SNE:
         if (test_text(aTHX_ r, s, o, no, if_yes, if_no)) return;
         break;
@@ -4123,7 +4298,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
     case OP_AASSIGN: {
         list_t *l = NULL;
         items targets = NOTHING;
-        const item *t;
+        item *t;
         U32 i, least;
         is = list_assign(aTHX_ r, s, o, &l, &targets);
         *no = copy_state(aTHX_ r, s);
@@ -5223,7 +5398,7 @@ signature(pTHX_ rhei *r, state *s, const op_t *o)
         }
         else held[0] = settle(aTHX_ r, s, pairs_of(aTHX_ r, s, just(aTHX_ r, all)));
     }
-    if (r->caller) r->caller->fine = TRUE;
+    if (r->caller && !r->here->is_method) r->caller->fine = TRUE;           /* (else that is up to $self) */
     if (sig->rest >= 0) {
         set_t to;
         open_my(aTHX_ r, s, o, sig->rest);
@@ -5271,6 +5446,11 @@ default_value(pTHX_ rhei *r, state *s, op_t *o)
     meet(aTHX_ r, &s, given);
 }
 
+static items method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last);
+static const CV *sub_in(pTHX_ HV *stash, SV *name, bool *stub);
+static void set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as);
+static bool written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *gave);
+
 static items
 call(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -5278,12 +5458,24 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     sub_t *found;
     CV *cv;
     GV *gv;
-    items *is, all = NOTHING;
+    items *is, all = NOTHING, got = NOTHING;
+    pin p;
     int i;
     if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
     for (last = k; last && last->sibling; last = last->sibling) NOOP;
     if (last && last->type == OP_NULL && last->was == OP_RV2CV && last->first && last->first->type == OP_GV)
         what = last->first;
+    if (last && (last->type == OP_METHOD || last->method)) return method_call(aTHX_ r, s, o, k, last);
+    if (last && last->type == OP_CONST && last->callee) {           /* the fields of a parent class */
+        const sub_t *parent = find_sub(r, (CV *)last->callee);
+        if (!parent) { give_up(aTHX_ r, "a parent class that cannot be read"); return NOTHING; }
+        for (; k != last && !s->dead && !r->gave_up; k = k->sibling) {
+            if (is_holder(k)) append(&all, one_value(aTHX_ r, refs_to(aTHX_ r, holders(aTHX_ r, s, k).first->e.cells)));
+            else if (k->type != OP_PUSHMARK) append(&all, one_value(aTHX_ r, scalar_of(aTHX_ r, s, op(aTHX_ r, s, k))));
+        }
+        if (s->dead || r->gave_up) return NOTHING;
+        return call_sub(aTHX_ r, s, code_of(aTHX_ r, parent), &all, o, G_VOID);
+    }
     if (!what && last && last->type == OP_NULL && last->was == OP_RV2CV && last->first) return call_ref(aTHX_ r, s, o, k, last);
     if (!what || !what->callee) { give_up(aTHX_ r, "a call of what is not the name of a sub"); return NOTHING; }
     cv = isGV_with_GP(what->callee) ? GvCV((GV *)what->callee) : (CV *)what->callee;
@@ -5299,6 +5491,20 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     found = find_sub(r, cv);
     if (!found) {
         if (o->asked) return anything(aTHX_ r);     /* it only marks a place */
+        if (!cv || (!CvISXSUB(cv) && !CvROOT(cv))) {
+            bool stub;
+            const CV *other = sub_in(aTHX_ GvSTASH(gv), newSVpvs_flags("AUTOLOAD", SVs_TEMP), &stub);
+            found = find_sub(r, other);
+            if (found) set_autoload(aTHX_ r, s, other, sv_2mortal(Perl_newSVpvf(aTHX_ "%s::%s", HvNAME(GvSTASH(gv)), GvNAME(gv))));
+        }
+        else {
+            HOLD(r, p, &all, 1);
+            may_die(aTHX_ r, s);
+            if (written_in_c(aTHX_ r, s, o, cv, all, &got)) { LET_GO(r, p); return r->gave_up || s->dead ? NOTHING : got; }
+            LET_GO(r, p);
+        }
+    }
+    if (!found) {
         give_up(aTHX_ r, "a call of %s::%s, which is no sub of this program", HvNAME(GvSTASH(gv)), GvNAME(gv));
         return NOTHING;
     }
@@ -5306,6 +5512,788 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     all = call_sub(aTHX_ r, s, code_of(aTHX_ r, found), o->flags & OPf_STACKED ? &all : NULL, o, want_of(r, o));
     if (!s->dead) may_die(aTHX_ r, s);
     return all;
+}
+
+/* ---- objects. What is blessed has the names of its classes in its leaf: ABSENT if it may have none, WORLD if any. */
+
+#define MOST_KIN  64
+#define MOST_WAYS 64
+typedef struct { HV *at[MOST_KIN]; int n; bool sure; } kin;                 /* a class and those before it, as perl goes through them */
+typedef struct { const CV *cv; SV *as; } way_in;                            /* as: the name for $AUTOLOAD, or NULL */
+typedef struct { way_in at[MOST_WAYS]; int n; bool misses; } ways_in;
+typedef struct { set_t names; bool any, plain; } blessing;                  /* any: some class that is not known. plain: or no object */
+
+static blessing
+blessings(pTHX_ rhei *r, const state *s, value_t v)
+{
+    blessing b;
+    U32 i, k;
+    atom a, c;
+    b.names = 0;
+    b.any = b.plain = cBOOL(v.type & (WILD | KNOWN));
+    EACH(r, v.set, i, a) if (r->atoms[a].kind != TEXT) {
+        const leaf *l = find(s->map, a);
+        const set_t classes = l && l->classes ? l->classes : just(aTHX_ r, ABSENT);
+        EACH(r, classes, k, c) {
+            if (c == ABSENT) b.plain = TRUE;
+            else if (c == WORLD) b.any = TRUE;
+            else b.names = both(aTHX_ r, b.names, just(aTHX_ r, c));
+        }
+    }
+    return b;
+}
+
+static int
+isa_var(pTHX_ const rhei *r, HV *stash)
+{
+    SV **gv = hv_fetchs(stash, "ISA", 0);
+    int i;
+    if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++) if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '@') return i;
+    return -1;
+}
+
+static void
+add_kin(pTHX_ rhei *r, state *s, SV *name, kin *k)
+{
+    HV *stash = gv_stashsv(name, 0);
+    AV *all;
+    list_t *l;
+    U32 i;
+    int j, var;
+    if (!stash || r->gave_up) return;
+    for (j = 0; j < k->n; j++) if (k->at[j] == stash) return;
+    if (k->n == MOST_KIN) { give_up(aTHX_ r, "a class with too many parents"); return; }
+    var = isa_var(aTHX_ r, stash);
+    if (var < 0) {
+        all = mro_get_linear_isa(stash);
+        for (i = 0; i < av_count(all); i++) {
+            HV *one = gv_stashsv(AvARRAY(all)[i], 0);
+            if (one && isa_var(aTHX_ r, one) >= 0) break;
+        }
+        if (!k->n && i == av_count(all)) {              /* perl knows them all, in their order */
+            for (i = 0; i < av_count(all) && k->n < MOST_KIN; i++) {
+                HV *one = gv_stashsv(AvARRAY(all)[i], 0);
+                if (one) k->at[k->n++] = one;
+            }
+            return;
+        }
+        k->at[k->n++] = stash;
+        {
+            SV **gv = hv_fetchs(stash, "ISA", 0);
+            all = gv && isGV_with_GP(*gv) ? GvAV((GV *)*gv) : NULL;
+            for (i = 0; all && i < av_count(all); i++) if (AvARRAY(all)[i]) add_kin(aTHX_ r, s, AvARRAY(all)[i], k);
+        }
+        return;
+    }
+    if (HvMROMETA(stash)->mro_which->length == 2) { give_up(aTHX_ r, "%s, which changes, with the order of c3", r->vars[var].name); return; }
+    k->at[k->n++] = stash;
+    l = read_list(aTHX_ r, s, elements_of(aTHX_ r, s, lead(aTHX_ r, s, var)));
+    for (i = 0; i < l->n + 2 && !r->gave_up; i++) {
+        const value_t v = i < l->n ? l->at[i].v : l->rest[i - l->n].v;
+        set_t texts;
+        U32 n;
+        atom t;
+        if (!v.type) continue;
+        if (!known_texts(aTHX_ r, v, &texts)) { give_up(aTHX_ r, "%s, of which it is not known what is in it", r->vars[var].name); return; }
+        if (i >= l->always || r->sets[texts].n != 1) k->sure = FALSE;
+        EACH(r, texts, n, t) add_kin(aTHX_ r, s, r->atoms[t].text, k);
+    }
+}
+
+static kin
+kin_of(pTHX_ rhei *r, state *s, SV *name)
+{
+    kin k;
+    k.n = 0;
+    k.sure = TRUE;
+    add_kin(aTHX_ r, s, name, &k);
+    return k;
+}
+
+static void
+add_way(pTHX_ rhei *r, ways_in *w, const CV *cv, SV *as)
+{
+    int i;
+    for (i = 0; i < w->n; i++) if (w->at[i].cv == cv && (w->at[i].as == as || (as && w->at[i].as && sv_eq(as, w->at[i].as)))) return;
+    if (w->n == MOST_WAYS) { give_up(aTHX_ r, "a method of too many classes"); return; }
+    w->at[w->n].cv = cv;
+    w->at[w->n++].as = as;
+}
+
+/* The sub of that name in a package. stub: it is only declared there. */
+static const CV *
+sub_in(pTHX_ HV *stash, SV *name, bool *stub)
+{
+    HE *he = stash ? hv_fetch_ent(stash, name, 0, 0) : NULL;
+    SV *at = he ? HeVAL(he) : NULL;
+    if (at && SvROK(at) && SvTYPE(SvRV(at)) != SVt_PVCV) {      /* a constant: perl makes a sub of it when it is asked for */
+        gv_fetchsv(sv_2mortal(Perl_newSVpvf(aTHX_ "%" HEKf "::%" SVf, HEKfARG(HvNAME_HEK(stash)), SVfARG(name))), 0, SVt_PVCV);
+        at = HeVAL(he);
+    }
+    const CV *cv = !at ? NULL : isGV_with_GP(at) ? (GvCVGEN((GV *)at) ? NULL : GvCV((GV *)at)) : SvROK(at) && SvTYPE(SvRV(at)) == SVt_PVCV ? (CV *)SvRV(at) : NULL;
+    if (!cv) { *stub = at && (SvPOK(at) || SvIOK(at)) && !isGV(at); return NULL; }
+    *stub = !CvISXSUB(cv) && !CvROOT(cv);
+    return *stub ? NULL : cv;
+}
+
+/* The subs that a method of a class may be. */
+static void
+find_method(pTHX_ rhei *r, state *s, SV *class, SV *name, bool is_super, bool may_autoload, ways_in *w)
+{
+    kin k = kin_of(aTHX_ r, s, class);
+    bool stub = FALSE;
+    int i, turn;
+    if (r->gave_up) return;
+    if (k.n < MOST_KIN && gv_stashpvs("UNIVERSAL", 0)) k.at[k.n++] = gv_stashpvs("UNIVERSAL", 0);
+    for (turn = 0; turn < (may_autoload ? 2 : 1); turn++) {
+        SV *what = turn ? newSVpvs_flags("AUTOLOAD", SVs_TEMP) : name;
+        for (i = is_super ? 1 : 0; i < k.n; i++) {
+            const CV *cv = sub_in(aTHX_ k.at[i], what, &stub);
+            if (stub && k.sure) break;
+            if (!cv) continue;
+            add_way(aTHX_ r, w, cv, turn ? sv_2mortal(Perl_newSVpvf(aTHX_ "%" SVf "::%" SVf, SVfARG(class), SVfARG(name))) : NULL);
+            if (k.sure) return;
+        }
+    }
+    w->misses = TRUE;                       /* or it may: which parents there are is not sure */
+}
+
+/* All subs of a name, whatever their package. */
+static void
+add_named(pTHX_ rhei *r, HV *stash, SV *name, ways_in *w, int depth)
+{
+    HE **all;
+    STRLEN i;
+    bool stub;
+    const CV *cv = sub_in(aTHX_ stash, name, &stub);
+    if (cv) add_way(aTHX_ r, w, cv, NULL);
+    if (depth > 20 || !HvARRAY(stash)) return;
+    all = HvARRAY(stash);
+    for (i = 0; i <= HvMAX(stash); i++) {
+        const HE *he;
+        for (he = all[i]; he; he = HeNEXT(he)) {
+            const STRLEN len = HeKLEN(he);
+            HV *in;
+            if (len < 2 || strNE(HeKEY(he) + len - 2, "::") || !isGV_with_GP(HeVAL(he))) continue;
+            in = GvHV((GV *)HeVAL(he));
+            if (in && in != stash && in != PL_defstash) add_named(aTHX_ r, in, name, w, depth + 1);
+        }
+    }
+}
+
+/* 1: a class is one of another. 2: it is not. 3: maybe. */
+static int
+derives(pTHX_ rhei *r, state *s, SV *class, SV *from)
+{
+    const kin k = kin_of(aTHX_ r, s, class);
+    HV *stash = gv_stashsv(from, 0);
+    int i;
+    if (sv_eq(class, from)) return 1;
+    for (i = 0; stash && i < k.n; i++) if (k.at[i] == stash) return k.sure ? 1 : 3;
+    return 2;
+}
+
+/* What a test of the class says of a reference, as with derives. */
+static int
+says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
+{
+    static const char *const KINDS[] = { NULL, NULL, "ARRAY", "HASH", "OBJECT", "CODE" };
+    const leaf *l = find(s->map, a);
+    const set_t classes = l && l->classes ? l->classes : just(aTHX_ r, ABSENT);
+    const int kind = r->atoms[a].kind;
+    int says = 0, is_kind = 0;
+    U32 i;
+    atom c;
+    if (how == IS_NAMED || how == IS_KIND) {
+        if (kind >= ARRAY && kind <= CODE) is_kind = strEQ(SvPV_nolen(text), KINDS[kind]) ? 1 : 2;
+        else is_kind = strEQ(SvPV_nolen(text), "ARRAY") || strEQ(SvPV_nolen(text), "HASH") || strEQ(SvPV_nolen(text), "CODE") ? 2 : 3;
+    }
+    if (how == IS_KIND) return is_kind;
+    EACH(r, classes, i, c) {
+        if (c == WORLD) says |= how == IS_OBJECT ? 1 : 3;
+        else if (c == ABSENT) says |= how == IS_REF ? 1 : how == IS_NAMED ? is_kind : 2;
+        else if (how == IS_OBJECT) says |= 1;
+        else if (how == IS_A) says |= derives(aTHX_ r, s, r->atoms[c].text, text);
+        else if (how == CAN) {
+            ways_in w;
+            w.n = 0;
+            w.misses = FALSE;
+            find_method(aTHX_ r, s, r->atoms[c].text, text, FALSE, FALSE, &w);
+            says |= (w.n ? 1 : 0) | (w.misses ? 2 : 0);
+        }
+        else if (how == IS_NAMED) says |= sv_eq(r->atoms[c].text, text) ? 1 : 2;
+        else says |= strEQ(SvPV_nolen(r->atoms[c].text), "0") ? 2 : 1;
+    }
+    return says;
+}
+
+static void
+split_refs(pTHX_ rhei *r, state *s, value_t v, int how, SV *text, value_t *yes, value_t *no)
+{
+    set_t is = 0, is_not = 0;
+    U32 i;
+    atom a;
+    const value_t others = limit(aTHX_ r, v, ~(type_t)REFS);
+    const type_t open = v.type & (WILD | KNOWN);
+    EACH(r, v.set, i, a) if (r->atoms[a].kind != TEXT) {
+        const int says = says_of(aTHX_ r, s, a, how, text);
+        if (says & 1) is = both(aTHX_ r, is, just(aTHX_ r, a));
+        if (says & 2) is_not = both(aTHX_ r, is_not, just(aTHX_ r, a));
+    }
+    *yes = refs_to(aTHX_ r, is);
+    *no = refs_to(aTHX_ r, is_not);
+    yes->type |= open;
+    no->type |= open;
+    if ((how == IS_NAMED || how == IS_KIND) && !SvCUR(text)) *yes = join(aTHX_ r, *yes, others);
+    else *no = join(aTHX_ r, *no, others);
+}
+
+/* The names that ref gives, or those of the classes alone. */
+static value_t
+class_names(pTHX_ rhei *r, const state *s, value_t v)
+{
+    const blessing b = blessings(aTHX_ r, s, v);
+    value_t names = NOTHING_YET;
+    U32 i;
+    atom c;
+    EACH(r, b.names, i, c) names = join(aTHX_ r, names, of_text(aTHX_ r, r->atoms[c].text));
+    return b.any ? with_type(aTHX_ r, names, STR) : names;
+}
+
+/* An object that is gone may run a sub at any time. So may an operator, if the class says so. */
+static void
+look_at_class(pTHX_ rhei *r, state *s, SV *name)
+{
+    ways_in w;
+    HV *stash = name ? gv_stashsv(name, 0) : NULL;
+    int i;
+    bool changes = !name;
+    w.n = 0;
+    if (stash && Gv_AMG(stash)) { give_up(aTHX_ r, "an object of %s, which overloads operators", SvPV_nolen(name)); return; }
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) changes = TRUE;
+    if (changes) {
+        ways_in all;
+        bool stub;
+        all.n = 0;
+        add_named(aTHX_ r, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &all, 0);
+        for (i = 0; i < all.n; i++)
+            if (find_sub(r, all.at[i].cv) && !sub_in(aTHX_ CvSTASH(all.at[i].cv), newSVpvs_flags("DESTROY", SVs_TEMP), &stub)) {
+                give_up(aTHX_ r, "an object, and an AUTOLOAD that perl may call to destroy it");
+                return;
+            }
+        return;
+    }
+    find_method(aTHX_ r, s, name, newSVpvs_flags("DESTROY", SVs_TEMP), FALSE, TRUE, &w);
+    for (i = 0; i < w.n; i++) if (w.at[i].as) { give_up(aTHX_ r, "an object of %s, whose AUTOLOAD perl calls to destroy it", SvPV_nolen(name)); return; }
+}
+
+/* Each of these things is an object of one of the classes from now on. */
+static void
+bless_all(pTHX_ rhei *r, state *s, set_t things, set_t classes)
+{
+    U32 i, k;
+    atom a, c;
+    EACH(r, classes, i, c) look_at_class(aTHX_ r, s, c == WORLD ? NULL : r->atoms[c].text);
+    if (r->gave_up) return;
+    EACH(r, things, i, a) if (r->atoms[a].kind != TEXT && a != WORLD && a != ABSENT) {
+        const leaf *old = find(s->map, a);
+        leaf *l;
+        if (!old) {                         /* a named sub has none */
+            make(aTHX_ r, s, a);
+            old = find(s->map, a);
+        }
+        l = new_leaf(aTHX_ r, s, a);
+        k = r->sets[things].n;
+        l->classes = k == 1 && !r->atoms[a].many ? classes : both(aTHX_ r, classes, old && old->classes ? old->classes : just(aTHX_ r, ABSENT));
+        put(aTHX_ r, s, l);
+    }
+}
+
+static value_t value_before(pTHX_ rhei *r, SV *sv, const char *name);
+
+static items
+bless_rule(pTHX_ rhei *r, state *s, op_t *o)
+{
+    op_t *k = o->first, *of;
+    items *is;
+    value_t v, class;
+    set_t classes, refs;
+    if (k && (k->type == OP_NULL || k->type == OP_PUSHMARK) && !k->first) k = k->sibling;
+    if (!k) { no_rule(aTHX_ r, o); return NOTHING; }
+    of = k;
+    is = each_of(aTHX_ r, s, k, NULL);
+    if (s->dead) return NOTHING;
+    if (of->sibling) {
+        class = scalar_of(aTHX_ r, s, is[1]);
+        takes(of->sibling, o, look(r, s, class) & ~(type_t)UNDEFS, WILD | KNOWN, 0);
+        class = limit(aTHX_ r, class, ~(type_t)REFS);
+        if (!class.type) { may_die(aTHX_ r, s); s->dead = TRUE; return NOTHING; }
+        if (!known_texts(aTHX_ r, class, &classes)) classes = both(aTHX_ r, texts_only(aTHX_ r, class.set, TRUE), just(aTHX_ r, WORLD));
+        {
+            const atom none = atom_of_text(aTHX_ r, sv_2mortal(newSVpvs("")));
+            if (has_atom(r, classes, none)) classes = both(aTHX_ r, without(aTHX_ r, classes, none), just(aTHX_ r, atom_of_text(aTHX_ r, sv_2mortal(newSVpvs("main")))));
+        }
+    }
+    else classes = just(aTHX_ r, atom_of_text(aTHX_ r, sv_2mortal(newSVhek(HvNAME_HEK(o->stash)))));
+    v = scalar_of(aTHX_ r, s, is[0]);
+    takes(of, o, look(r, s, v), UNDEFS | TEXTS, 0);
+    may_die(aTHX_ r, s);
+    v = limit(aTHX_ r, v, REFS);
+    if (!v.type) { s->dead = TRUE; return NOTHING; }
+    refs = texts_only(aTHX_ r, v.set, FALSE);
+    bless_all(aTHX_ r, s, refs, classes);
+    if (v.type & WILD) bless_all(aTHX_ r, s, 0, classes);
+    return r->gave_up ? NOTHING : one_value(aTHX_ r, v);
+}
+
+/* ---- classes with fields. An object has a cell or a container for each, by the number of the field. */
+
+static atom
+field_name(pTHX_ rhei *r, int n)
+{
+    return atom_of_text(aTHX_ r, sv_2mortal(newSViv(n)));
+}
+
+/* The objects among these that a method of this package takes. */
+static set_t
+instances(pTHX_ rhei *r, state *s, value_t v, HV *stash)
+{
+    SV *class = sv_2mortal(newSVhek(HvNAME_HEK(stash)));
+    set_t to = 0;
+    U32 i;
+    atom a;
+    EACH(r, v.set, i, a) if (r->atoms[a].kind == FIELDS && says_of(aTHX_ r, s, a, IS_A, class) & 1) to = both(aTHX_ r, to, just(aTHX_ r, a));
+    if (v.type & WILD) for (a = 0; a < r->natoms; a++)
+        if (r->atoms[a].kind == FIELDS && find(s->map, a) && says_of(aTHX_ r, s, a, IS_A, class) & 1) to = both(aTHX_ r, to, just(aTHX_ r, a));
+    return to;
+}
+
+static void
+method_starts(pTHX_ rhei *r, state *s, op_t *o)
+{
+    HV *stash = r->here->stash;
+    value_t v;
+    set_t self, params = 0;
+    int i;
+    if (o->private & OPpSELF_IN_PAD) v = contents(aTHX_ r, s, lead(aTHX_ r, s, o->var));
+    else {
+        const set_t arrays = lead(aTHX_ r, s, r->args);
+        list_t *l = list_of(aTHX_ r, elements_of(aTHX_ r, s, arrays));
+        U32 k;
+        atom a;
+        v = !l->n && !l->more ? of_type(UNDEF) : read_entry(aTHX_ r, s, l->n ? &l->at[0] : &l->rest[0]);
+        if (o->private & OPpINITFIELDS && l->n > 1) params = texts_only(aTHX_ r, read_entry(aTHX_ r, s, &l->at[1]).set, FALSE);
+        l = list_from(aTHX_ r, l, 1);
+        EACH(r, arrays, k, a) if (a != WORLD && a != ABSENT) put_shape(aTHX_ r, s, a, shape_of(aTHX_ r, l));
+        open_my(aTHX_ r, s, o, o->var);
+    }
+    self = instances(aTHX_ r, s, v, stash);
+    if (r->gave_up) return;
+    if (!self) {
+        wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Cannot invoke method \"%" SVf "\" on a non-instance", SVfARG(r->here->name))));
+        return;
+    }
+    if (r->caller) r->caller->fine = TRUE;
+    may_die(aTHX_ r, s);
+    write_cells(aTHX_ r, s, lead(aTHX_ r, s, o->var), refs_to(aTHX_ r, self));
+    for (i = 0; i < o->nmore; i += 2) {
+        const var_t *var = &r->vars[o->more[i]];
+        const atom name = field_name(aTHX_ r, o->more[i + 1]);
+        set_t cells = 0;
+        U32 k;
+        atom a;
+        EACH(r, self, k, a) cells = both(aTHX_ r, cells, cells_of_part(aTHX_ r, s, a, name));
+        if (has_atom(r, cells, ABSENT)) {               /* it has no value yet: a new one */
+            r->atoms[var->own].taken = TRUE;
+            cells = both(aTHX_ r, without(aTHX_ r, cells, ABSENT), just(aTHX_ r, make(aTHX_ r, s, var->own)));
+        }
+        keep_name(aTHX_ r, s, var->key);
+        put_name(aTHX_ r, s, var->key, cells);
+    }
+    if (o->private & OPpINITFIELDS && o->count) {
+        const atom name = r->vars[o->count - 1].key;
+        keep_name(aTHX_ r, s, name);
+        put_name(aTHX_ r, s, name, params);
+    }
+}
+
+static void
+field_starts(pTHX_ rhei *r, state *s, op_t *o)
+{
+    const int kind = o->private & OPpINITFIELD_AV ? ARRAY : o->private & OPpINITFIELD_HV ? HASH : CELL;
+    const atom name = field_name(aTHX_ r, (int)o->count);
+    set_t self, cells = 0;
+    items is = o->first ? all_of(aTHX_ r, s, o->first) : NOTHING;
+    pin p;
+    U32 i;
+    atom a;
+    if (s->dead || r->gave_up) return;
+    HOLD(r, p, &is, 1);
+    is = kind == CELL ? one_value(aTHX_ r, o->first ? scalar_of(aTHX_ r, s, is) : of_type(UNDEF)) : settle(aTHX_ r, s, is);
+    self = contents(aTHX_ r, s, name_now(s, r->vars[o->more[0]].key)).set;
+    EACH(r, self, i, a) if (r->atoms[a].kind == FIELDS) {
+        const atom cell = atom_by(aTHX_ r, BY_PART, kind, a, name);
+        r->atoms[cell].taken = TRUE;
+        make(aTHX_ r, s, cell);
+        cells = both(aTHX_ r, cells, just(aTHX_ r, cell));
+        put_part(aTHX_ r, s, a, name, r->sets[self].n == 1 && !r->atoms[a].many ? just(aTHX_ r, cell) : both(aTHX_ r, cells_of_part(aTHX_ r, s, a, name), just(aTHX_ r, cell)));
+    }
+    if (kind == CELL) write_cells(aTHX_ r, s, cells, is.first->e.v);
+    else if (kind == ARRAY) push_list(aTHX_ r, s, cells, list_of(aTHX_ r, is));
+    else put_pairs(aTHX_ r, s, cells, &is);
+    LET_GO(r, p);
+    if (o->var >= 0) {
+        keep_name(aTHX_ r, s, r->vars[o->var].key);
+        put_name(aTHX_ r, s, r->vars[o->var].key, cells);
+    }
+}
+
+/* A parameter that is given is taken out. If not, there is the default. */
+static items
+param_or(pTHX_ rhei *r, state *s, op_t *o)
+{
+    op_t *k = o->first, *hash = k ? k->first : NULL;
+    items in, got = NOTHING, other;
+    set_t texts, cells;
+    state *no;
+    if (!hash || !hash->sibling || !is_hash(hash) || !(o->private & OPpHELEMEXISTSOR_DELETE) || !known_texts(aTHX_ r, hash->sibling->constant, &texts) || r->sets[texts].n != 1) {
+        no_rule(aTHX_ r, o);
+        return NOTHING;
+    }
+    in = holders(aTHX_ r, s, hash);
+    if (s->dead || r->gave_up) return NOTHING;
+    cells = 0;
+    {
+        const atom name = r->sets[texts].at[0];
+        const set_t hashes = in.first->e.cells;
+        U32 i;
+        atom h;
+        EACH(r, hashes, i, h) cells = both(aTHX_ r, cells, cells_of_part(aTHX_ r, s, h, name));
+        no = copy_state(aTHX_ r, s);
+        if (without(aTHX_ r, cells, ABSENT)) {
+            got = one_value(aTHX_ r, contents(aTHX_ r, s, without(aTHX_ r, cells, ABSENT)));
+            EACH(r, hashes, i, h) if (h != WORLD && h != ABSENT)
+                put_part(aTHX_ r, s, h, name, r->sets[hashes].n == 1 && !r->atoms[h].many ? just(aTHX_ r, ABSENT) : maybe_not(aTHX_ r, cells_of_part(aTHX_ r, s, h, name)));
+        }
+        else s->dead = TRUE;
+    }
+    if (!has_atom(r, cells, ABSENT) && !has_atom(r, cells, WORLD)) return got;
+    if (k->sibling && k->sibling->type == OP_DIE && k->sibling->first && !without(aTHX_ r, cells, ABSENT)) {
+        const op_t *what = k->sibling->first;
+        set_t text;
+        if (what->type == OP_PUSHMARK) what = what->sibling;
+        if (what && known_texts(aTHX_ r, what->constant, &text) && r->sets[text].n == 1) {
+            wrong_call(aTHX_ r, no, newSVsv_flags(r->atoms[r->sets[text].at[0]].text, SVs_TEMP));
+            s->dead = TRUE;
+            return NOTHING;
+        }
+    }
+    other = k->sibling ? op(aTHX_ r, no, k->sibling) : one_value(aTHX_ r, of_type(UNDEF));
+    return ways_meet(aTHX_ r, s, no, got, other);
+}
+
+/* Class->new, for a class with fields. */
+static items
+construct(pTHX_ rhei *r, state *s, op_t *o, HV *stash, items args)
+{
+    struct xpvhv_aux *aux = HvAUX(stash);
+    SV *name = sv_2mortal(newSVhek(HvNAME_HEK(stash)));
+    const sub_t *sub = find_sub(r, aux->xhv_class_initfields_cv);
+    list_t *l = list_of(aTHX_ r, args);
+    atom object, params;
+    items given[2], self;
+    pin p, q;
+    AV *adjust = aux->xhv_class_adjust_blocks;
+    U32 i;
+    const bool fine = o->fine;              /* (the calls in it go well before all is) */
+    if (!sub) { give_up(aTHX_ r, "an object of %s, which cannot be read", SvPV_nolen(name)); return NOTHING; }
+    look_at_class(aTHX_ r, s, name);
+    if (r->gave_up) return NOTHING;
+    l = list_from(aTHX_ r, l, 1);
+    if (l->parity == 2 && l->always) o->says = SvPVX(keep_text(aTHX_ r, Perl_newSVpvf(aTHX_ "Odd number of arguments passed to \"%" SVf "\" constructor", SVfARG(name))));
+    given[0] = a_list(aTHX_ r, l);
+    HOLD(r, p, given, 1);
+    params = make(aTHX_ r, s, at_op(aTHX_ r, o, HASH, 20));
+    r->atoms[params].taken = TRUE;
+    put_pairs(aTHX_ r, s, just(aTHX_ r, params), &given[0]);
+    object = at_op(aTHX_ r, o, FIELDS, 21);
+    r->atoms[object].taken = TRUE;
+    make(aTHX_ r, s, object);
+    LET_GO(r, p);
+    bless_all(aTHX_ r, s, just(aTHX_ r, object), just(aTHX_ r, atom_of_text(aTHX_ r, name)));
+    self = one_value(aTHX_ r, ref_to(aTHX_ r, object));
+    HOLD(r, q, &self, 1);
+    may_die(aTHX_ r, s);
+    given[1] = one_value(aTHX_ r, self.first->e.v);
+    append(&given[1], one_value(aTHX_ r, ref_to(aTHX_ r, params)));
+    call_sub(aTHX_ r, s, code_of(aTHX_ r, sub), &given[1], o, G_VOID);
+    for (i = 0; adjust && i < av_count(adjust) && !s->dead && !r->gave_up; i++) {
+        sub = find_sub(r, (CV *)AvARRAY(adjust)[i]);
+        if (!sub) { give_up(aTHX_ r, "an ADJUST block of %s, which cannot be read", SvPV_nolen(name)); break; }
+        given[1] = one_value(aTHX_ r, self.first->e.v);
+        call_sub(aTHX_ r, s, code_of(aTHX_ r, sub), &given[1], o, G_VOID);
+    }
+    LET_GO(r, q);
+    o->fine = fine;
+    if (s->dead || r->gave_up) return NOTHING;
+    may_die(aTHX_ r, s);
+    {
+        const shape *h = parts(s, params);
+        SV *left = sv_newmortal();
+        sv_setpvs(left, "");
+        for (i = 0; i < h->n; i++) if (!has_atom(r, h->at[i].cells, ABSENT)) Perl_sv_catpvf(aTHX_ left, "%s%" SVf, SvCUR(left) ? ", " : "", SVfARG(r->atoms[h->at[i].part].text));
+        if (SvCUR(left)) {
+            o->says = SvPVX(keep_text(aTHX_ r, Perl_newSVpvf(aTHX_ "Unrecognized parameters for \"%" SVf "\" constructor: %" SVf, SVfARG(name), SVfARG(left))));
+            s->dead = TRUE;
+            return NOTHING;
+        }
+    }
+    if (l->parity != 2) o->fine = TRUE;
+    return self;
+}
+
+/* All methods of these objects: code that has an object may call them. */
+static set_t
+methods_of_all(pTHX_ rhei *r, state *s, set_t things)
+{
+    set_t to = 0;
+    U32 i, k;
+    atom a, c;
+    EACH(r, things, i, a) {
+        const leaf *l = find(s->map, a);
+        const set_t classes = l ? l->classes : 0;
+        EACH(r, classes, k, c) {
+            const sub_t *sub;
+            const kin all = c == ABSENT || c == WORLD ? (kin){ { NULL }, 0, FALSE } : kin_of(aTHX_ r, s, r->atoms[c].text);
+            for (sub = r->subs; sub; sub = sub->next) {
+                bool is_in = c == WORLD;
+                int n;
+                for (n = 0; n < all.n; n++) if (all.at[n] == sub->stash) is_in = TRUE;
+                if (is_in && !sub->is_main && !sub->is_inner && strNE(SvPVX(sub->name), "__ANON__")) to = both(aTHX_ r, to, just(aTHX_ r, code_of(aTHX_ r, sub)));
+            }
+        }
+    }
+    return to;
+}
+
+/* ---- calls of methods */
+
+static void
+set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as)
+{
+    SV **gv = hv_fetchs(GvSTASH(CvGV(cv)), "AUTOLOAD", 0);
+    int i;
+    if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++)
+        if (r->vars[i].gv == (GV *)*gv && r->vars[i].name[0] == '$') write_cells(aTHX_ r, s, lead(aTHX_ r, s, i), of_text(aTHX_ r, as));
+}
+
+/* The methods that UNIVERSAL has, and what else is written in C. NULL: there is no rule. */
+static bool
+written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *gave)
+{
+    GV *gv = CvGV(cv);
+    const char *pack = gv && GvSTASH(gv) ? HvNAME(GvSTASH(gv)) : "", *name = gv ? GvNAME(gv) : "";
+    HV *stash = CvSTASH(cv);
+    if (CvCONST(cv)) {
+        SV *sv = (SV *)CvXSUBANY(cv).any_ptr;
+        items all = NOTHING;
+        SSize_t i;
+        if (SvTYPE(sv) != SVt_PVAV) *gave = one_value(aTHX_ r, value_before(aTHX_ r, sv, name));
+        else {                                  /* several, of which a scalar gets the last */
+            const bool is_list = want_of(r, o) == G_LIST;
+            for (i = is_list || !av_count((AV *)sv) ? 0 : av_top_index((AV *)sv); i < (SSize_t)av_count((AV *)sv); i++)
+                append(&all, one_value(aTHX_ r, value_before(aTHX_ r, AvARRAY((AV *)sv)[i], name)));
+            if (!all.first && !is_list) all = value(aTHX_ r, UNDEF);
+            *gave = all;
+        }
+        return TRUE;
+    }
+    if (stash && HvSTASH_IS_CLASS(stash) && strEQ(name, "new")) { *gave = construct(aTHX_ r, s, o, stash, args); return TRUE; }
+    if (strEQ(pack, "UNIVERSAL")) {
+        const list_t *l = read_list(aTHX_ r, s, args);
+        const value_t of = l->n ? l->at[0].v : of_type(UNDEF), which = l->n > 1 ? l->at[1].v : of_type(UNDEF);
+        if (strEQ(name, "isa") || strEQ(name, "DOES")) { *gave = value(aTHX_ r, BOOL_); return TRUE; }
+        if (strEQ(name, "import") || strEQ(name, "unimport")) { *gave = value(aTHX_ r, UNDEF); return TRUE; }
+        if (strEQ(name, "VERSION")) { may_die(aTHX_ r, s); *gave = value(aTHX_ r, UNDEF | STR); return TRUE; }
+        if (strEQ(name, "can")) {
+            const blessing b = blessings(aTHX_ r, s, of);
+            set_t classes = b.names, texts, codes = 0;
+            ways_in w;
+            int i;
+            U32 k, n;
+            atom c, t;
+            w.n = 0;
+            w.misses = b.plain || of.type & UNDEFS;
+            if (b.any || of.type & (WILD | KNOWN | GLOB | DUAL) || !known_texts(aTHX_ r, which, &texts)) { *gave = value(aTHX_ r, ANY); return TRUE; }
+            if (of.type & TEXTS) {
+                set_t named;
+                if (!known_texts(aTHX_ r, limit(aTHX_ r, of, TEXTS), &named)) { *gave = value(aTHX_ r, ANY); return TRUE; }
+                classes = both(aTHX_ r, classes, named);
+            }
+            EACH(r, classes, k, c) EACH(r, texts, n, t) find_method(aTHX_ r, s, r->atoms[c].text, r->atoms[t].text, FALSE, FALSE, &w);
+            for (i = 0; i < w.n; i++) {
+                const sub_t *sub = find_sub(r, w.at[i].cv);
+                if (!sub) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
+                codes = both(aTHX_ r, codes, just(aTHX_ r, code_of(aTHX_ r, sub)));
+            }
+            *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), w.misses ? UNDEF : NONE));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* What perl says where there is no such method. It is not certain if that is only so for one of several. */
+static void
+is_lost(pTHX_ rhei *r, op_t *o, bool is_certain, SV *what)
+{
+    if (!is_certain || (o->lost && strNE(o->lost, SvPVX(what)))) o->found = TRUE;
+    if (!o->lost) o->lost = SvPVX(keep_text(aTHX_ r, what));
+    else SvREFCNT_dec(what);
+}
+
+static items
+method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
+{
+    items *each, args = NOTHING, gave = NOTHING;
+    op_t *k, *of = first;
+    value_t v, fits, which = NOTHING_YET;
+    blessing b;
+    set_t classes, names, codes = 0;
+    ways_in w;
+    pin p;
+    U32 i, n;
+    int j;
+    atom c, t;
+    state *met = NULL;
+    const int want = want_of(r, o);
+    bool any = FALSE, outside = FALSE;
+    if (of && (of->type == OP_PUSHMARK || (of->type == OP_NULL && !of->first))) of = of->sibling;
+    if (!of || of == last) { no_rule(aTHX_ r, o); return NOTHING; }
+    each = each_of(aTHX_ r, s, first, last);
+    if (s->dead) return NOTHING;
+    for (k = first, i = 0; k != last; k = k->sibling, i++) {
+        if (k->type != OP_PUSHMARK && k != of) k->has |= of_list(aTHX_ r, s, read_list(aTHX_ r, s, each[i]));
+        append(&args, each[i]);
+    }
+    if (!args.first) { may_die(aTHX_ r, s); s->dead = TRUE; return NOTHING; }
+    HOLD(r, p, &args, 1);
+    if (last->type == OP_METHOD) {
+        which = scalar_of(aTHX_ r, s, op(aTHX_ r, s, last->first));
+        LET_GO(r, p);
+        if (s->dead || r->gave_up) return NOTHING;
+        if (which.type & REF_) EACH(r, which.set, i, c) if (r->atoms[c].kind == CODE) codes = both(aTHX_ r, codes, just(aTHX_ r, c));
+        if (which.type & WILD) outside = TRUE;
+        names = 0;
+        if (which.type & (TEXTS | UNDEFS) && !(which.type & WILD) && !known_texts(aTHX_ r, limit(aTHX_ r, which, ~(type_t)REFS), &names)) {
+            give_up(aTHX_ r, "a name that is made at run time");
+            return NOTHING;
+        }
+    }
+    else {
+        LET_GO(r, p);
+        names = just(aTHX_ r, atom_of_text(aTHX_ r, last->method));
+    }
+    o->method = names && r->sets[names].n == 1 && (!o->method || o->method == r->atoms[r->sets[names].at[0]].text) ? r->atoms[r->sets[names].at[0]].text : newSVpvs_flags("", SVs_TEMP);
+    if (!SvCUR(o->method)) o->method = keep_text(aTHX_ r, newSVpvs(""));
+    w.n = 0;
+    w.misses = FALSE;
+    v = scalar_of(aTHX_ r, s, each[of == first ? 0 : 1]);
+    if (names) {
+        b = blessings(aTHX_ r, s, v);
+        takes(of, o, look(r, s, v), UNDEFS | PLAIN, 0);
+        classes = b.names;
+        any = b.any;
+        if (v.type & (GLOB | GREF)) { give_up(aTHX_ r, "a method of a file handle"); return NOTHING; }
+        if (v.type & (TEXTS & ~GLOB)) {
+            set_t texts;
+            if (known_texts(aTHX_ r, limit(aTHX_ r, v, TEXTS), &texts)) classes = both(aTHX_ r, classes, texts);
+            else any = TRUE;
+        }
+        if (v.type & WILD) any = outside = TRUE;
+        EACH(r, names, n, t) {
+            SV *name = r->atoms[t].text;
+            const char *at = SvPV_nolen(name), *colon = NULL, *c1;
+            bool is_super = last->is_super;
+            SV *start = last->klass;
+            for (c1 = at; *c1; c1++) if (c1[0] == ':' && c1[1] == ':') colon = c1;
+            if (colon) {                                 /* the name says where to look */
+                start = sv_2mortal(newSVpvn(at, colon - at));
+                name = sv_2mortal(newSVpv(colon + 2, 0));
+                if (strEQ(SvPVX(start), "SUPER")) { is_super = TRUE; start = sv_2mortal(newSVhek(HvNAME_HEK(o->stash))); }
+            }
+            if (start || is_super) {
+                find_method(aTHX_ r, s, start ? start : sv_2mortal(newSVhek(HvNAME_HEK(o->stash))), name, is_super, TRUE, &w);
+                continue;
+            }
+            EACH(r, classes, i, c) {
+                SV *class = r->atoms[c].text;
+                GV *io = gv_fetchsv(class, 0, SVt_PVIO);
+                const bool alone = !any && r->sets[classes].n == 1 && !b.plain && !(v.type & UNDEFS);
+                bool missed = w.misses;
+                if (!SvCUR(class)) {
+                    is_lost(aTHX_ r, o, alone, Perl_newSVpvf(aTHX_ "Can't call method \"%" SVf "\" without a package or object reference", SVfARG(name)));
+                    w.misses = TRUE;
+                    continue;
+                }
+                if (io && isGV_with_GP(io) && GvIOp(io)) { give_up(aTHX_ r, "a method of a file handle"); return NOTHING; }
+                w.misses = FALSE;
+                find_method(aTHX_ r, s, class, name, FALSE, TRUE, &w);
+                if (w.misses) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Can't locate object method \"%" SVf "\" via package \"%" SVf "\"", SVfARG(name), SVfARG(class)));
+                w.misses |= missed;
+            }
+            if (any) {
+                add_named(aTHX_ r, PL_defstash, name, &w, 0);
+                add_named(aTHX_ r, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &w, 0);
+                w.misses = TRUE;
+            }
+        }
+        if (r->gave_up) return NOTHING;
+        may_die(aTHX_ r, s);
+        if (last->klass || last->is_super) fits = v;
+        else {
+            set_t to = 0;
+            EACH(r, v.set, i, c) if (r->atoms[c].kind != TEXT && find(s->map, c) && find(s->map, c)->classes) to = both(aTHX_ r, to, just(aTHX_ r, c));
+            fits = join(aTHX_ r, limit(aTHX_ r, v, ~(type_t)(UNDEFS | REF_ | PLAIN)), refs_to(aTHX_ r, to));
+        }
+        if (fits.type && (fits.type != v.type || fits.set != v.set)) {              /* it had an object, if it comes back */
+            const items *is = &each[of == first ? 0 : 1];
+            if (is->last && is->last->kind == ONE && !codes) know(aTHX_ r, s, is->last, fits);
+        }
+    }
+    may_die(aTHX_ r, s);
+    if (w.n || codes || outside) o->found = TRUE;
+    EACH(r, codes, i, c) {
+        state *way = copy_state(aTHX_ r, s);
+        const items got = call_sub(aTHX_ r, way, c, &args, o, want);
+        if (r->gave_up) { s->dead = TRUE; return NOTHING; }
+        if (way->dead) continue;
+        if (!met) { met = way; gave = got; }
+        else gave = ways_meet(aTHX_ r, met, way, gave, got);
+    }
+    for (j = 0; j < w.n + (outside ? 1 : 0); j++) {
+        state *way = copy_state(aTHX_ r, s);
+        items got = NOTHING;
+        const sub_t *sub = j < w.n ? find_sub(r, w.at[j].cv) : NULL;
+        if (j == w.n) got = unseen(aTHX_ r, way, args, o, want);
+        else if (sub) {
+            if (w.at[j].as) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
+            got = call_sub(aTHX_ r, way, code_of(aTHX_ r, sub), &args, o, want);
+        }
+        else if (!written_in_c(aTHX_ r, way, o, w.at[j].cv, args, &got)) {
+            GV *gv = CvGV(w.at[j].cv);
+            if (any) { got = unseen(aTHX_ r, way, args, o, want); }
+            else give_up(aTHX_ r, "a call of %s::%s, which is no sub of this program", HvNAME(GvSTASH(gv)), GvNAME(gv));
+        }
+        if (r->gave_up) { s->dead = TRUE; return NOTHING; }
+        if (way->dead) continue;
+        if (!met) { met = way; gave = got; }
+        else gave = ways_meet(aTHX_ r, met, way, gave, got);
+    }
+    if (!met) { s->dead = TRUE; return NOTHING; }
+    *s = *met;
+    may_die(aTHX_ r, s);
+    return gave;
 }
 
 /* ---- operators that take values */
@@ -6008,12 +6996,39 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (s->dead) return NOTHING;
         v = scalar_of(aTHX_ r, s, is);
         t = look(r, s, v);
-        v = of_type(t & ~(WILD | KNOWN) ? FALSE_ : NONE);
-        for (i = 0; i < C_ARRAY_LENGTH(NAMES); i++)
-            if (t & NAMES[i].type) v = join(aTHX_ r, v, of_text(aTHX_ r, sv_2mortal(newSVpv(NAMES[i].name, 0))));
-        if (t & (WILD | SREF | OBJECT)) v = with_type(aTHX_ r, v, STR);
+        {
+            const value_t names = class_names(aTHX_ r, s, v);
+            v = of_type(t & ~(WILD | KNOWN) ? FALSE_ : NONE);
+            for (i = 0; i < C_ARRAY_LENGTH(NAMES); i++)
+                if (t & NAMES[i].type) v = join(aTHX_ r, v, of_text(aTHX_ r, sv_2mortal(newSVpv(NAMES[i].name, 0))));
+            if (t & (WILD | SREF)) v = with_type(aTHX_ r, v, STR);
+            if (names.type) v = join(aTHX_ r, v, names);
+        }
         return result(aTHX_ r, s, o, v);
     }
+    case OP_BLESSED: case OP_REFTYPE: case OP_REFADDR: {
+        value_t gives;
+        is = op(aTHX_ r, s, k);
+        if (s->dead) return NOTHING;
+        v = scalar_of(aTHX_ r, s, is);
+        t = look(r, s, v);
+        gives = o->type == OP_BLESSED ? class_names(aTHX_ r, s, v) : of_type(!(t & (WILD | KNOWN)) ? NONE : o->type == OP_REFTYPE ? STR : INT);
+        if (t & ~(type_t)KNOWN || (o->type == OP_BLESSED && t & PLAIN)) gives = with_type(aTHX_ r, gives, UNDEF);
+        return result(aTHX_ r, s, o, gives);
+    }
+    case OP_ISA:
+        all_of(aTHX_ r, s, k);
+        return s->dead ? NOTHING : value(aTHX_ r, BOOL_);
+    case OP_BLESS:
+        return bless_rule(aTHX_ r, s, o);
+    case OP_METHSTART:
+        method_starts(aTHX_ r, s, o);
+        return NOTHING;
+    case OP_INITFIELD:
+        field_starts(aTHX_ r, s, o);
+        return NOTHING;
+    case OP_HELEMEXISTSOR:
+        return param_or(aTHX_ r, s, o);
     case OP_SCALAR:
         is = op(aTHX_ r, s, k);
         if (s->dead) return NOTHING;
@@ -6175,6 +7190,7 @@ is_safe(OPCODE type)
     case OP_NEXT: case OP_REDO: case OP_RETURN: case OP_DIE: case OP_EXIT: case OP_CONST: case OP_EMPTYAVHV: case OP_ANONCODE:
     case OP_PADAV: case OP_PADHV: case OP_PADSV: case OP_SASSIGN: case OP_AND: case OP_OR: case OP_DOR:
     case OP_ANDASSIGN: case OP_ORASSIGN: case OP_DORASSIGN: case OP_COND_EXPR: case OP_NOT: case OP_SCALAR: case OP_DEFINED: case OP_WANTARRAY:
+    case OP_METHSTART: case OP_INITFIELD: case OP_HELEMEXISTSOR:
     case OP_ENTERSUB:               /* (it says so itself, unless it only marks a place) */
         return TRUE;
     default:
@@ -6217,6 +7233,11 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o)
         CV *cv = isGV_with_GP(o->callee) ? GvCV((GV *)o->callee) : (CV *)o->callee;
         sub_t *named = find_sub(r, cv);
         if (named && named != sub) named->is_named = TRUE;
+    }
+    if (o->method) {                                /* any method of that name may be meant */
+        sub_t *named;
+        for (named = r->subs; named; named = named->next)
+            if (named != sub && strEQ(SvPVX(named->name), SvPV_nolen(o->method))) named->is_named = TRUE;
     }
     if (o->type == OP_ENTERSUB) {
         op_t *last = o->first;
@@ -6266,7 +7287,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
         sv = sigil == '@' ? (SV *)GvAV(v->gv) : sigil == '%' ? (SV *)GvHV(v->gv) : GvSV(v->gv);
         if (sv && SvTYPE(sv) >= SVt_PVMG && SvMAGICAL(sv) && (mg_find(sv, PERL_MAGIC_tiedscalar) || mg_find(sv, PERL_MAGIC_tied)))
             if (v->gv != PL_envgv) give_up(aTHX_ r, "%s, which is tied", v->name);
-        v->perls = (GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && SvMAGICAL(sv) && v->gv != PL_envgv);
+        v->perls = (GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && SvMAGICAL(sv) && v->gv != PL_envgv && !(sigil == '@' && strEQ(name, "ISA")));
         l = new_leaf(aTHX_ r, NULL, v->own);
         if (v->gv == PL_envgv && sigil == '%') r->env = v->own;
         if (sigil == '$') l->v = of_type(v->perls ? ANY : UNDEF);
@@ -6320,6 +7341,8 @@ refs_in(pTHX_ rhei *r, const node *n)
 }
 
 /* A sub that nothing calls, or an END block: from all that anything ever has, and with any arguments. */
+static items construct(pTHX_ rhei *r, state *s, op_t *o, HV *stash, items args);
+
 static void
 read_loose(pTHX_ rhei *r, sub_t *sub)
 {
@@ -6338,6 +7361,17 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
     r->here = sub;
     r->line = sub->line;
     r->file = sub->file;
+    if (sub->is_method) {                           /* an object that something outside made */
+        pin p;
+        items object;
+        HOLD(r, p, &args, 1);
+        object = construct(aTHX_ r, &s, sub->tree, sub->stash, args);
+        LET_GO(r, p);
+        if (sub->is_inner || s.dead || r->gave_up) return;
+        object = one_value(aTHX_ r, with_type(aTHX_ r, object.first->e.v, WILD));       /* or any that there is */
+        append(&object, args);
+        args = object;
+    }
     call_sub(aTHX_ r, &s, code_of(aTHX_ r, sub), &args, sub->tree, G_LIST);
 }
 
@@ -6380,7 +7414,13 @@ follow(pTHX_ rhei *r)
             r->file = sub->file;
             no_rule(aTHX_ r, sub->tree);
         }
-        if (sub->is_main || !SvCUR(sub->name) || strEQ(SvPVX(sub->name), "__ANON__")) continue;
+        if (sub->is_method && HvSTASH_IS_CLASS(sub->stash)) {
+            const struct xpvhv_aux *aux = HvAUX(sub->stash);
+            AV *blocks = aux->xhv_class_adjust_blocks;
+            sub->is_inner = find_sub(r, aux->xhv_class_initfields_cv) == sub;
+            for (i = 0; blocks && i < (int)av_count(blocks); i++) if (find_sub(r, (CV *)AvARRAY(blocks)[i]) == sub) sub->is_inner = TRUE;
+        }
+        if (sub->is_main || (!sub->is_inner && (!SvCUR(sub->name) || strEQ(SvPVX(sub->name), "__ANON__")))) continue;
         for (i = 0; i < sub->nsees; i++) {      /* a named sub is made once, with the first of each variable */
             const var_t *v = &r->vars[sub->sees[i]];
             if (!find(s.map, v->own)) make(aTHX_ r, &s, v->own);
@@ -6441,7 +7481,13 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
         if (t & KNOWN) kind = "a subroutine";
     }
     if (taker == OP_EXISTS && k->taker->first && k->taker->first->type == OP_RV2CV && t & KNOWN) kind = "a subroutine";
-    if (kind) {
+    if (taker == OP_BLESS) sv_setpvs(what, "");
+    if (taker == OP_BLESS && k->sibling) sv_setpvs(what, "Can't bless non-reference value");
+    else if (taker == OP_BLESS) sv_setpvf(what, k->bad & WILD ? "Attempt to bless into a reference" : "Can't bless non-reference value");
+    else if (taker == OP_ENTERSUB && k->taker->method && k->bad == (UNDEFS | PLAIN))
+        sv_setpvf(what, "Can't call method%s%s%s on %s", SvCUR(k->taker->method) ? " \"" : "", SvPV_nolen(k->taker->method), SvCUR(k->taker->method) ? "\"" : "",
+                  t & UNDEFS ? "an undefined value" : "unblessed reference");
+    else if (kind) {
         if (t & UNDEFS) sv_setpvf(what, "Can't use an undefined value as %s reference", kind);
         else if (t & KNOWN) sv_setpvf(what, "Not %s reference", taker == OP_ENTERSUB ? "a CODE" : kind);
         else if (r->sets[k->texts].n == 1) sv_setpvf(what, "Can't use string (\"%" SVf "\") as %s ref", SVfARG(r->atoms[r->sets[k->texts].at[0]].text), kind);
@@ -6473,6 +7519,10 @@ answer_for(pTHX_ rhei *r, op_t *o)
     }
     if (o->says && !o->fine) {
         PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->line);
+        n++;
+    }
+    if (o->lost) {
+        PerlIO_printf(Perl_error_log, "%s: %s at %s line %" LINE_Tf ".\n", o->found ? "possible" : "certain", o->lost, o->file, o->line);
         n++;
     }
     if (o->asked) {

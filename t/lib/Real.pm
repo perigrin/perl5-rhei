@@ -8,7 +8,7 @@ no warnings 'experimental::builtin';
 sub kind ($value) {
     return 'Undef' if !defined $value;
     return $value ? 'True|Int|Num|Str' : 'False|DualVar' if is_bool($value);
-    if ( ref $value ) {
+    if ( defined reftype $value ) {     # (a class may be named 0)
         my ( $class, $type ) = ( blessed($value), reftype($value) );
         return ( $type eq 'HASH' ? 'Blessed[Ref[Hash]]|' : $type eq 'ARRAY' ? 'Blessed[Ref[Array]]|' : '' ) . 'Blessed[Ref]|Ref' if defined $class;
         return ( { ARRAY => 'ArrayRef', HASH => 'HashRef', CODE => 'CodeRef', GLOB => 'GlobRef' }->{$type} // 'ScalarRef' ) . '|Ref';

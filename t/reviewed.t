@@ -32,7 +32,7 @@ is_types <<~'P', { 3 => 'Str', 5 => 'Int', 6 => 'False | True' }, 'exists of a g
     PROBE(!exists $a[4]);
     P
 
-is_types <<~'P', { 3 => 'Int | Undef', 5 => 'Str | Undef', 7 => 'Str | Undef', 8 => 'Str | Undef, Str | Undef' }, 'a key that changes while its element is written or read';
+is_types <<~'P', { 3 => 'Int | Undef', 5 => 'Str | Undef', 7 => 'Str | Undef', 8 => 'Str | Undef, Str' }, 'a key that changes while its element is written or read';
     no warnings; my %h=(a=>undef,b=>undef); my $k="a"; $k="b" if @ARGV;
     ($k, $h{$k}) = ($k eq "a" ? "b" : "a", 1); PROBE($h{$k});
     %h=(a=>undef,b=>undef);
