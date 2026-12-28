@@ -158,7 +158,7 @@ Not possible from the optree, whatever the effort:
 |---|---|
 | `Rhei.xs`, all of the module | 1964 |
 | `lib/Devel/Rhei.pm` without its documentation | 17 |
-| Tests in `t/` | 587 |
+| Tests in `t/` | 589 |
 | Checks in `xt/` | 199 |
 
 The first draft was in Perl with a hook in C. It was replaced, as the module was to be all C.

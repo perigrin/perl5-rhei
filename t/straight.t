@@ -12,6 +12,8 @@ is_types 'my $x = 1; if (@ARGV) { $x = [] } else { $x = "s" }' . "\nPROBE(\$x);"
 is_types 'my $x = 1; unless (@ARGV) { $x = [] }' . "\nPROBE(\$x);", { 3 => 'ArrayRef | Int' }, 'one arm writes';
 is_types 'my $x = 1; if (@ARGV) { $x = "s" } elsif ($x) { $x = {} } else { $x = [] }' . "\nPROBE(\$x);", { 3 => 'ArrayRef | HashRef | Str' }, 'three arms';
 is_types 'my $x = 1; my $y = @ARGV ? $x : {}; PROBE($y);', { 2 => 'HashRef | Int' }, 'a choice of two values';
+is_types 'my $x = @ARGV ? 1 : @ARGV > 1 ? [] : "s"; my $y = @ARGV ? "s" : @ARGV > 1 ? [] : 1; PROBE($x); $x = {};' . "\nPROBE(\$y);",
+    { 2 => 'ArrayRef | Str', 3 => 'ArrayRef | Str' }, 'a choice of three, where the order does not matter';
 is_types 'my $x; $x = [] if @ARGV; my $y = $x || "none"; PROBE($y);', { 2 => 'ArrayRef | Str' }, 'what || leaves';
 is_types 'my $x; $x = 1 if @ARGV; my $y = $x // "none"; PROBE($y);', { 2 => 'Str' }, 'a member under another is not shown';
 is_types 'my $x; $x = 0 if @ARGV; my $y = $x // []; PROBE($y);', { 2 => 'ArrayRef | Int' }, 'what // leaves';
