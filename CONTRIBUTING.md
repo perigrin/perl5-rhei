@@ -18,3 +18,4 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 - [Decision 0002: a type check like perl -c](docs/decisions/0002-a-type-check-like-perl-c.md)
 - [Report 0001: the trial](docs/reports/0001-trial.md)
 - [Assessment of the trial](docs/assessments/trial.md)
+- [Postmortem of the trial](docs/postmortems/trial.md)
