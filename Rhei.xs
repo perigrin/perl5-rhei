@@ -154,6 +154,10 @@ static const value_t NOTHING_YET;
 
 /* ---- the program. The ops are copied before the peephole optimiser changes them, and perl may free them later. */
 
+/* What a signature asks for. The variables are numbers, or -1 where there is none. */
+typedef struct { atom name; int var; bool required; } named_t;
+typedef struct { U32 least, n, nnamed; int *vars; char slurpy; int rest; named_t *named; } signature_t;
+
 typedef struct op_t {
     struct op_t *first, *sibling;
     OPCODE type, was;               /* was: what it was before perl made it null */
@@ -174,6 +178,7 @@ typedef struct op_t {
     type_t bad, may;                /* what does not fit there, and what may not */
     set_t texts;                    /* the strings that were followed as a reference */
     const char *says;               /* what is always wrong here, unless it is */
+    const signature_t *sig;
     bool is_join;                   /* a stringify that was a join of one scalar */
     bool fine;                      /* on some way */
     bool asked;                     /* it is a call that is asked about */
@@ -183,7 +188,7 @@ typedef struct run run;
 typedef struct sub_t {
     struct sub_t *next;
     const OP *root;
-    SV *name;
+    SV *name, *full;                /* full: as perl says it when the arguments are wrong */
     op_t *tree;
     line_t line;                    /* its first line, and file */
     const char *file;
@@ -237,6 +242,7 @@ typedef struct {
     line_t first_line;              /* of the sub that is copied */
     HV *stash;                      /* and its package */
     sub_t *here;
+    op_t *caller;                   /* the call that runs it, if only one does */
     frame *frame;
     pin *pins;
     const node *ever;               /* all that anything ever has */
@@ -648,6 +654,30 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         r->stash = CopSTASH(cCOPo);
         break;
     }
+    case OP_MULTIPARAM: {
+        const struct op_multiparam_aux *aux = (const struct op_multiparam_aux *)cUNOP_AUXo->op_aux;
+        signature_t *sig = TAKE(&r->memory, 1, signature_t);
+        size_t i;
+        sig->least = (U32)aux->min_args;
+        sig->n = (U32)aux->n_positional;
+        sig->nnamed = (U32)aux->n_named;
+        sig->slurpy = aux->slurpy;
+        sig->rest = aux->slurpy_padix ? pad_var(aTHX_ r, cv, aux->slurpy_padix) : -1;
+        sig->vars = TAKE(&r->memory, sig->n + 1, int);
+        for (i = 0; i < sig->n; i++) sig->vars[i] = aux->param_padix[i] ? pad_var(aTHX_ r, cv, aux->param_padix[i]) : -1;
+        sig->named = TAKE(&r->memory, sig->nnamed + 1, named_t);
+        for (i = 0; i < sig->nnamed; i++) {
+            const struct op_multiparam_named_aux *named = aux->named + i;
+            sig->named[i].name = atom_of_text(aTHX_ r, sv_2mortal(newSVpvn_utf8(named->namepv, named->namelen, TRUE)));
+            sig->named[i].var = pad_var(aTHX_ r, cv, named->padix);
+            sig->named[i].required = named->is_required;
+        }
+        to->sig = sig;
+        break;
+    }
+    case OP_PARAMTEST: case OP_PARAMSTORE:
+        if (o->op_targ) to->var = pad_var(aTHX_ r, cv, o->op_targ);
+        break;
     case OP_LAST: case OP_NEXT: case OP_REDO:
         if (!(o->op_flags & (OPf_SPECIAL | OPf_STACKED | OPf_KIDS)))
             to->label = copy_text(aTHX_ r, cPVOPo->op_pv, strlen(cPVOPo->op_pv));
@@ -841,6 +871,9 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main)
     sub->by_args = SvPOK(cv) && strEQ(SvPV_nolen((SV *)cv), "$$");
     sub->name = newSVpv(name, 0);
     av_push(r->keep, sub->name);
+    sub->full = newSV(0);
+    if (!is_main) gv_efullname4(sub->full, CvGV(cv), NULL, TRUE);
+    av_push(r->keep, sub->full);
     sub->tree = tree;
     sub->line = r->first_line;
     sub->file = r->file;
@@ -4718,6 +4751,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     int v;
     const int depth = DEPTH(s);
     const atom name = r->vars[r->args].key;
+    op_t *const caller = r->caller;
     items gives;
     pin p;
     if (args) {
@@ -4755,12 +4789,18 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     }
     for (of = sub->run; of && of->want != want; of = of->up) NOOP;
     if (!of && !sub->is_main) sub->times++;
+    r->caller = (op_t *)o;
+    if (of || sub->times > MOST_TIMES) {            /* it is read for other calls too */
+        r->caller->fine = TRUE;
+        r->caller = NULL;
+    }
     for (v = 0; sub->run && !of && sub->times <= MOST_TIMES && v < sub->nowns; v++) {
         const atom own = r->vars[sub->owns[v]].key;
         keep_name(aTHX_ r, s, own);
         put_name(aTHX_ r, s, own, 0);
     }
     gives = sub->times > MOST_TIMES ? call_shared(aTHX_ r, s, sub, want) : of ? call_again(aTHX_ r, s, sub, of) : read_sub(aTHX_ r, s, sub, want);
+    r->caller = caller;
     if (s->dead) return NOTHING;
     HOLD(r, p, &gives, 1);
     unwind(aTHX_ r, s, depth);
@@ -4876,6 +4916,169 @@ call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     *s = *met;
     may_die(aTHX_ r, s);
     return gave;
+}
+
+/* The call has the wrong arguments, always so far. */
+static void
+wrong_call(pTHX_ rhei *r, state *s, SV *why)
+{
+    if (r->caller && !r->caller->says) {
+        av_push(r->keep, SvREFCNT_inc_simple_NN(why));
+        r->caller->says = SvPV_nolen(why);
+    }
+    may_die(aTHX_ r, s);
+    s->dead = TRUE;
+}
+
+/* A variable of a signature gets its value. No argument: ABSENT is in the set until its default was asked for. */
+static void
+parameter(pTHX_ rhei *r, state *s, const op_t *o, int var, value_t v, bool may_miss)
+{
+    set_t cells;
+    if (var < 0) return;
+    open_my(aTHX_ r, s, o, var);
+    cells = lead(aTHX_ r, s, var);
+    if (may_miss) v.set = both(aTHX_ r, v.set, just(aTHX_ r, ABSENT));
+    write_cells(aTHX_ r, s, cells, v);
+}
+
+/* A signature takes the arguments from @_, as copies. */
+static void
+signature(pTHX_ rhei *r, state *s, const op_t *o)
+{
+    const signature_t *sig = o->sig;
+    items held[2];
+    list_t *l;
+    U32 i, k;
+    pin p;
+    const char *slurpy = sig->slurpy ? &sig->slurpy : sig->nnamed ? "%" : NULL;
+    const SV *name = r->here->full;
+    held[0] = settle(aTHX_ r, s, elements_of(aTHX_ r, s, lead(aTHX_ r, s, r->args)));
+    l = read_list(aTHX_ r, s, held[0]);
+    if (!l->more && l->n < sig->least) {
+        wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Too few arguments for subroutine '%" SVf "' (got %u; expected %s%u)",
+            SVfARG(name), (unsigned)l->n, slurpy || sig->least < sig->n ? "at least " : "", (unsigned)sig->least)));
+        return;
+    }
+    if (l->always > sig->n && !slurpy) {
+        wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Too many arguments for subroutine '%" SVf "' (got %u; expected %s%u)",
+            SVfARG(name), (unsigned)l->always, sig->least < sig->n ? "at most " : "", (unsigned)sig->n)));
+        return;
+    }
+    if (slurpy && *slurpy == '%' && l->always > sig->n && list_from(aTHX_ r, l, sig->n)->parity == 2) {
+        wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Odd name/value argument for subroutine '%" SVf "'", SVfARG(name))));
+        return;
+    }
+    may_die(aTHX_ r, s);
+    held[0] = a_list(aTHX_ r, l);
+    held[1] = NOTHING;
+    HOLD(r, p, held, 2);
+    for (i = 0; i < sig->n; i++) {
+        value_t v = NOTHING_YET;
+        l = held[0].first->list;
+        if (i < l->n) v = l->at[i].v;
+        else if (l->more) v = l->rest[(i - l->n) & 1].v;
+        parameter(aTHX_ r, s, o, sig->vars[i], v, i >= sig->least && i >= l->always);
+    }
+    l = held[0].first->list;
+    {
+        list_t *tail = list_from(aTHX_ r, l, i);
+        const bool is_hash = slurpy && *slurpy == '%';
+        if (l->n <= i && !l->more) tail->always = 0;
+        if (is_hash && tail->parity == 3) tail->parity = 1;         /* perl looked */
+        held[0] = a_list(aTHX_ r, tail);
+    }
+    if (sig->nnamed) {
+        const atom all = make(aTHX_ r, s, at_op(aTHX_ r, o, HASH, 0));
+        SV *names = sv_newmortal();
+        const shape *h;
+        U32 wrong = 0;
+        bool maybe = FALSE;
+        sv_setpvs(names, "");
+        put_pairs(aTHX_ r, s, just(aTHX_ r, all), &held[0]);
+        for (k = 0; k < sig->nnamed; k++) {
+            const named_t *one = &sig->named[k];
+            const set_t cells = cells_of_part(aTHX_ r, s, all, one->name);
+            const set_t there = without(aTHX_ r, cells, ABSENT);
+            if (one->required && !there) Perl_sv_catpvf(aTHX_ names, "%s'%" SVf "'", wrong++ ? ", " : "", SVfARG(r->atoms[one->name].text));
+            if (one->required && cells != there) maybe = TRUE;
+            parameter(aTHX_ r, s, o, one->var, contents(aTHX_ r, s, there), !one->required && cells != there);
+            put_part(aTHX_ r, s, all, one->name, just(aTHX_ r, ABSENT));
+        }
+        h = parts(s, all);
+        if (!sig->slurpy) {
+            bool first = TRUE;
+            for (k = 0; k < h->n; k++) {
+                if (h->at[k].cells == just(aTHX_ r, ABSENT)) continue;
+                maybe = TRUE;
+                if (has_atom(r, h->at[k].cells, ABSENT)) continue;
+                if (first) { sv_setpvs(names, ""); wrong = 0; first = FALSE; }
+                Perl_sv_catpvf(aTHX_ names, "%s'%" SVf "'", wrong++ ? ", " : "", SVfARG(r->atoms[h->at[k].part].text));
+            }
+            if (wrong && !first) {
+                wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Unrecognized named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))));
+                LET_GO(r, p);
+                return;
+            }
+        }
+        if (wrong) {
+            wrong_call(aTHX_ r, s, sv_2mortal(Perl_newSVpvf(aTHX_ "Missing required named parameter%s %" SVf " to subroutine '%" SVf "'", wrong > 1 ? "s" : "", SVfARG(names), SVfARG(name))));
+            LET_GO(r, p);
+            return;
+        }
+        PERL_UNUSED_VAR(maybe);                 /* (that it may die was said above) */
+        if (sig->slurpy == '@') {
+            const list_t *tail = held[0].first->list;
+            held[0] = tail->n || tail->more ? any_number(aTHX_ r, list_any(aTHX_ r, tail)) : NOTHING;
+        }
+        else held[0] = settle(aTHX_ r, s, pairs_of(aTHX_ r, s, just(aTHX_ r, all)));
+    }
+    if (r->caller) r->caller->fine = TRUE;
+    if (sig->rest >= 0) {
+        set_t to;
+        open_my(aTHX_ r, s, o, sig->rest);
+        to = lead(aTHX_ r, s, sig->rest);
+        clear_container(aTHX_ r, s, to);
+        if (held[0].first) {
+            if (sig->slurpy == '%') put_pairs(aTHX_ r, s, to, &held[0]);
+            else push_list(aTHX_ r, s, to, list_of(aTHX_ r, held[0]));
+        }
+    }
+    LET_GO(r, p);
+}
+
+/* $x = ..., $x //= ... and $x ||= ... in a signature. */
+static void
+default_value(pTHX_ rhei *r, state *s, op_t *o)
+{
+    op_t *store = o->first;
+    set_t cells;
+    value_t v, has, less;
+    state *given;
+    bool missing;
+    U32 i;
+    atom a;
+    if (!store || store->type != OP_PARAMSTORE || !store->first || store->sibling || o->var < 0) { no_rule(aTHX_ r, o); return; }
+    cells = lead(aTHX_ r, s, o->var);
+    v = contents(aTHX_ r, s, cells);
+    missing = has_atom(r, v.set, ABSENT);
+    v.set = without(aTHX_ r, v.set, ABSENT);
+    has = v;
+    if (o->private & OPpARG_IF_UNDEF) has = limit(aTHX_ r, v, ~(type_t)UNDEFS);
+    if (o->private & OPpARG_IF_FALSE) has = that_is(aTHX_ r, v, TRUE);
+    less = o->private & OPpARG_IF_UNDEF ? limit(aTHX_ r, v, UNDEFS) : o->private & OPpARG_IF_FALSE ? that_is(aTHX_ r, v, FALSE) : NOTHING_YET;
+    given = copy_state(aTHX_ r, s);
+    if (!has.type) given->dead = TRUE;
+    if (!missing && !less.type) s->dead = TRUE;
+    EACH(r, cells, i, a) {
+        put_value(aTHX_ r, given, a, has);
+        put_value(aTHX_ r, s, a, missing ? with_type(aTHX_ r, less, UNSET) : less);
+    }
+    if (!s->dead) {
+        const items is = op(aTHX_ r, s, store->first);
+        if (!s->dead) write_cells(aTHX_ r, s, lead(aTHX_ r, s, o->var), scalar_of(aTHX_ r, s, is));
+    }
+    meet(aTHX_ r, &s, given);
 }
 
 static items
@@ -5384,6 +5587,9 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             return NOTHING;
         case OP_SCOPE: case OP_LINESEQ:
             return statements(aTHX_ r, s, k);
+        case OP_ARGCHECK:                            /* a signature. Its statements are no block of their own */
+            if (!k || k->type != OP_LINESEQ) break;
+            return statements(aTHX_ r, s, k->first);
         case OP_LEAVE:
             return block_of(aTHX_ r, s, k, TRUE);
         case OP_AASSIGN:
@@ -5509,6 +5715,12 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_SREFGEN: case OP_REFGEN:
         is = make_refs(aTHX_ r, s, o);
         return s->dead || want_of(r, o) == G_LIST ? is : one_value(aTHX_ r, scalar_of(aTHX_ r, s, is));
+    case OP_MULTIPARAM:
+        signature(aTHX_ r, s, o);
+        return NOTHING;
+    case OP_PARAMTEST:
+        default_value(aTHX_ r, s, o);
+        return NOTHING;
     case OP_ONCE: {                                  /* a state variable gets its value */
         const atom flag = at_op(aTHX_ r, o, CELL, 0);
         const type_t was = content(aTHX_ r, s, flag).type;

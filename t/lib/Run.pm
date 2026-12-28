@@ -5,7 +5,7 @@ use v5.44;
 use Exporter 'import';
 use File::Temp 'tempdir';
 use Test2::V0 ();
-our @EXPORT = qw(run_perl types_in is_types gives_up missing);
+our @EXPORT = qw(run_perl types_in is_types gives_up finds missing);
 our @ARGS;    # for the program
 our @SAID;    # what perl said in the runs for missing
 
@@ -82,6 +82,12 @@ sub gives_up ( $code, $why, $name ) {
     Test2::V0::is( $status >> 8, 2, "$name: status 2" );
     $ctx->release;
     return;
+}
+
+# The findings in a program, without the names of the types.
+sub finds ( $code, $want, $name ) {
+    my ( undef, $err ) = run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei' );
+    Test2::V0::is( [ $err =~ /^((?:certain|possible): .*)$/mg ], [ grep length, $want ], $name );
 }
 
 1;

@@ -6,11 +6,6 @@ use FindBin;
 use lib "$FindBin::Bin/lib";
 use Run;
 
-sub finds ( $code, $want, $name ) {
-    my ( undef, $err ) = run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei' );
-    is [ $err =~ /^((?:certain|possible): .*)$/mg ], [$want], $name;
-}
-
 # to scalars
 is_types 'my $x = 1; my $r = \$x; $$r = []; PROBE($r, $x, $$r);', { 2 => 'ScalarRef, ArrayRef, ArrayRef' }, 'a write through a reference';
 is_types <<~'P', { 5 => 'ArrayRef | Undef, HashRef', 7 => 'ArrayRef' }, 'sort by a sub that takes its two values as arguments';
