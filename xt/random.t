@@ -323,7 +323,7 @@ my $certain = 0;
 # What the check calls certain at the line of a checked op, and perl does not say when it runs that line.
 sub unsaid ($code) {
     my @lines = split /\n/, $code;
-    my ( undef, $err ) = run_perl( $code, '-c', '-MDevel::Rhei=PROBE' );
+    my $err   = $Run::TYPED;
     my @unsaid;
     while ( $err =~ /^certain: (.*) at FILE line (\d+)\.$/mg ) {
         my ( $what, $line ) = ( $1, $2 );

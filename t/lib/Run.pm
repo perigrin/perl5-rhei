@@ -13,6 +13,7 @@ my $limit = 30;   # seconds of processor time for a program; it may have 1 GB, a
 our $dir = tempdir( CLEANUP => 1 );
 
 # What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.
+our $TYPED;    # all that the last types_in said
 sub run_perl ( $code, @options ) {
     my $file = "$dir/program.pl";
     open my $fh, '>', $file or die "$file: $!";
@@ -35,6 +36,7 @@ sub run_perl ( $code, @options ) {
 # The types at each call of PROBE, by line, as { 3 => "Int" }, or a string that says why there are none.
 sub types_in ($code) {
     my ( undef, $err ) = run_perl( $code, '-c', '-MDevel::Rhei=PROBE' );
+    $TYPED = $err;
     return $err if $err !~ /types OK|^(?:certain|possible): /m || $err =~ /not checked/;
     return { reverse $err =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg };
 }

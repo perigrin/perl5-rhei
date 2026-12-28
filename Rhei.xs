@@ -151,7 +151,7 @@ enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_
 /* many: it stands for any number of things, so a write to it adds. taken: something else than its own name or container
  * leads to it, on some way. */
 typedef struct { U8 how, kind; bool many, taken, fixed, deferred; UV touched; UV a; U32 b; SV *text; } atom_t;
-typedef struct { U32 n; const atom *at; } members;
+typedef struct { U32 n, texts; const atom *at; } members;        /* texts: how many of them are */
 
 typedef struct { type_t type; set_t set; } value_t;
 static const value_t NOTHING_YET;
@@ -262,7 +262,8 @@ typedef struct {
     op_t *caller;                   /* the call that runs it, if only one does */
     frame *frame;
     pin *pins;
-    const node *ever;               /* all that anything ever has */
+    const struct leaf **ever;       /* by its number: all that anything ever has */
+    U32 cap_ever;
     bool ever_grew, shared_grew;
     bool share;                     /* the next call is one of many whose arguments are not known: they are read as one */
     int want;                       /* the context of the sub or eval that is read */
@@ -399,7 +400,7 @@ set_of(pTHX_ rhei *r, const atom *at, U32 n)
     if (r->nsets + 1 >= r->cap_sets) {
         r->cap_sets = r->cap_sets ? r->cap_sets * 2 : 512;
         Renew(r->sets, r->cap_sets, members);
-        if (!r->nsets) { r->sets[0].n = 0; r->nsets = 1; }
+        if (!r->nsets) { r->sets[0].n = r->sets[0].texts = 0; r->nsets = 1; }
     }
     r->sets[r->nsets].n = n;
     r->sets[r->nsets].at = at;
@@ -413,6 +414,8 @@ set_of(pTHX_ rhei *r, const atom *at, U32 n)
         Copy(at, own, n, atom);
         r->sets[r->nsets].at = own;
     }
+    r->sets[r->nsets].texts = 0;
+    for (n = r->sets[r->nsets].n; n--; ) r->sets[r->nsets].texts += r->atoms[at[n]].kind == TEXT;
     return r->set_index[i] = r->nsets++;
 }
 
@@ -503,6 +506,8 @@ texts_only(pTHX_ rhei *r, set_t s, bool texts)
     atom few[64], *some = few;
     U32 i, n = 0;
     const members m = r->sets[s];
+    if (m.texts == (texts ? m.n : 0)) return s;
+    if (m.texts == (texts ? 0 : m.n)) return 0;
     if (m.n > 64) Newx(some, m.n, atom);
     for (i = 0; i < m.n; i++) if ((r->atoms[m.at[i]].kind == TEXT) == texts) some[n++] = m.at[i];
     s = set_of(aTHX_ r, some, n);
@@ -1032,7 +1037,7 @@ typedef struct { U32 n; set_t rest; part_t at[1]; } shape;      /* the parts of 
 #define MOST_KEYS 1024
 
 struct node { U32 bit; atom key; const node *kid[2]; };         /* bit: the first that differs below, or 0 for a leaf */
-typedef struct {
+typedef struct leaf {
     node node;
     value_t v;                      /* of a cell; or the set that a name leads to */
     set_t classes;                  /* what it is blessed into, with ABSENT if it may not be */
@@ -1388,21 +1393,35 @@ content(pTHX_ rhei *r, const state *s, atom cell)
 }
 
 static void
-put(pTHX_ rhei *r, state *s, const leaf *l)
+note(pTHX_ rhei *r, const leaf *l)
 {
-    const leaf *old = find(r->ever, l->node.key), *all = l;
+    const atom key = l->node.key;
     const bool grew = r->grew, widen = r->widen;
-    s->map = with_leaf(aTHX_ r, s->map, l);
-    r->atoms[l->node.key].touched = ++r->now;
-    if (old) {
+    if (key >= r->cap_ever) {
+        const U32 was = r->cap_ever;
+        r->cap_ever = key * 2 + 512;
+        Renew(r->ever, r->cap_ever, const leaf *);
+        Zero(r->ever + was, r->cap_ever - was, const leaf *);
+    }
+    r->atoms[key].touched = ++r->now;
+    if (r->ever[key]) {
         r->grew = r->widen = FALSE;
-        all = meet_leaves(aTHX_ r, old, l);
+        r->ever[key] = meet_leaves(aTHX_ r, r->ever[key], l);
         if (r->grew) r->ever_grew = TRUE;
         r->grew = grew;
         r->widen = widen;
     }
-    else r->ever_grew = TRUE;
-    if (all != old) r->ever = with_leaf(aTHX_ r, r->ever, all);
+    else {
+        r->ever[key] = l;
+        r->ever_grew = TRUE;
+    }
+}
+
+static void
+put(pTHX_ rhei *r, state *s, const leaf *l)
+{
+    s->map = with_leaf(aTHX_ r, s->map, l);
+    note(aTHX_ r, l);
 }
 
 static leaf *
@@ -1593,14 +1612,14 @@ aged_set(pTHX_ rhei *r, const aging *g, set_t s)
     return pile_done(aTHX_ r, &to);
 }
 
-static void
-age_leaves(pTHX_ rhei *r, const aging *g, const node *n, state *to)
+static const node *
+age_leaves(pTHX_ rhei *r, const aging *g, const node *n, leaf **moved)
 {
-    if (!n) return;
+    if (!n) return n;
     if (n->bit) {
-        age_leaves(aTHX_ r, g, n->kid[0], to);
-        age_leaves(aTHX_ r, g, n->kid[1], to);
-        return;
+        const node *zero = age_leaves(aTHX_ r, g, n->kid[0], moved), *one = age_leaves(aTHX_ r, g, n->kid[1], moved);
+        if (zero == n->kid[0] && one == n->kid[1]) return n;
+        return !zero ? one : !one ? zero : branch_of(aTHX_ r, n->bit, n->key, zero, one);
     }
     {
         const leaf *l = (const leaf *)n;
@@ -1627,12 +1646,17 @@ age_leaves(pTHX_ rhei *r, const aging *g, const node *n, state *to)
         if (r->atoms[l->node.key].how == BY_PART && r->atoms[l->node.key].kind == NAME)     /* what a closure sees */
             if (r->atoms[l->node.key].a == g->a) new.node.key = atom_by(aTHX_ r, BY_PART, NAME, older(aTHX_ r, g->a), r->atoms[l->node.key].b);
         if (new.node.key != l->node.key || new.v.set != l->v.set || new.bound != l->bound || new.shape != l->shape) {
-            const leaf *old = new.node.key != l->node.key ? find(to->map, new.node.key) : NULL;
             leaf *it = TAKE(&r->scratch, 1, leaf);
             *it = new;
-            if (new.node.key != l->node.key) to->map = without_leaf(aTHX_ r, to->map, l->node.key);
-            put(aTHX_ r, to, old ? meet_leaves(aTHX_ r, old, it) : it);
+            if (new.node.key != l->node.key) {      /* what is there already may change too, so this one waits */
+                it->node.kid[0] = *moved ? &(*moved)->node : NULL;
+                *moved = it;
+                return NULL;
+            }
+            note(aTHX_ r, it);
+            return &it->node;
         }
+        return n;
     }
 }
 
@@ -1643,6 +1667,7 @@ age(pTHX_ rhei *r, state *s, atom a)
     aging g;
     const shape *has = parts(s, a);
     const node *map;
+    leaf *moved = NULL;
     pin *p;
     undo *u, *copy, **last;
     const fact *f;
@@ -1659,7 +1684,14 @@ age(pTHX_ rhei *r, state *s, atom a)
     EACH(r, has->rest, i, k) if (r->atoms[k].how == BY_PART && r->atoms[k].a == a) g.own = both(aTHX_ r, g.own, just(aTHX_ r, k));
     all = both(aTHX_ r, g.own, just(aTHX_ r, a));
     map = s->map;
-    age_leaves(aTHX_ r, &g, map, s);
+    s->map = age_leaves(aTHX_ r, &g, map, &moved);
+    while (moved) {
+        leaf *it = moved;
+        const leaf *old = find(s->map, it->node.key);
+        moved = (leaf *)it->node.kid[0];
+        it->node.kid[0] = NULL;
+        put(aTHX_ r, s, old ? meet_leaves(aTHX_ r, old, it) : it);
+    }
     for (u = s->undo, last = &copy, copy = NULL; u; u = u->next) {
         undo *new = TAKE(&r->scratch, 1, undo);
         *new = *u;
@@ -7592,7 +7624,7 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
     items args;
     value_t any = of_type(ANY);
     Zero(&s, 1, state);
-    s.map = r->ever;
+    for (i = 0; i < (int)r->cap_ever; i++) if (r->ever[i]) s.map = with_leaf(aTHX_ r, s.map, r->ever[i]);
     any.set = refs_in(aTHX_ r, s.map);       /* what comes from outside may be what the program once gave away */
     if (any.set) any.type |= REF_;
     mark_taken(r, any.set);
@@ -7819,6 +7851,7 @@ finish(pTHX_ rhei *r)
     int i;
     give_back(&r->memory);
     Safefree(r->atoms);
+    Safefree(r->ever);
     Safefree(r->atom_index);
     Safefree(r->sets);
     Safefree(r->set_index);
