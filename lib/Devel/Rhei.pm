@@ -3,7 +3,7 @@
 package Devel::Rhei;
 use v5.44;
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 
 # XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
 {
@@ -47,8 +47,26 @@ reference printed as an address.
 It reads the ops that perl compiled the program to, and has no parser of its own. It follows each variable
 through the program, so a variable may have one type on one line and another on the next.
 
-B<This is a first version, and it can read only simple programs.> If it finds something that it has no rule
-for, it says so and gives no other answer. Most real programs have something like that. See L</LIMITS>.
+It also reads the subs that the program calls, those of modules too, with the arguments of each call:
+
+    $ cat -n people.pl
+         1  use v5.44;
+         2  use List::Util qw(max);
+         3
+         4  my %age = ( ada => 36, alan => 'unknown' );
+         5
+         6  sub oldest (%of) {
+         7      return max( values %of );
+         8  }
+         9  say "The oldest is ", oldest(%age);
+        10  say "Grace is $age{grace}";
+
+    $ perl -c -MDevel::Rhei people.pl
+    possible: Argument isn't numeric in subroutine entry at people.pl line 7.
+    certain: Use of uninitialized value $age{"grace"} in concatenation (.) or string at people.pl line 10.
+
+B<It cannot read every program.> If it finds something that it has no rule for, it says so and gives no other
+answer. Most large programs still have something like that. See L</LIMITS>.
 
 B<Do not use it on code you do not trust.> Like C<perl -c>, it runs the C<BEGIN> blocks and C<use> lines of the
 program.
@@ -92,8 +110,29 @@ Without C<-c>, the answer comes first and then the program runs as it does witho
 
 =head1 WHAT IT CHECKS
 
-What an operator gets, in: arithmetic (C<+ - * / % **>, C<++>, C<-->, unary minus), comparisons of numbers and
-of strings, C<.> and strings with variables in them, C<print> and C<say>, and the forms of these with C<=>.
+=over
+
+=item *
+
+What an operator or a function of perl gets: undef, a word where it wants a number, a reference where it wants a number or a
+string. The same for the functions of L<List::Util>, L<Scalar::Util>, L<POSIX> and others that are written in C.
+
+=item *
+
+What is used as a reference: undef, or a string under C<strict refs>.
+
+=item *
+
+Calls: too few or too many arguments for a signature, named parameters that are missing or not known, a method that no
+class of the object has, a method of undef.
+
+=item *
+
+An odd number of elements for a hash.
+
+=back
+
+It says nothing about the same faults inside the subs of a module, only about those in the program.
 
 =head1 SEEING THE TYPES
 
@@ -102,11 +141,21 @@ of strings, C<.> and strings with variables in them, C<print> and C<say>, and th
 C<PROBE> is the name of any sub. For each call of a sub with that name, this prints the types that its
 arguments have there. The sub need not exist, and a call of it does nothing to the types:
 
-    PROBE(Int | Undef) at program.pl line 4.
+    $ cat -n kinds.pl
+         1  use v5.44;
+         2  my %count = ( red => 1, blue => 'two' );
+         3  my @names = sort keys %count;
+         4  my $first = shift @names;
+         5  PROBE( $first, $count{red}, $count{green}, \@names );
+
+    $ perl -c -MDevel::Rhei=PROBE kinds.pl
+    PROBE(Str, Int, Undef, ArrayRef) at kinds.pl line 5.
+    kinds.pl types OK
+    kinds.pl syntax OK
 
 The types are C<Undef>, C<True>, C<False>, C<Int>, C<Num>, C<Inf>, C<NaN>, C<Str>, C<DualVar>, C<Glob>,
-C<ArrayRef>, C<HashRef>, C<CodeRef>, C<Ref> for another reference, C<Scalar> for any of these, and C<None> where
-the program never comes. A type that is part of another one in the list is left out: C<Int> is part of C<Num>,
+C<ArrayRef>, C<HashRef>, C<CodeRef>, C<GlobRef>, C<Blessed[...]> for an object, C<Ref> for another reference, C<Scalar> for any of these,
+and C<None> where the program never comes. A type that is part of another one in the list is left out: C<Int> is part of C<Num>,
 C<Num> of C<Str>, C<False> of C<DualVar>, and C<ArrayRef>, C<HashRef> and C<CodeRef> of C<Ref>. For an argument that is a list,
 this is what any of its items may have.
 
@@ -114,14 +163,38 @@ A type may be wider than what can be there. It is never meant to be narrower: th
 
 =head1 LIMITS
 
+The answer is C<types not checked> if the program, or a sub of a module that it calls, has one of these:
+
 =over
 
 =item *
 
-It knows scalar variables, C<my>, C<our> and C<local>; assignment; C<if>, loops, C<last>, C<next>, C<redo>;
-C<eval> blocks, C<die>, C<exit>, C<defer>; and calls of subs in the same file that take no arguments. It does
-not know signatures, C<@_>, arrays, hashes, references to variables, closures that are called, objects, regular
-expressions, C<defined>, or most of perl's functions.
+String C<eval>, C<tie>, overloaded operators, formats, threads, C<goto LABEL>, code in a pattern, a handler in C<%SIG>, a
+C<DESTROY> that does something, and names that are made at run time (C<*{$name}>, C<< $class->can($name) >> with a
+name that is not known, symbolic references).
+
+=item *
+
+C<require> of a file while the program runs, unless that file was loaded before.
+
+=item *
+
+A sub written in C that it has no rule for. It has rules for most of L<List::Util>, L<Scalar::Util>, L<POSIX>, L<Cwd>, L<Encode>,
+L<Storable>, L<Time::HiRes>, L<Data::Dumper>, L<MIME::Base64> and C<Digest::*>.
+
+=item *
+
+An C<INIT> or C<CHECK> block, C<exit> together with C<defer>, or a print to a handle that nothing opens.
+
+=item *
+
+More data than it can hold: modules that load large tables, or a program that would need more than 512 MB to read.
+
+=back
+
+Other limits:
+
+=over
 
 =item *
 
@@ -130,23 +203,16 @@ answer holds for this compile, with its constants and its environment.
 
 =item *
 
-It does not check a program with a C<BEGIN> block of its own, one with both C<exit> and C<defer>, or one that
-prints to a handle that is not open when the program has compiled. C<use> lines are fine.
-
-=item *
-
-It does not see code in modules. A program that calls a sub in a module is not checked. Nor is one whose modules
-leave something behind that runs later: a handler in C<%SIG>, a tied variable, or an C<INIT> block.
-
-=item *
-
 Load it with C<-MDevel::Rhei>. A C<use Devel::Rhei> line in the program comes too late to see what is before it,
 so the program is then not checked.
 
 =item *
 
-C<$x--> where C<$x> is a word sets C<$x> to -1. perl does not warn about that, and this module does not yet
-either.
+If one line has two different complaints about the same call, it may give neither.
+
+=item *
+
+C<$x--> where C<$x> is a word sets C<$x> to -1. perl does not warn about that, and this module does not either.
 
 =item *
 

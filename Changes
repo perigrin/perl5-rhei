@@ -1,5 +1,10 @@
 Revision history for Devel-Rhei
 
+0.002   not released
+        - Reads arrays, hashes, references, closures, signatures, @_, objects, classes, patterns and subs of modules
+        - Has rules for most functions of perl, and for common subs that are written in C
+        - Finds wrong calls too: arguments, methods, and what is no reference
+
 0.001   not released
         - Finds the types of scalar variables from the ops of a program, before it runs
         - perl -c -MDevel::Rhei: types OK, a line for each bad conversion, or why it did not check

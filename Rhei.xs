@@ -9188,11 +9188,18 @@ reach_slots(pTHX_ rhei *r, const sub_t *sub, const CV *cv)
     }
 }
 
+static bool
+is_class(SV *object, const char *name)
+{
+    const char *of = HvNAME(SvSTASH(object));
+    return of && strEQ(of, name);
+}
+
 /* An object of version, whose operators are all in C and change nothing. Its value may be anything, so it is not followed. */
 static bool
 is_version(const SV *sv)
 {
-    return SvROK(sv) && SvOBJECT(SvRV(sv)) && strEQ(HvNAME(SvSTASH(SvRV(sv))), "version");
+    return SvROK(sv) && SvOBJECT(SvRV(sv)) && is_class(SvRV(sv), "version");
 }
 
 /* %Config or %!, which are tied to objects that only give strings and numbers. */
@@ -9200,7 +9207,7 @@ static bool
 is_config(const SV *sv)
 {
     const MAGIC *mg = SvTYPE(sv) == SVt_PVHV && SvMAGICAL(sv) ? mg_find(sv, PERL_MAGIC_tied) : NULL;
-    return mg && mg->mg_obj && SvROK(mg->mg_obj) && SvOBJECT(SvRV(mg->mg_obj)) && (strEQ(HvNAME(SvSTASH(SvRV(mg->mg_obj))), "Config") || strEQ(HvNAME(SvSTASH(SvRV(mg->mg_obj))), "Errno"));
+    return mg && mg->mg_obj && SvROK(mg->mg_obj) && SvOBJECT(SvRV(mg->mg_obj)) && (is_class(SvRV(mg->mg_obj), "Config") || is_class(SvRV(mg->mg_obj), "Errno"));
 }
 
 /* What a thing leads to. */

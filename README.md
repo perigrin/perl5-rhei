@@ -3,21 +3,32 @@
 Finds the type of each variable in a Perl program before the program runs, and then each place where
 perl makes a bad value because it converts one that does not fit.
 
-    $ cat -n total.pl
+    $ cat -n people.pl
          1  use v5.44;
-         2  my $total;
-         3  $total = 10 if @ARGV;
-         4  say $total * 2;
+         2  use List::Util qw(max);
+         3
+         4  my %age = ( ada => 36, alan => 'unknown' );
+         5
+         6  sub oldest (%of) {
+         7      return max( values %of );
+         8  }
+         9  say "The oldest is ", oldest(%age);
+        10  say "Grace is $age{grace}";
 
-    $ perl -c -MDevel::Rhei total.pl
-    possible: Use of uninitialized value $total in multiplication (*) at total.pl line 4.
+    $ perl -c -MDevel::Rhei people.pl
+    possible: Argument isn't numeric in subroutine entry at people.pl line 7.
+    certain: Use of uninitialized value $age{"grace"} in concatenation (.) or string at people.pl line 10.
+
+Both are true: run it, and perl gives the first warning and the second.
 
 It is like `perl -c`, one level up. It reads the ops that perl compiled the program to, so it has no
 parser of its own.
 
-**This is a trial, and is not on CPAN.** It can read only simple programs: scalars, branches, loops, `eval`, and
-subs without arguments. When it finds something that it has no rule for, it says so and gives no other
-answer. Today that is what you get for most real programs. [The report](https://github.com/perigrin/perl5-rhei/blob/main/docs/reports/0001-trial.md) has the details.
+**This is version 2, and it is not on CPAN.** It reads what real programs are made of: arrays, hashes, references, closures,
+signatures and `@_`, objects (`bless` and `class`), patterns, and the subs of modules. **It still cannot read most large programs.**
+When it finds something that it has no rule for, it says what and where, and gives no other answer. Of the 29 scripts that come
+with perl it can read one. [The report](https://github.com/perigrin/perl5-rhei/blob/main/docs/reports/0002-version-2.md)
+has the cause for each of the others.
 
 ## Try it
 
@@ -29,7 +40,7 @@ Needs perl 5.44 and a C compiler.
 | Answer | Meaning | Exit status |
 |---|---|---|
 | `program.pl types OK` | It read all of the program and found nothing | 0 |
-| `certain: …` or `possible: …`, a line for each place | A bad conversion, always or on some ways through the program | 1 |
+| `certain: …` or `possible: …`, a line for each place | A bad conversion or a call that dies, always or on some ways through the program | 1 |
 | `program.pl types not checked: …` | The cause, and its line | 2 |
 
 `-MDevel::Rhei=PROBE` also prints the types that the arguments of each call of `PROBE(…)` have there.

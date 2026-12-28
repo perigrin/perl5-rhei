@@ -56,7 +56,7 @@ is_types 'sub f { my $x = shift; PROBE($x) } f(1);', { 2 => 'Int' }, 'a sub that
 gives_up "use Sys::Hostname ();\nmy \$x = Sys::Hostname::ghname();", 'a call of Sys::Hostname::ghname, .* at FILE line 3', 'a sub of a module';
 is_types 'my $f = sub { 1 }; PROBE($f->());', { 2 => 'Int' }, 'a call through a variable';
 gives_up "nope();", 'a call of main::nope, .* at FILE line 2', 'a sub that is not there';
-gives_up "our \$g = 1; local \$g = 2 if \@ARGV;", '.*local.* at FILE line \d+', 'a local that may not happen';
+is_types "our \$g = 1; { local \$g = [] if \@ARGV;\nPROBE(\$g); \$g = 's' if !\@ARGV; }\nPROBE(\$g);", { 3 => 'ArrayRef | Int', 4 => 'ArrayRef | Str' }, 'a local that may not happen';
 gives_up "local \$; = 1;", 'local \$; at FILE line 2', 'local of a variable of perl';
 
 done_testing;
