@@ -67,7 +67,7 @@ is [ answer("my \$x = 1; \$x = 'abc' if \@ARGV;\nmy \$y = \$x + 1; \$y = \$x . '
 is [ answer('my $x = "abc"; my $y = $x + 1; $y = $x * 2; $y = $x == $x;') ],
     [ "certain: Argument \$x isn't numeric in addition (+) at FILE line 2.\n", 1 ], 'perl warns once for a word, and then knows its number';
 is [ answer('our $g = "abc"; sub f { return $g + 1 } f(); f(); my $y = $g + 1;') ],
-    [ "possible: Argument \$g isn't numeric in addition (+) at FILE line 2.\n" x 2, 1 ], 'a sub may have read the number of a word';
+    [ "possible: Argument \$g isn't numeric in addition (+) at FILE line 2.\n", 1 ], 'a sub may have read the number of a word';
 is [ answer('my $x; my $y = $x . ($x = "a") . "c"; print STDERR $x, ($x = "b"); undef;') ], [ "FILE types OK\nFILE syntax OK\n", 0 ], 'an operand is read when its operator runs';
 is [ answer('my $x; print $x, ($x = "a"), "\n";') ], [ "FILE types OK\nFILE syntax OK\n", 0 ], 'and so in a print';
 is [ ( run_perl( 'my $x; print NOPE $x;', '-c', '-MDevel::Rhei' ) )[ 1, 2 ] ], [ "FILE types not checked: print to NOPE, which is not open for that at FILE line 1.\n", 512 ], 'print to a handle that is not open';
@@ -93,8 +93,8 @@ for (
 }
 
 {
-    my ( $err, $status ) = answer("my \$x;\nmy \$y = \$x + 1;\nmy \@a = (1);");
-    is $err, "FILE types not checked: no rule for an assignment to padav at FILE line 4.\n", 'not checked, though there is something to find';
+    my ( $err, $status ) = answer("my \$x;\nmy \$y = \$x + 1;\neval \$y;");
+    is $err, "FILE types not checked: no rule for entereval at FILE line 4.\n", 'not checked, though there is something to find';
     is $status, 2, 'and its status';
 }
 {

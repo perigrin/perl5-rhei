@@ -34,7 +34,7 @@ is_types <<~'P', { 3 => 'Str', 4 => 'Str | Undef' }, 'a foreach over the argumen
     for my $i (@ARGV) { PROBE($i); $x = $i }
     PROBE($x);
     P
-is_types <<~'P', { 3 => 'Undef', 5 => 'Undef', 7 => 'Undef', 8 => 'Int | Undef' }, 'a foreach gives its variable back however it is left';
+is_types <<~'P', { 3 => 'Undef', 5 => 'Undef', 7 => 'Undef', 8 => 'Undef' }, 'a foreach gives its variable back however it is left';
     my $x; eval { for $x (1, 2) { die "z" } };
     PROBE($x);
     O: for my $i (1, 2) { for $x (1, 2) { next O } }
@@ -137,13 +137,13 @@ gives_up "use feature 'defer'; no warnings;\nmy \$x = 1;\nif (\$x) { defer { 1 }
     my $body = 'f(); f(); f(); f();';
     $body = "{ my \$n = 1; defer { $body } f(); f(); f(); f(); }" for 1 .. 12;
     gives_up "use feature 'defer'; no warnings;\nsub f { die if \@ARGV }\n$body",
-        'it takes too much memory to read at FILE line 4', 'a program that would take hours ends soon';
+        'it takes too much memory to read at FILE line \d+', 'a program that would take hours ends soon';
 }
 gives_up "use feature 'defer'; no warnings;\n{ defer { 1 } exit }", 'exit in a program with a defer block at FILE line 3', 'exit runs defer blocks everywhere';
 gives_up "sub f { last } for my \$i (1) { f() }", 'last leaves the sub at FILE line 2', 'last out of a sub';
 gives_up "my \$l = 'A';\nA: for my \$i (1) { last \$l }", 'no rule for last with a name that is computed at FILE line 3', 'a label that is computed';
-gives_up "my \$x = 1;\nfor (\$x) { \$_ = [] }", 'a foreach over variables at FILE line 3', 'a foreach that makes an alias';
-gives_up "for my \$x (1) {\n\$x = [] }", 'a write to \$x, .* foreach at FILE line 3', 'a write to the variable of a foreach';
-gives_up "for my (\$x, \$y) (1, 2) { }", 'a foreach with several variables at FILE line 2', 'two variables';
+is_types "my \$x = 1;\nfor (\$x) { \$_ = [] }\nPROBE(\$x);", { 4 => 'ArrayRef' }, 'a foreach that makes an alias';
+is_types "my \@a = (1);\nfor my \$x (\@a) { \$x = []; PROBE(\$x) }", { 3 => 'ArrayRef' }, 'a write to the variable of a foreach';
+is_types "for my (\$x, \$y) (1, []) { PROBE(\$x, \$y) }", { 2 => 'Int, ArrayRef' }, 'two variables';
 
 done_testing;

@@ -7,6 +7,7 @@ use File::Temp 'tempdir';
 use Test2::V0 ();
 our @EXPORT = qw(run_perl types_in is_types gives_up missing);
 our @ARGS;    # for the program
+our @SAID;    # what perl said in the runs for missing
 
 my $limit = 5;    # seconds of processor time for a program; it may have 1 GB, and write 10 MB
 our $dir = tempdir( CLEANUP => 1 );
@@ -41,10 +42,12 @@ sub types_in ($code) {
 # The values that perl has at a PROBE and the types leave out, in a run with no argument and in one with an argument.
 sub missing ( $code, $types ) {
     my @missing;
+    @SAID = ();
     for my $args ( [], ['a'] ) {
         local @ARGS = @$args;
         my ( $out, $err ) = run_perl( $code, '-It/lib', '-MReal' );
         next if $err =~ /Out of memory/;    # perl then ends the program at any place, and runs its defer blocks
+        push @SAID, $err;
         for ( $err =~ /^(real \d+: .*)$/mg ) {
             my ( $line, $kinds ) = /^real (\d+): (.*)$/;
             # caller gives the line of the `if` for a lone statement in its block, where a warning gives that of the statement
