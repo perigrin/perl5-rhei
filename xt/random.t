@@ -154,7 +154,7 @@ sub statement () {
     return 'local ' . pick( '$g1', '$h1' ) . pick( '', ' = ' . expr(1) ) . ";\n" if $way == 21 && $depth;
     if ( $way == 22 && $depth ) {
         local ( $in_loop, $in_defer ) = ( 0, 1 );
-        return 'defer ' . block() . "\n";
+        return 'defer ' . block('1;') . "\n";    # (caller gives a wrong line for a lone statement)
     }
     return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . 'f' . pick( 1, 2, 3 ) . "();\n";
 }

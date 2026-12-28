@@ -42,6 +42,8 @@ sub fault ($code) {
     for ( sort { $a <=> $b } keys %at_most ) {
         my $got  = members( $got{$_} // 'nothing' );
         my %may  = map { $_ => 1 } split / \| /, $at_most{$_};
+        $may{Int} ||= $may{Num} || $may{Str};    # a member under another
+        $may{Num} ||= $may{Str};
         return "line $_: $got, not $at_most{$_}" if grep { !$may{$_} } split / \| /, $got;
         note "line $_: $got, which is narrower than $at_most{$_}" if $got ne $at_most{$_};
     }

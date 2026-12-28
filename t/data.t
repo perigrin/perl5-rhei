@@ -182,6 +182,18 @@ is_types <<~'P', { 2 => 'Int, Int', 4 => 'Int' }, 'sort with the name of a sub';
     PROBE($l[0]);
     P
 is_types 'my @a; PROBE(1, sort { $a <=> $b } @ARGV, pop @a);', { 2 => 'Int, Str | Undef' }, 'a list of what was read already and what is read later';
+is_types <<~'P', { 4 => 'Int', 5 => 'Int | Undef', 7 => 'Str', 10 => 'ArrayRef' }, 'an element is the same one while its key is the same variable';
+    my %h = (a => 1, b => undef);
+    for my $k ('a', 'b') { if (defined $h{$k}) {
+        PROBE($h{$k}); $h{a} = undef if $k eq "a";
+        PROBE($h{$k}); } }
+    my %g; my $k = @ARGV ? 'a' : 'b'; $g{$k} = 'x';
+    PROBE($g{$k});
+    my @l = (1, undef, []);
+    for my $i (0 .. $#l) { next unless ref $l[$i];
+        PROBE($l[$i]); }
+    P
+is_types 'our @k = (1); PROBE($k[2], splice(@k, 1, 1, "7", "8"));', { 2 => 'Int | Undef, Int' }, 'an argument that is there once another one put it there';
 
 # findings
 sub said ($code) { return ( run_perl( $code, '-c', '-MDevel::Rhei' ) )[1] }
