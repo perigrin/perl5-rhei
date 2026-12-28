@@ -213,6 +213,6 @@ like( said("use v5.44;\nmy \$x; my \$s = join '', \$x;"), qr/^certain: Use of un
 like( said("use v5.44;\nmy \$x = [];\n\$x = undef if \@ARGV;\nmy \$y = \$x + 1;"), qr/^possible: Use of uninitialized value .*\npossible: Reference /m, 'two causes, and neither is certain' );
 
 gives_up '$SIG{ALRM} = sub { };', 'no rule for %SIG at FILE line 2', 'a handler';
-gives_up 'my @a = (1); my $x = pack "A", @a;', 'no rule for pack at FILE line 2', 'a function without a rule is not checked';
+gives_up 'my @a = (1); my $x = setpgrp 0, $a[0];', 'no rule for setpgrp at FILE line 2', 'a function without a rule is not checked';
 
 done_testing;

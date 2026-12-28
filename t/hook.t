@@ -20,7 +20,7 @@ is_types <<~'P', { 3 => 'Int', 4 => 'Int, Str' }, 'one variable in nested subs, 
     sub f { my $z = 1; my $s = sub { sub { PROBE($z = 2) } }; PROBE($z);
     { my $x = "s"; PROBE($z, $x) } } f();
     P
-gives_up "my \$x = 1;\n#line 90 \"other\"\nsub f { my \$r = pack 'N', \$x }", 'no rule for pack at other line 90', 'a sub that says it is in another file';
+gives_up "my \$x = 1;\n#line 90 \"other\"\nsub f { my \$r = setpgrp 0, \$x }", 'no rule for setpgrp at other line 90', 'a sub that says it is in another file';
 
 my %program = (
     'output and exit code' => q{use v5.44; my $x = []; say ref $x; exit 3},

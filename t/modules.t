@@ -77,7 +77,7 @@ is_types <<~'P', { 3 => 'Str, Undef, Str', 5 => 'Int', 6 => 'False | True' }, 'S
     if ( !reftype($x) ) { PROBE($x) }
     PROBE(looks_like_number('x'));
     P
-is_types <<~'P', { 3 => 'Int | Undef', 4 => 'ArrayRef | Int | Str', 6 => 'ArrayRef', 7 => 'False | True', 8 => 'Int', 9 => 'Int, Int', 10 => 'Str' }, 'List::Util';
+is_types <<~'P', { 3 => 'Int | Undef', 4 => 'ArrayRef | Str', 6 => 'ArrayRef', 7 => 'False | True', 8 => 'Int', 9 => 'Int, Int', 10 => 'Str | Undef' }, 'List::Util';
     use List::Util qw(first sum max reduce any uniq shuffle min pairs); my @l = ( 1, 2 );
     PROBE(first { $_ > 1 } @l);
     PROBE(scalar reduce { ref $a ? 'x' : [ $a, $b ] } 1, 2, 3);
@@ -88,7 +88,7 @@ is_types <<~'P', { 3 => 'Int | Undef', 4 => 'ArrayRef | Int | Str', 6 => 'ArrayR
     my ( $p, $q ) = shuffle @l; PROBE($p // 1, $q // 1);
     my ($pair) = pairs a => 1; PROBE($pair->[0]) if $pair;
     P
-is_types <<~'P', { 3 => 'Int | Undef' }, 'the variable of a block in List::Util is the element';
+is_types <<~'P', { 3 => 'Int' }, 'the variable of a block in List::Util is the element';
     use List::Util 'first'; my @l = ([]);
     no warnings; my $f = first { $_ = 1 } @l; PROBE($l[0]) if !ref $l[0];
     P
