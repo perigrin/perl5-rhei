@@ -155,4 +155,16 @@ is_types <<~'P', { 3 => 'Str', 4 => 'Str', 5 => 'Str | Undef' }, 'chomp of an as
     chomp(my $l = <$fh>); chomp(my @l = <$fh>);
     P
 
+is_types <<~'P', { 4 => 'Str | Undef', 7 => 'Int' }, 'local of a handle';
+    use feature 'bareword_filehandles'; sub first_line { my $f = shift;
+        local *FH; open FH, '<', $f or die; my $l = <FH>;
+        PROBE($l); return $l }
+    first_line($0);
+    my $x = 1; { local *STDOUT; print "a"; }
+    PROBE($x);
+    P
+gives_up 'our $X = 1; { local *X; } PROBE($X)', '\*X, which leads to a variable at FILE line 2', 'local of a glob with a variable';
+gives_up 'sub f { return 1 } { local *f; } PROBE(1)', 'no rule for rv2gv at FILE line 2', 'local of a glob with a sub';
+finds 'my $u; { local *STDOUT; print $u }', "possible: Use of uninitialized value \$u in print at FILE line 2.", 'print to a handle that a local has closed';
+
 done_testing;

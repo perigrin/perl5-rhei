@@ -435,4 +435,24 @@ finds "use feature 'class'; no warnings; class Pt {\nmethod m (\$p = 1) { return
 
 is_types 'my $x; if (($x, $x) = "w" =~ /(w)/) { PROBE($x) }', { 2 => 'Undef' }, 'the same variable twice in a list, with a match as a test';
 
+is_types <<~'P', { 3 => 'ArrayRef | Int | Undef', 5 => 'ArrayRef | Int | Undef', 7 => 'ArrayRef | HashRef | Int | Undef' }, 'local of an element with an unknown key, and other writes before it ends';
+    my %h = (a => 1); my $k = $ARGV[0] // 'a';
+    { local $h{$k}; $h{a} = []; } PROBE($h{a});
+
+    { local $h{$k}; delete $h{a}; } PROBE($h{a});
+
+    { local $h{$k}; %h = (a => {}); } PROBE($h{a});
+    P
+
+is_types <<~'P', { 5 => 'ArrayRef | Int, HashRef | Undef', 7 => 'ArrayRef | Int | Undef, HashRef | Undef', 9 => 'ArrayRef | Int' }, 'local of a slice, and a local that depends on a test';
+    our (%h, $x); %h = (a => 1); $x = 1;
+    sub f {
+        local @h{'a', 'b'} = ([], {}) if @ARGV; local $x = [] if @ARGV;
+        PROBE($h{a}, $h{b}); return PROBE($x) }
+    f();
+    PROBE($h{a}, $h{b}); my @k = grep { exists $h{$_} } @ARGV; { local @h{@k}; } PROBE(1);
+
+    $x = []; $x = 1 if @ARGV; PROBE($x);
+    P
+
 done_testing;

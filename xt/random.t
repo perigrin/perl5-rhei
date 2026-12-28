@@ -270,7 +270,7 @@ sub data_statement () {
     return pick( 'push ', 'unshift ' ) . "$array, " . items() . " if $array < 20;\n" if $way < 7;
     return pick( '@l1[0, 1]', '@k1[1, 2]', '@m1{"a", "b"}', '(' . part() . ', ' . pick(@VARS) . ')', '(' . pick(@VARS) . ", $array)" ) . ' = (' . items() . ") if \@l1 < 20 && \@k1 < 20;\n" if $way == 7;
     return pick( "$holder = ()", "undef $holder", 'undef ' . part(), 'delete ' . part() =~ s/^([^\[{]+)\[(?!\d).*/$1\[1]/r, '$#l1 = ' . pick( -1, 0, 3 ) ) . ";\n" if $way == 8;
-    return 'local ' . pick( '$k1[0]', '$k1[1]', '$n1{a}', '$n1{b}', '@k1', '%n1' ) . pick( '', ' = ' . expr(0) ) . ";\n" if $way == 9 && $depth;
+    return 'local ' . pick( '$k1[0]', '$k1[1]', '$n1{a}', '$n1{b}', '$n1{' . pick(@VARS) . '}', '$k1[' . pick( 0, 1, 2 ) . ']', '@n1{"a", ' . pick( '"b"', @VARS ) . '}', '@k1', '%n1' ) . pick( '', ' = ' . expr(0) ) . pick( '', '', ' if ' . expr(0) ) . ";\n" if $way == 9 && $depth;
     return part() . ' = ' . expr() . ";\n"                                if $way == 10;
     if ( $way < 15 ) {
         local $in_loop = $in_loop + 1;
@@ -365,7 +365,7 @@ sub statement () {
     }
     return 'die "x\n"' . pick( '', ' if ' . expr(1) ) . ";\n" if $way == 19;
     return 'return ' . pick( expr(), '(' . list() . ')', '' ) . pick( '', ' if ' . expr(1) ) . ";\n" if $way == 20 && $in_sub && !$in_defer;
-    return 'local ' . pick( '$g1', '$h1' ) . pick( '', ' = ' . expr(1) ) . ";\n" if $way == 21 && $depth;
+    return 'local ' . pick( '$g1', '$h1' ) . pick( '', ' = ' . expr(1) ) . pick( '', '', ' if ' . expr(0) ) . ";\n" if $way == 21 && $depth;
     if ( $way == 22 && $depth ) {
         local ( $in_loop, $in_defer ) = ( 0, 1 );
         return 'defer ' . block('1;') . "\n";    # (caller gives a wrong line for a lone statement)
