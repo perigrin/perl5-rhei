@@ -9,12 +9,32 @@ my $programs = $ENV{RHEI_PROGRAMS} // 300;
 my $first    = $ENV{RHEI_SEED}     // 1;
 
 our @VARS = qw($a1 $b1 $g1 $h1);
-my @ARRAYS = qw(@l1 @k1);    # a `my` and an `our`, as the hashes are
+our @ARRAYS = qw(@l1 @k1);    # a `my` and an `our`, as the hashes are
 my @HASHES = qw(%m1 %n1);
 our ( $depth, $in_loop, $in_sub, $in_defer );
 our $nest = 0;               # how many expressions this one is in
 
 sub pick (@from) { return $from[ rand @from ] }
+
+# A sub's arguments. Perl does not hold on to them, so most subs do, or a sub reads what was freed.
+my @ARGUMENTS = qw($_[0] $_[1] $_[-1]);
+my $hold      = 'my @held = \(@_); ';
+
+# What a sub starts with: a signature or not, and the names that it has then
+sub parameters () {
+    my $held  = rand() < .9 ? $hold : '';
+    my $guard = "return if \$calls++ > 8; $held";
+    my $given = sub { '($calls++ > 8 ? undef : ' . expr(1) . ')' };    # (it may call the sub itself)
+    my $way   = int rand 8;
+    return ( '', $guard ) if $way < 2;
+    return ( '', $guard . 'my ($p1, $p2) = @_; ', '$p1', '$p2' ) if $way == 2;
+    return ( '', $guard . 'my $p1 = shift; my $p2 = @_ ? pop : ' . expr(0) . '; ', '$p1', '$p2' ) if $way == 3;
+    return ( '($p1' . ( rand() < .8 ? ' = ' . $given->() : '' ) . ', $p2' . pick( ' = ', ' //= ', ' ||= ' ) . $given->() . pick( ')', ', @)', ', @p)', ', @p)', ', @p)', ', %p)' ), $guard, '$p1', '$p2' );
+}
+
+sub call_to ( $name, $l = 1 ) {
+    return rand() < .1 ? "&$name" : "$name(" . pick( '', '', list(), list(), join( ', ', map { place() } 1 .. pick( 1, 2, 3 ) ), items() ) . ')';
+}
 
 sub constant () { return pick( qw(1 0 2.5 (undef) [] +{} "w" "" "7" "0" !!1 !!0 9**9**9), '-3', '"3.0"' ) }
 
@@ -61,7 +81,11 @@ sub ref_statement () {
     return '$rs = \\' . pick( place(), place(), 'my $new', '("abc" . ' . pick(@VARS) . ')' ) . ";\n" if $way == 4;
     if ( $way < 7 ) {
         local ( $in_loop, $in_sub, $in_defer ) = ( 0, 1, 0 );
-        return pick( '$rf', '$rf', pick(@VARS) ) . ' = sub ' . block('return if $calls++ > 8; my $got = $_[0];') . ";\n";
+        my $to = pick( '$rf', '$rf', pick(@VARS) );
+        my ( $signature, $start, @names ) = parameters();
+        local @VARS   = ( @VARS, @names, @ARGUMENTS );
+        local @ARRAYS = ( @ARRAYS, '@_' );
+        return "$to = sub $signature " . block($start) . ";\n";
     }
     return pick( '$$rs', '$ra->[1]', '$rh->{a}', '$ra->[$#$ra]' ) . ' = ' . expr() . ";\n" if $way == 7;
     return pick( 'push', 'unshift' ) . ' @$ra, ' . items() . " if \@\$ra < 20;\n" if $way == 8;
@@ -76,7 +100,7 @@ sub data_expr ($l) {
     return part()                                                       if $way < 4;
     return '(' . part() . pick( ' = ', ' .= ', ' += ', ' ||= ', ' //= ' ) . expr($l) . ')' if $way < 6;
     return pick( 'shift(', 'pop(' ) . pick(@ARRAYS) . ')'                if $way == 6;
-    return pick( 'exists(', 'delete(' ) . part() =~ s/\[(?!\d).*/[1]/r . ')' if $way == 7;
+    return pick( 'exists(', 'delete(' ) . part() =~ s/^([^\[{]+)\[(?!\d).*/$1\[1]/r . ')' if $way == 7;
     return pick( 'scalar(' . pick(@ARRAYS) . ')', '$#l1', '(!%m1)', 'scalar(' . pick(@HASHES) . ')', 'scalar(keys(' . pick(@HASHES) . '))' ) if $way == 8;
     return 'join(' . expr(0) . ', ' . items() . ')'                      if $way == 9;
     return pick(qw(defined ref length uc lc int abs lcfirst ucfirst)) . '(' . place() . ')' if $way == 10;
@@ -93,7 +117,7 @@ sub data_statement () {
     return "$hash = (" . pick( 'a => ' . expr(1) . ', b => ' . expr(1), items(), 'map { $_ => ' . expr(0) . " } $array" ) . ");\n" if $way < 5;
     return pick( 'push ', 'unshift ' ) . "$array, " . items() . " if $array < 20;\n" if $way < 7;
     return pick( '@l1[0, 1]', '@k1[1, 2]', '@m1{"a", "b"}', '(' . part() . ', ' . pick(@VARS) . ')', '(' . pick(@VARS) . ", $array)" ) . ' = (' . items() . ") if \@l1 < 20 && \@k1 < 20;\n" if $way == 7;
-    return pick( "$holder = ()", "undef $holder", 'undef ' . part(), 'delete ' . part() =~ s/\[(?!\d).*/[1]/r, '$#l1 = ' . pick( -1, 0, 3 ) ) . ";\n" if $way == 8;
+    return pick( "$holder = ()", "undef $holder", 'undef ' . part(), 'delete ' . part() =~ s/^([^\[{]+)\[(?!\d).*/$1\[1]/r, '$#l1 = ' . pick( -1, 0, 3 ) ) . ";\n" if $way == 8;
     return 'local ' . pick( '$k1[0]', '$k1[1]', '$n1{a}', '$n1{b}', '@k1', '%n1' ) . pick( '', ' = ' . expr(0) ) . ";\n" if $way == 9 && $depth;
     return part() . ' = ' . expr() . ";\n"                                if $way == 10;
     if ( $way < 15 ) {
@@ -104,7 +128,7 @@ sub data_statement () {
         my $over  = pick( $array, "values $hash", "$array, " . pick(@VARS), items(), "$array, $hash" );
         my $two   = pick( $hash, $array, items() );
         local @VARS = ( @VARS, $name );
-        my $hold = $over =~ /^\S+$|^values/ ? '' : 'my @hold = \\(@l1, @k1, @$ra, %m1, %n1, %$rh); ';    # (perl frees an element that a list still has)
+        my $hold = $over =~ /^\S+$|^values/ ? '' : 'my @hold = \\(@l1, @k1, @$ra, %m1, %n1, %$rh, @_); ';    # (perl frees an element that a list still has)
         return $hold . "$label: for my $name ($over) " . block('last if $turns++ > 60;') . "\n" if $way < 13;
         push @VARS, "\$v$depth";
         return "$label: for my ($name, \$v$depth) ($two) " . block('last if $turns++ > 60;') . "\n" if $way == 13;
@@ -138,7 +162,7 @@ sub expr ( $left = 2 ) {
     return '"' . pick(@VARS) . ' x ' . pick(@VARS) . '"' if $way == 21;
     return pick( '++', '--' ) . pick(@VARS) if $way == 22;
     return '(' . pick(@VARS) . pick( '++', '--' ) . ')' if $way == 23;
-    return 'f' . pick( 1, 2, 3 ) . '()' if $way == 24;
+    return call_to( 'f' . pick( 1, 2, 3 ) ) if $way == 24;
     return 'do { ' . join( '; ', map { expr($l) } 1 .. pick( 1, 2 ) ) . ' }';
 }
 
@@ -190,7 +214,7 @@ sub statement () {
         local ( $in_loop, $in_defer ) = ( 0, 1 );
         return 'defer ' . block('1;') . "\n";    # (caller gives a wrong line for a lone statement)
     }
-    return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . 'f' . pick( 1, 2, 3 ) . "();\n";
+    return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . call_to( 'f' . pick( 1, 2, 3 ) ) . ";\n";
 }
 
 sub program () {
@@ -201,7 +225,10 @@ sub program () {
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
         local $depth  = 1;
-        $code .= "sub f$n { return if \$calls++ > 8; my \$own = " . constant() . ";\n" . ( rand() < .2 ? "state \$st = " . expr(0) . ";\nPROBE(\$st); \$st = " . expr(0) . ";\n" : '' );
+        my ( $signature, $start, @names ) = parameters();
+        local @VARS   = ( @VARS, @names, rand() < .5 ? @ARGUMENTS : () );
+        local @ARRAYS = rand() < .5 ? ( @ARRAYS, '@_' ) : @ARRAYS;
+        $code .= "sub f$n $signature { ${start}my \$own = " . constant() . ";\n" . ( rand() < .2 ? "state \$st = " . expr(0) . ";\nPROBE(\$st); \$st = " . expr(0) . ";\n" : '' );
         local @VARS = ( @VARS, '$own' );
         $code .= statement() for 1 .. 3;
         $code .= "}\n";

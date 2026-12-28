@@ -2353,21 +2353,32 @@ may_fill(pTHX_ rhei *r, state *s, atom array, atom part)
 }
 
 /* A write. To one cell it replaces what is there. To one of several, it adds to each. */
+/* These cells, with the elements that they stand for. Those are made now, as by a write to an argument. */
+static set_t
+made_now(pTHX_ rhei *r, state *s, set_t cells)
+{
+    set_t was;
+    U32 i;
+    atom a;
+    do {
+        was = cells;
+        EACH(r, was, i, a) if (r->atoms[a].how == BY_WRITE)
+            cells = both(aTHX_ r, cells, without(aTHX_ r, vivify_part(aTHX_ r, s, (atom)r->atoms[a].a, r->atoms[a].b, FALSE), ABSENT));
+    } while (cells != was);
+    return cells;
+}
+
 static void
 write_cells(pTHX_ rhei *r, state *s, set_t cells, value_t v)
 {
-    set_t to = without(aTHX_ r, cells, ABSENT), was;
+    set_t to = without(aTHX_ r, cells, ABSENT);
     members m;
     bool sure;
     U32 i;
     atom a;
     pin *p;
     if (s->dead) return;
-    do {                            /* a write makes the elements that these stand for */
-        was = to;
-        EACH(r, was, i, a) if (r->atoms[a].how == BY_WRITE)
-            to = both(aTHX_ r, to, without(aTHX_ r, vivify_part(aTHX_ r, s, (atom)r->atoms[a].a, r->atoms[a].b, FALSE), ABSENT));
-    } while (to != was);
+    to = made_now(aTHX_ r, s, to);
     m = r->sets[to];
     sure = m.n == 1 && !r->atoms[m.at[0]].many;
     EACH(r, to, i, a) if (r->atoms[a].fixed) { may_die(aTHX_ r, s); break; }       /* it may be a constant */
@@ -3117,7 +3128,7 @@ make_refs(pTHX_ rhei *r, state *s, op_t *o)
             const bool is_rest = i >= is.first->list->n;
             entry *e = is_rest ? &is.first->list->rest[i - is.first->list->n] : &is.first->list->at[i];
             if (e->cells || e->v.type) {
-                set_t cells = alias_of(aTHX_ r, s, e, k, 8 + i, is_rest);
+                set_t cells = made_now(aTHX_ r, s, alias_of(aTHX_ r, s, e, k, 8 + i, is_rest));
                 value_t v;
                 if (has_atom(r, cells, ABSENT)) {           /* a new undef, for what delete did not find */
                     const atom new = make(aTHX_ r, s, at_op(aTHX_ r, o, CELL, 8 + i));

@@ -222,4 +222,15 @@ gives_up 'my $x;' . '$x=[$x];' x 20_000, 'it takes too much memory to read at FI
 finds 'sub f { my %h = @_; return } f([]); f(1);', '', 'two calls with two complaints';
 finds 'sub f { my @x = @{$_[0]}; return } eval { f("abc") }; eval { f("$0") };', 'certain: Can\'t use a string as an ARRAY ref at FILE line 2.', 'two calls with two texts';
 
+# ---- arguments
+
+is_types <<~'P', { 4 => 'Int | Undef', 6 => 'Int | Undef', 7 => 'Str | Undef' }, 'a reference to an argument makes the element';
+    no warnings; my (@a, %h, $n);
+    sub f { my @r = \(@_); ${$r[0]} = 1 if @ARGV; return }
+    f($a[0]); PROBE($a[0]) if !@ARGV;
+    f($h{x});
+    PROBE($h{x});
+    for (@a) { $n = 'one' } PROBE($n);
+    P
+
 done_testing;
