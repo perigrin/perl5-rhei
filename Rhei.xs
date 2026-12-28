@@ -5030,6 +5030,14 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         }
         for (t = targets.first, i = 0; t && !t->settled && i < least; t = t->next, i++)
             if (t->e.cells && (i < l->n || l->more)) {
+                const item *later;
+                set_t rest = 0;
+                U32 k;
+                atom a;
+                bool again = FALSE;                 /* ($x, $x) = ...: the second one wins */
+                for (later = t->next; later; later = later->next) rest = both(aTHX_ r, rest, later->e.cells);
+                EACH(r, t->e.cells, k, a) if (has_atom(r, rest, a)) again = TRUE;
+                if (again) break;
                 const entry e = i < l->n ? l->at[i] : l->rest[(i - l->n) & 1];
                 write_item(aTHX_ r, s, t, e.v);
                 write_item(aTHX_ r, *no, t, of_type(UNDEF));
@@ -6606,21 +6614,24 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
 {
     const int want = want_of(r, o);
     const char *kinds = c->takes;
+    const bool compares = c->how == 'e' && *kinds == 's';        /* maxstr does nothing with a lone one */
     const list_t *l;
     list_t *to, *gave = NULL;
     op_t *k;
     type_t gives = c->gives;
     entry one;
-    U32 i;
+    U32 i, there = 0;
     int n;
     o->is_c = TRUE;
     may_die(aTHX_ r, s);
+    if (compares) there = list_of(aTHX_ r, all)->always;
     for (k = first, n = 0; k != last; k = k->sibling, n++) if (is[n].last) is[n].last->next = NULL;       /* `all` has made one list of them */
     if (*kinds) for (k = first, n = 0; k != last; k = k->sibling, n++) {
         const items args = is[n];
         if (k->type == OP_PUSHMARK || !*kinds) continue;
         l = read_list(aTHX_ r, s, args);
-        if (*kinds == 'n' || *kinds == 's') takes(k, o, of_list(aTHX_ r, s, l) | MAYBE_NONE(l), *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);
+        if (*kinds == 'n' || *kinds == 's') takes(k, o, of_list(aTHX_ r, s, l) | MAYBE_NONE(l) | (compares && there < 2 ? DUAL : NONE),
+                                                    *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);
         if (*kinds == 'n') all_converted(aTHX_ r, s, args);
         if (*kinds == 'w') {                            /* it is a string then, if it was not one */
             const entry e = list_any(aTHX_ r, l);
@@ -8773,9 +8784,24 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             set_t in;
             atom h;
             U32 i;
-            if (is_target(k)) {
-                is = target_of(aTHX_ r, s, k);
+            const bool is_set = k->type == OP_SASSIGN || (k->type == OP_NULL && k->first && k->first->sibling)
+                             || (k->private & OPpTARGET_MY && PL_opargs[k->type] & OA_TARGLEX && k->var >= 0);      /* chomp(my $x = <$fh>) */
+            if (k->type == OP_AASSIGN) {
+                const list_t *l;
+                is = op(aTHX_ r, s, k);
                 if (s->dead || r->gave_up) return NOTHING;
+                l = list_of(aTHX_ r, is);
+                takes(k, o, of_list(aTHX_ r, s, read_list(aTHX_ r, s, is)) | DUAL, NOT_A_STRING, MAYBE_STRING);
+                for (i = 0; i < l->n + 2; i++) {
+                    const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
+                    if (e->cells) write_cells(aTHX_ r, s, e->cells, with_type(aTHX_ r, contents(aTHX_ r, s, e->cells), STR));
+                }
+                continue;
+            }
+            if (is_target(k) || is_set) {
+                is = is_set ? op(aTHX_ r, s, k) : target_of(aTHX_ r, s, k);
+                if (s->dead || r->gave_up) return NOTHING;
+                if (!is.last || !is.last->e.cells) { no_rule(aTHX_ r, o); return NOTHING; }
                 v = taken(aTHX_ r, s, k, o, is, NOT_A_STRING, MAYBE_STRING);
                 write_item(aTHX_ r, s, is.last, of_type((v.type & ~(LISTED | (is_chomp ? NONE : REFS | NUMBER | WORD))) | STR));
                 if (is_chomp && v.type & REF_) write_item(aTHX_ r, s, is.last, with_type(aTHX_ r, v, STR));
@@ -8848,7 +8874,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (has_names(r, (GV *)k->callee)) { give_up(aTHX_ r, "*%s, which leads to a variable", GvNAME((GV *)k->callee)); return NOTHING; }
         return value(aTHX_ r, GLOB);
     case OP_WEAKEN:
-        if (!k || (!is_target(k) && k->var < 0)) break;
+        if (!k) break;
         is = op(aTHX_ r, s, k);
         if (s->dead || r->gave_up) return NOTHING;
         v = taken(aTHX_ r, s, k, o, is, 0, 0);

@@ -433,4 +433,6 @@ finds 'my $re = qr/(z)/; my $s = $$re; my $n = length $re;', '', 'the string of 
 finds 'my $u; my $s = sprintf "a%sb", $u;', 'certain: Use of uninitialized value $u in sprintf at FILE line 2.', 'sprintf that perl makes a concatenation';
 finds "use feature 'class'; no warnings; class Pt {\nmethod m (\$p = 1) { return 5 }\n}\nPt->m;", 'certain: Cannot invoke method "m" on a non-instance at FILE line 3.', 'perl names the line of a method that has a signature';
 
+is_types 'my $x; if (($x, $x) = "w" =~ /(w)/) { PROBE($x) }', { 2 => 'Undef' }, 'the same variable twice in a list, with a match as a test';
+
 done_testing;

@@ -147,4 +147,12 @@ is_types <<~'P', { 4 => 'Int', 5 => 'Int', 7 => 'ArrayRef | Int' }, 'the number 
     P
 finds 'use IO::File; my $x = IO::File->new("a", "w") or die; $x->binmode; print $x "a"; $x->nothing;', q(certain: Can't locate object method "nothing" via package "IO::File" at FILE line 2.), 'a file as an object';
 
+is_types <<~'P', { 3 => 'Str', 4 => 'Str', 5 => 'Str | Undef' }, 'chomp of an assignment';
+    open my $fh, '<', $0; my $n = 1;
+    chomp(my $x = 7); PROBE($x);
+    chomp($n = $x . 'b'); PROBE($n);
+    chomp(my ($y, $z) = @ARGV); PROBE($y);
+    chomp(my $l = <$fh>); chomp(my @l = <$fh>);
+    P
+
 done_testing;

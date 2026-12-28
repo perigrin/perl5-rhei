@@ -214,6 +214,36 @@ sub pattern_statement () {
     return pick(@VARS) . ' = ' . call_to( $main . 'f' . pick( 1, 2, 3 ) ) =~ s/\((?=[^()]*\)$)/(\$1, /r . ";\n$seen";
 }
 
+# Subs of List::Util and of a module, and other functions
+sub util_expr ($l) {
+    my $way = int rand 12;
+    return '(' . pick(qw(sum sum0 product max min maxstr minstr)) . '(' . items() . '))' if $way < 2;
+    return '(' . pick(qw(first any none notall)) . ' { ' . pick( '$_', 'ref', expr(0), expr(1) ) . ' } ' . items() . ')' if $way < 4;
+    return '(' . pick(qw(reduce reductions)) . ' { ' . pick( '$a', '$b', '[$a, $b]', '$a . $b', '$a ? $b : ' . expr(0), expr(1) ) . ' } ' . items() . ')' if $way == 4;
+    return '((' . pick( 'uniq', 'shuffle', 'pairkeys', 'pairvalues', 'pairs', 'head(2,', 'tail(1,', 'sample(1,' ) =~ s/^(\w+)$/$1(/r . ' ' . items() . '))[' . pick( 0, 1, -1 ) . '])' if $way == 5;
+    return pick( 'scalar(uniq(' . items() . '))', 'dualvar(' . expr(0) . ', ' . expr(0) . ')', 'looks_like_number(' . place() . ')', 'refaddr(' . place() . ')', 'scalar(reductions { $b } ' . items() . ')' ) if $way == 6;
+    return 'eval { Mod::Data::' . pick( 'count()', 'keep(' . expr($l) . ')', 'data()->{' . pick(qw(n list)) . '}', 'data()->{list}[' . pick( 0, 1, 2 ) . ']', 'maker(' . expr(0) . ')->()', 'first_maker()->()', 'thing()->size', 'number()', 'twice()', 'renumber(' . expr(0) . ')', 'set(' . place() . ')' ) . ' }' if $way < 9;
+    return pick( '(pack("A2", ' . place() . '))', '(unpack("A1 A1", "ab"))[1]', '(localtime)[' . pick( 0, 8 ) . ']', 'scalar(gmtime(' . expr(0) . '))', '(-e ' . place() . ')', '(stat $0)[7]', '(caller(0))[' . pick( 0, 3, 5 ) . ']', '(' . expr(0) . ' xor ' . expr(0) . ')', 'sprintf("%s-%d", ' . place() . ', ' . place() . ')', '$!', '$0', '$$' );
+}
+
+sub util_statement () {
+    my $way = int rand 9;
+    if ( $way < 4 ) {
+        my $code = 'try ' . block() . ' catch ($e) ' . do { local @VARS = ( @VARS, '$e' ); block() };
+        if ( rand() < .3 ) { local ( $in_loop, $in_defer ) = ( 0, 1 ); $code .= ' finally ' . block('1;') }
+        return "$code\n";
+    }
+    return 'eval { ' . pick( 'croak(', 'confess(', 'carp(' ) . expr(1) . ') if ' . expr(1) . '; ' . pick(@VARS) . ' = ' . expr(1) . "; 1 };\nPROBE(" . join( ', ', @VARS ) . ");\n" if $way == 4;
+    return 'eval { weaken(' . pick( place(), '(my $w = ' . place() . ')', '$ra->[0]', '$rh->{a}' ) . ") };\nPROBE(" . join( ', ', @VARS ) . ", \$ra->[0], \$rh->{a});\n" if $way == 5;
+    if ( $way == 6 ) {
+        local $depth = $depth + 1;
+        my $x = pick(@VARS);
+        return "if (open my \$fh, '<', \$0) {\nPROBE(\$fh);\n" . pick( "$x = <\$fh>", "while (my \$l = <\$fh>) { $x = \$l; last }", '@l1 = <$fh>', "read(\$fh, $x, 3)", "$x = eof \$fh", "$x = tell \$fh", "chomp($x = <\$fh>)", "$x = \$fh" ) . ";\nPROBE($x, \$l1[0]);\n" . statement() . "}\n";
+    }
+    return "goto &${main}f" . pick( 1, 2, 3 ) . ' if ' . expr(0) . ";\n" if $way == 7 && $in_sub && !$in_defer && !$in_loop && $depth == 1;
+    return 'PROBE(' . join( ', ', map { 'scalar(' . util_expr(1) . ')' } 1 .. 3 ) . ");\n";
+}
+
 sub data_expr ($l) {
     return object_expr($l) if rand() < .25;
     return ref_expr($l) if rand() < .35;
@@ -264,7 +294,7 @@ sub checked () {
     my ( $l, $r ) = map { rand() < .7 ? place() : constant() } 1, 2;
     my $first = rand() < .5 ? "$l = " . pick( 'undef', '"w"', constant() ) . ";\n" : '';
     $first = '' if $l !~ /^\$/;
-    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)", "$l =~ m{w}", "\$b1 = ($l =~ m{w})", "($l =~ s{w}{b}r)" ) . ";\n";
+    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)", "sum(1, $l)", "max($l, 1)", "maxstr($l)", "$l =~ m{w}", "\$b1 = ($l =~ m{w})", "($l =~ s{w}{b}r)" ) . ";\n";
 }
 
 sub expr ( $left = 2 ) {
@@ -272,6 +302,7 @@ sub expr ( $left = 2 ) {
     return rand() < .6 ? pick(@VARS) : constant() if $left <= 0 || $nest > 5;
     my $l = $left - 1;
     return data_expr($l) if rand() < .35;
+    return util_expr($l) if rand() < .12;
     return pattern_expr($l) if rand() < .1;
     my $way = int rand 26;
     return pick( @VARS, @VARS, '$c1', '$d1' ) if $way < 6;
@@ -304,6 +335,7 @@ sub block ( $new = '' ) {
 
 sub statement () {
     return checked()        if rand() < .1;
+    return util_statement() if rand() < ( $depth > 3 ? 0 : .12 );
     return data_statement() if rand() < ( $depth > 3 ? 0 : .4 );
     return pattern_statement() if rand() < ( $depth > 3 ? 0 : .2 );
     my $way = int rand( $depth > 3 ? 8 : 25 );
@@ -341,13 +373,15 @@ sub statement () {
     return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . call_to( $main . 'f' . pick( 1, 2, 3 ) ) . ";\n";
 }
 
+my $uses = 'use Scalar::Util qw(weaken dualvar looks_like_number); use Carp; use List::Util qw(sum sum0 product max min maxstr minstr first any none notall reduce reductions uniq shuffle pairs pairkeys pairvalues head tail sample);';
+
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
-    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
+    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nuse feature 'try'; BEGIN { unshift \@INC, 't/lib' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
     $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$re = qr{(\\w)}; my \$o; our \$p; my \$q;};
-    $code .= classes();
+    $code .= classes() =~ s/^((?:package|class) [^{]*\{)/$1 $uses/gmr;
     $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
-    $code .= statement() for 1 .. 4;
+    $code .= statement() for 1 .. pick( 1 .. 4 );
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
         local $depth  = 1;
@@ -356,10 +390,10 @@ sub program () {
         local @ARRAYS = rand() < .5 ? ( @ARRAYS, '@_' ) : @ARRAYS;
         $code .= "sub f$n $signature { ${start}my \$own = " . constant() . ";\n" . ( rand() < .2 ? "state \$st = " . expr(0) . ";\nPROBE(\$st); \$st = " . expr(0) . ";\n" : '' );
         local @VARS = ( @VARS, '$own' );
-        $code .= statement() for 1 .. 3;
+        $code .= statement() for 1 .. pick( 1 .. 3 );
         $code .= "}\n";
     }
-    $code .= statement() for 1 .. 4;
+    $code .= statement() for 1 .. pick( 1 .. 4 );
     return $code . "PROBE(\$c1, \$d1);\n" . q{PROBE(} . join( ', ', @VARS ) . ");\n";
 }
 
