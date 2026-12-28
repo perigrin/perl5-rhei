@@ -120,8 +120,6 @@ is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1],
         'a warn handler'   => [ '$SIG{__WARN__} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
         'a signal handler' => [ '$SIG{USR1} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
         'an INIT block'    => [ 'INIT { $main::g = "s" } 1', 'an INIT block' ],
-        'a constant'       => [ '$main::g = 1; Internals::SvREADONLY($main::g, 1); 1', '\$g, which cannot be written' ],
-        'another name'     => [ 'package main; our $t; *g = \$t; 1', '\$t, which has another name too' ],
     );
     my $lib = "$Run::dir/lib";
     mkdir $lib or die $!;
@@ -134,6 +132,10 @@ is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1],
         like $err, qr/^FILE types not checked: $why at FILE line 1\.$/, "$name that a module leaves behind";
     }
     open my $fh, '>', "$lib/M.pm" or die $!;
+    print $fh 'package main; our $t; *g = \$t; 1';
+    close $fh or die $!;
+    is( ( run_perl( 'use v5.44; use M; our ($g, $t); $g = []; PROBE($t)', "-I$lib", '-c', '-MDevel::Rhei=PROBE' ) )[1], "PROBE(ArrayRef) at FILE line 1.\nFILE types OK\nFILE syntax OK\n", 'another name that a module leaves behind' );
+    open $fh, '>', "$lib/M.pm" or die $!;
     print $fh 'push @ARGV, undef, []; 1';
     close $fh or die $!;
     like( ( run_perl( 'use M; PROBE(@ARGV)', "-I$lib", '-c', '-MDevel::Rhei=PROBE' ) )[1], qr/^PROBE\(Ref \| Str \| Undef\)/, 'what a module puts in @ARGV' );

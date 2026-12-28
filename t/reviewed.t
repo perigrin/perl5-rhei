@@ -376,4 +376,61 @@ finds "use feature 'class'; no warnings; class A { method m { 1 } } class B { }\
 finds "use feature 'class'; no warnings; class A 1.2 { } class B :isa(A 1.0) { }\nB->new;", q(certain: Cannot invoke a method of "A" on an instance of "B" at FILE line 3.), 'a parent with a version';
 finds 'my $u; my $o = bless {}, $u;', q(certain: Use of uninitialized value $u in bless at FILE line 2.), 'an undefined class';
 
+# from the review of the patterns
+is_types <<~'P', { 4 => 'Str', 5 => 'Str | Undef' }, 'a match in elsif';
+    my $x = "za" . @ARGV; my $y = @ARGV ? 1 : undef;
+    if ($x =~ /(y)/) { print 1 }
+    elsif ($x =~ /(z)/) { print "got $1"; PROBE($1) }
+    PROBE($1);
+    P
+is_types <<~'P', { 2 => 'Int', 3 => 'Str', 4 => 'Str, Str', 6 => 'Int' }, 'a variable in elsif';
+    if (@ARGV > 3) { } elsif (my $k = 5) { PROBE($k) }
+    if (@ARGV > 3) { } elsif ((my @k = (5, "a")) > 1) { PROBE(@k) }
+    if (@ARGV > 3) { } elsif (my ($k) = "za" =~ /(z)/) { PROBE($k, $1) }
+    my $y = @ARGV ? 1 : undef;
+    if (@ARGV > 3) { } elsif (defined $y) { PROBE($y) }
+    P
+is_types <<~'P', { 3 => 'Str | Undef', 6 => 'Str | Undef', 10 => 'Undef', 14 => 'Str | Undef' }, 'a match in the turn before';
+    my $i = 0; my $x = "z"; while ($i++ < 3) {
+        PROBE($1);
+        $x =~ /(z)/ }
+    for my $n (1 .. 3) {
+        PROBE($1);
+        $x =~ /(z)/ }
+    $i = 0;
+    for (; $i < 3; $i++) {
+        PROBE($1);
+        $x =~ /(z)/ }
+    $i = 0;
+    while ($i++ < 3) {
+        PROBE($1);
+        "k" =~ /(k)/; if ("a" =~ /(a)/) { next } }
+    P
+is_types <<~'P', { 2 => 'Str | Undef', 3 => 'Str | Undef' }, 'a match in a while modifier';
+    my $x = "aab"; 1 while $x =~ s/(a)/c/; PROBE($1);
+    my $i = 0; { PROBE($1), "a" =~ /(a)/ while $i++ < 2; }
+    P
+is_types <<~'P', { 2 => 'Str | Undef', 3 => 'Str | Undef', 4 => 'Str | Undef', 5 => 'Str | Undef' }, 'groups that may be missing';
+    for my $s ("a\c[", "x]") { if ($s =~ /(a)\c[|x]/) { PROBE($1) } }
+    for my $s ("a", "b") { if ($s =~ /(a)(?#c)?/) { PROBE($1) } }
+    for my $s ("a", "b") { if ($s =~ /(a)(?#c)*b?/) { PROBE($1) } }
+    for my $s ("ab#", "c\n") { if ($s =~ /(?^:(a)b#|c\n)/x) { PROBE($1) } }
+    P
+is_types <<~'P', { 3 => 'Str | Undef', 5 => 'Str | Undef' }, 'a match in the string of a match, or on the left of it';
+    my $x = "b"; my $y = "q"; my @a;
+    if (my ($p) = ($x =~ s/(b)/c/r) =~ /(zz)/) { } else { PROBE($1) }
+    $x = "za";
+    if (($a[$y =~ /zz(z)|q/ ? 1 : 2]) = $x =~ /(z)/) { PROBE($1) }
+    P
+is_types <<~'P', { 2 => 'Str | Undef', 4 => 'ArrayRef' }, 'the array that split fills, as a list';
+    undef $_ for my @z = split(/,/, "a,b"); PROBE($z[0]);
+    sub ch { $_[0] = [1]; return } ch(my @q = split /,/, "a,b");
+    PROBE($q[0]) if ref $q[0];
+    P
+finds 'my $x = "z"; $x =~ s/(z)/$1/; $x =~ s/(z)/$&/g; $x =~ s/(z)/$1/e; my $y = $x =~ s/(z)/$1/r;', '', 'a replacement is read after the match';
+finds 'my $x = "z"; my $u; $x =~ s/q/$u/;', 'possible: Use of uninitialized value $u in substitution (s///) at FILE line 2.', 'and only if there is one';
+finds 'my $re = qr/(z)/; my $s = $$re; my $n = length $re;', '', 'the string of a pattern';
+finds 'my $u; my $s = sprintf "a%sb", $u;', 'certain: Use of uninitialized value $u in sprintf at FILE line 2.', 'sprintf that perl makes a concatenation';
+finds "use feature 'class'; no warnings; class Pt {\nmethod m (\$p = 1) { return 5 }\n}\nPt->m;", 'certain: Cannot invoke method "m" on a non-instance at FILE line 3.', 'perl names the line of a method that has a signature';
+
 done_testing;

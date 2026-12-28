@@ -92,5 +92,6 @@ is_types <<~'P', { 3 => 'Int | Undef' }, 'the variable of a block in List::Util 
     use List::Util 'first'; my @l = ([]);
     no warnings; my $f = first { $_ = 1 } @l; PROBE($l[0]) if !ref $l[0];
     P
+is_types 'our $g; BEGIN { $g = 1; Internals::SvREADONLY($g, 1) } eval { $g = [] }; PROBE($g);', { 2 => 'ArrayRef | Int' }, 'a variable that cannot be written';
 
 done_testing;
