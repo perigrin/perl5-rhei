@@ -1614,6 +1614,7 @@ keep_name(pTHX_ rhei *r, state *s, atom name)
 }
 
 static void put_part(pTHX_ rhei *r, state *s, atom holder, atom part, set_t cells);
+static void may_fill(pTHX_ rhei *r, state *s, atom array, atom part);
 
 /* Undoes what was opened since there were `depth` of them, the newest first. */
 static void
@@ -1633,7 +1634,10 @@ unwind(pTHX_ rhei *r, state *s, int depth)
             r->frame = f.up;
         }
         else if (u->name) put_name(aTHX_ r, s, u->name, u->maybe ? maybe_not(aTHX_ r, name_now(s, u->name)) : u->was);
-        else put_part(aTHX_ r, s, u->holder, u->part, u->was);
+        else {
+            if (r->atoms[u->holder].kind == ARRAY && has_atom(r, u->was, ABSENT)) may_fill(aTHX_ r, s, u->holder, u->part);
+            put_part(aTHX_ r, s, u->holder, u->part, u->was);
+        }
     }
 }
 
@@ -2190,6 +2194,16 @@ vivify_part(pTHX_ rhei *r, state *s, atom holder, atom part, bool surely)
     if (surely && !r->atoms[holder].many) now = without(aTHX_ r, now, ABSENT);
     put_part(aTHX_ r, s, holder, part, now);
     return without(aTHX_ r, now, ABSENT);
+}
+
+/* An array loses its last element, and those before it that were never there. But a call that was given the array has made
+ * them, and that is not seen. */
+static void
+may_fill(pTHX_ rhei *r, state *s, atom array, atom part)
+{
+    atom i;
+    if (array == WORLD || part > parts(s, array)->n) return;
+    for (i = 0; i < part; i++) if (cells_of_part(aTHX_ r, s, array, i) == just(aTHX_ r, ABSENT)) vivify_part(aTHX_ r, s, array, i, FALSE);
 }
 
 /* A write. To one cell it replaces what is there. To one of several, it adds to each. */
@@ -3605,7 +3619,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         if (!is.last) break;
         fork_on(aTHX_ r, s, no, is, limit(aTHX_ r, v, REFS), limit(aTHX_ r, v, ~(type_t)REFS), if_yes, if_no);
         *if_yes = value(aTHX_ r, STR);
-        *if_no = value(aTHX_ r, STR);
+        *if_no = value(aTHX_ r, FALSE_);
         return;
     case OP_SEQ: case OP_SNE:
         if (test_text(aTHX_ r, s, o, no, if_yes, if_no)) return;

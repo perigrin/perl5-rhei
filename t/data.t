@@ -194,6 +194,13 @@ is_types <<~'P', { 4 => 'Int', 5 => 'Int | Undef', 7 => 'Str', 10 => 'ArrayRef' 
         PROBE($l[$i]); }
     P
 is_types 'our @k = (1); PROBE($k[2], splice(@k, 1, 1, "7", "8"));', { 2 => 'Int | Undef, Int' }, 'an argument that is there once another one put it there';
+is_types <<~'P', { 2 => 'Undef', 5 => 'Undef, Undef' }, 'a call makes the elements that it is given, though there were none';
+    sub f { PROBE(@_) }
+    my @k; { local $k[1] = undef; f(@k); }
+    my @l; $l[1] = undef; f(@l); delete $l[1];
+    PROBE(@k, @l);
+    P
+is_types 'PROBE(ref(undef) && 7);', { 2 => 'False' }, 'what ref gives for no reference';
 
 # findings
 sub said ($code) { return ( run_perl( $code, '-c', '-MDevel::Rhei' ) )[1] }
