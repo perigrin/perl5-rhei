@@ -1,14 +1,17 @@
-# ABOUTME: Runs a small program in a perl of its own, with or without B::Rhei.
-# ABOUTME: Gives what it printed, what it said on STDERR, and its exit status.
+# ABOUTME: Runs a small program in a perl of its own, with or without Devel::Rhei.
+# ABOUTME: Holds each type to the values that perl has at the same line.
 package Run;
 use v5.44;
 use Exporter 'import';
 use File::Temp 'tempdir';
-our @EXPORT = qw(run_perl types_in);
+use Test2::V0 ();
+our @EXPORT = qw(run_perl types_in is_types gives_up missing);
+our @ARGS;    # for the program
 
+my $limit = 5;    # seconds of processor time for a program; it may have 400 MB, and write 10 MB
 my $dir = tempdir( CLEANUP => 1 );
-my $count = 0;
 
+# What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.
 sub run_perl ( $code, @options ) {
     my $file = "$dir/program.pl";
     open my $fh, '>', $file or die "$file: $!";
@@ -17,7 +20,7 @@ sub run_perl ( $code, @options ) {
     my $said = "$dir/said";
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
-    open my $out, '-|', $^X, ( map {"-I$_"} @INC ), @options, $file or die $!;
+    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 400000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} @INC ), @options, $file, @ARGS or die $!;
     my $printed = do { local $/; <$out> } // '';
     close $out;
     my $status = $?;
@@ -26,6 +29,53 @@ sub run_perl ( $code, @options ) {
     my $err = do { local $/; <$in> } // '';
     s/\Q$file\E/FILE/g for $printed, $err;
     return ( $printed, $err, $status );
+}
+
+# The types at each call of PROBE, by line, as { 3 => "Int" }, or a string that says why there are none.
+sub types_in ($code) {
+    my ( undef, $err ) = run_perl( $code, '-c', '-MDevel::Rhei=PROBE' );
+    return $err if $err !~ /types OK|^(?:certain|possible): /m || $err =~ /not checked/;
+    return { reverse $err =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg };
+}
+
+# The values that perl has at a PROBE and the types leave out, in a run with no argument and in one with an argument.
+sub missing ( $code, $types ) {
+    my @missing;
+    for my $args ( [], ['a'] ) {
+        local @ARGS = @$args;
+        my ( $out, $err ) = run_perl( $code, '-It/lib', '-MReal' );
+        next if $err =~ /Out of memory/;    # perl then ends the program at any place, and runs its defer blocks
+        for ( $err =~ /^(real \d+: .*)$/mg ) {
+            my ( $line, $kinds ) = /^real (\d+): (.*)$/;
+            my @types = split /, /, $types->{$line} // 'None';
+            for my $kind ( split /, /, $kinds ) {
+                my $type = shift @types // 'None';
+                push @missing, "line $line has $kind and not $type" if !grep { " $type " =~ / \Q$_\E / } split( /\|/, $kind ), 'Scalar';
+            }
+        }
+    }
+    return @missing;
+}
+
+# The types are these, and perl has no value there that they leave out.
+sub is_types ( $code, $want, $name ) {
+    my $ctx = Test2::V0::context();
+    $code = "use v5.44;\n$code";
+    my $got = types_in($code);
+    my $ok = Test2::V0::is( $got, $want, $name );
+    Test2::V0::is( [ ref $got ? missing( $code, $got ) : () ], [], "$name: perl agrees" );
+    $ctx->release;
+    return $ok;
+}
+
+sub gives_up ( $code, $why, $name ) {
+    my $ctx = Test2::V0::context();
+    my ( undef, $err, $status ) = run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei=PROBE' );
+    Test2::V0::like( $err, qr/^FILE types not checked: $why\.$/m, $name );
+    Test2::V0::unlike( $err, qr/types OK|PROBE\(|syntax OK/, "$name: and nothing else is said" );
+    Test2::V0::is( $status >> 8, 2, "$name: status 2" );
+    $ctx->release;
+    return;
 }
 
 1;
