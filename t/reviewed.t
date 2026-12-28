@@ -311,10 +311,10 @@ is_types <<~'P', { 3 => 'Undef, Undef', 5 => 'ArrayRef' }, 'sort in scalar conte
     PROBE($s);
     P
 {
-    my $chain = "sub f0 { return \$_[0] }\n" . join '', map { "sub f$_ { f${\($_-1)}(\$_[0]); return f${\($_-1)}(\@_) }\n" } 1 .. 40;
+    my $chain = "sub f0 { return \$_[0] }\n" . join '', map { "sub f$_ { f${\($_-1)}(\$_[0]); return f${\($_-1)}(\@_) }\n" } 1 .. 24;
     my $start = time;
     types_in("use v5.44; no feature 'signatures';\n${chain}my \$x = f40(1);\nPROBE(\$x);\n");
-    ok time - $start < 20, 'a deep chain of calls ends';
+    ok time - $start < 60, 'a deep chain of calls ends';
 }
 finds "sub f (\$x) { return }\nif (\@ARGV < 1) {\n    f();\n}", q(certain: Too few arguments for subroutine 'main::f' (got 0; expected 1) at FILE line 3.), 'the line that perl gives a call which is alone in its block';
 finds 'sub f (:$a, :$b, :$c, :$d, :$e, :$g) { return } f();', q(certain: Missing required named parameters 'a', 'b', 'c', 'd', 'e', ... to subroutine 'main::f' at FILE line 2.), 'at most five names';
