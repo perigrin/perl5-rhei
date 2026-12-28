@@ -3634,9 +3634,13 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
     value_t fits;
     const set_t to = led_to(aTHX_ r, v, kind, &fits);
     takes(k, o, look(r, s, v), KNOWN | UNDEFS | TEXTS, 0);
+    U32 i;
+    atom a;
+    bool is_glob = look(r, s, v) & GREF || v.type & GLOB;
+    EACH(r, v.set, i, a) if (r->atoms[a].kind == GLOB_) is_glob = TRUE;     /* a blessed one too */
     k->bad &= ~kind_as_type(kind);
-    if ((kind == CELL && look(r, s, v) & QR_) || look(r, s, v) & GREF || v.type & GLOB) {      /* $$re is the pattern itself. A glob has things of each kind */
-        k->bad &= ~(QR_ | GREF | GLOB);
+    if ((kind == CELL && look(r, s, v) & QR_) || is_glob) {      /* $$re is the pattern itself. A glob has things of each kind */
+        k->bad &= ~(QR_ | GREF | GLOB | OBJ);
         return both(aTHX_ r, to, just(aTHX_ r, WORLD));
     }
     k->texts = both(aTHX_ r, k->texts, texts_only(aTHX_ r, v.set, TRUE));
@@ -4742,6 +4746,36 @@ test_holder(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *
     }
 }
 
+/* @_ > 2: if the number of the elements is known, only one way is left. */
+static bool
+test_count(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *if_no)
+{
+    op_t *a = o->first, *b = a ? a->sibling : NULL;
+    bool may_be = FALSE, may_not = FALSE;
+    items is;
+    value_t v;
+    set_t is_n, texts;
+    IV than;
+    U32 i;
+    atom t;
+    if (!b || !is_holder(a) || is_hash(a) || b->type != OP_CONST || !known_texts(aTHX_ r, b->constant, &texts) || r->sets[texts].n != 1 || !(b->constant.type & INT)) return FALSE;
+    than = SvIV(sv_mortalcopy(r->atoms[r->sets[texts].at[0]].text));
+    is = op(aTHX_ r, s, a);
+    v = s->dead ? NOTHING_YET : scalar_of(aTHX_ r, s, is);
+    if (s->dead || !known_texts(aTHX_ r, v, &is_n)) may_be = may_not = TRUE;
+    else EACH(r, is_n, i, t) {
+        const IV n = SvIV(sv_mortalcopy(r->atoms[t].text));
+        const bool so = o->type == OP_EQ ? n == than : o->type == OP_NE ? n != than : o->type == OP_LT ? n < than : o->type == OP_GT ? n > than : o->type == OP_LE ? n <= than : n >= than;
+        if (so) may_be = TRUE; else may_not = TRUE;
+    }
+    *no = copy_state(aTHX_ r, s);
+    if (!may_be) s->dead = TRUE;
+    if (!may_not) (*no)->dead = TRUE;
+    *if_yes = value(aTHX_ r, TRUE_);
+    *if_no = value(aTHX_ r, FALSE_);
+    return TRUE;
+}
+
 /* The value of the items is one of these texts, or is not. */
 static bool
 test_text(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *if_no)
@@ -4813,6 +4847,9 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         *if_no = value(aTHX_ r, FALSE_);
         return;
     }
+    case OP_EQ: case OP_NE: case OP_LT: case OP_GT: case OP_LE: case OP_GE:
+        if (test_count(aTHX_ r, s, o, no, if_yes, if_no)) return;
+        break;
     case OP_AND: case OP_OR: {
         const bool is_and = o->type == OP_AND;
         state *no_a, *no_b, *kept;

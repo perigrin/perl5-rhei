@@ -137,4 +137,14 @@ is_types <<~'P', { 4 => 'Str | Undef', 5 => 'Int', 7 => 'Str | Undef', 8 => 'Str
     P
 gives_up 'use Getopt::Std; our $opt_a; getopts("a"); PROBE($opt_a);', '\$opt_a, which an option may set at FILE line 2', 'getopts without a hash';
 
+is_types <<~'P', { 4 => 'Int', 5 => 'Int', 7 => 'ArrayRef | Int' }, 'the number of arguments tells which way a sub goes';
+    sub f { my $x = 1; if (@_ > 2) { $x = [] } @_ == 1 or $x = {}; return $x }
+    sub g { return @_ < 2 ? 1 : [] }
+    PROBE(f(1));
+    PROBE(g(1));
+    my @l = @ARGV ? (1) : (1, 2);
+    PROBE(@l != 1 ? 1 : []);
+    P
+finds 'use IO::File; my $x = IO::File->new("a", "w") or die; $x->binmode; print $x "a"; $x->nothing;', q(certain: Can't locate object method "nothing" via package "IO::File" at FILE line 2.), 'a file as an object';
+
 done_testing;
