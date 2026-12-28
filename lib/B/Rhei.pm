@@ -2,13 +2,17 @@
 # ABOUTME: Use it as -MO=Rhei,NAME to check only, or -MB::Rhei=NAME to check and then run.
 package B::Rhei;
 use v5.44;
-use B ();
+use B::Rhei::Optree ();
 use XSLoader;
 
 our $VERSION = '0.001';
 
 # The hook in Rhei.xs calls this with each sub, and at last with the main program.
-sub _captured ( $cv, $kind ) { return }
+our @captured;
+sub _captured ( $cv, $kind ) {
+    push @captured, B::Rhei::Optree::copy( $cv, $kind );
+    return;
+}
 
 # For -MO=Rhei. By the time O.pm calls this, the program has compiled.
 sub compile (@names) {
