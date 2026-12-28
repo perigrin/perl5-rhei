@@ -28,4 +28,11 @@ sub run_perl ( $code, @options ) {
     return ( $printed, $err, $status );
 }
 
+# The types at each call of PROBE, by line, as { 3 => "Int" }, or a string that says why there are none.
+sub types_in ($code) {
+    my ( undef, $err ) = run_perl( $code, "-MO=Rhei,PROBE" );
+    return $err =~ s{^FILE syntax OK\n}{}mr if $err =~ /not checked|rror/;
+    return { $err =~ /^FILE line (\d+): PROBE\((.*)\)$/mg };
+}
+
 1;
