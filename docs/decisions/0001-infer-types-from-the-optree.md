@@ -59,4 +59,3 @@ A throwaway spike on perl 5.44.0 with threads showed:
 ## Not decided
 
 - Whether it goes on after the trial.
-- Messages about errors. The trial reports types at marked calls only.

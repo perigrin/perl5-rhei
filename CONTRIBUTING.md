@@ -14,4 +14,5 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 ## Short Links to Important Resources
 
 - [Decision 0001: infer types from the optree](docs/decisions/0001-infer-types-from-the-optree.md)
+- [Decision 0002: a type check like perl -c](docs/decisions/0002-a-type-check-like-perl-c.md)
 - [Assessment of the trial](docs/assessments/trial.md)
