@@ -13,6 +13,13 @@ sub finds ( $code, $want, $name ) {
 
 # to scalars
 is_types 'my $x = 1; my $r = \$x; $$r = []; PROBE($r, $x, $$r);', { 2 => 'ScalarRef, ArrayRef, ArrayRef' }, 'a write through a reference';
+is_types <<~'P', { 3 => 'ScalarRef | Undef', 4 => 'Undef', 5 => 'Str' }, 'what delete gives, though nothing was there';
+    my %h; my $r = \delete $h{a};
+    my ($q) = @ARGV > 5 ? () : \(delete @h{"a", "b"}); PROBE($q);
+    PROBE($$r);
+    $$r = "a"; PROBE($$r);
+    P
+
 is_types <<~'P', { 4 => 'ArrayRef | Int, ArrayRef | Int' }, 'one of two variables is written';
     my ($x, $y) = (1, 2); my $r = @ARGV ? \$x : \$y;
     $$r = [];

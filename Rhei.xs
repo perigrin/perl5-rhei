@@ -2926,7 +2926,14 @@ make_refs(pTHX_ rhei *r, state *s, op_t *o)
             const bool is_rest = i >= is.first->list->n;
             entry *e = is_rest ? &is.first->list->rest[i - is.first->list->n] : &is.first->list->at[i];
             if (e->cells || e->v.type) {
-                const value_t v = refs_to(aTHX_ r, alias_of(aTHX_ r, s, e, k, 8 + i, is_rest));
+                set_t cells = alias_of(aTHX_ r, s, e, k, 8 + i, is_rest);
+                value_t v;
+                if (has_atom(r, cells, ABSENT)) {           /* a new undef, for what delete did not find */
+                    const atom new = make(aTHX_ r, s, at_op(aTHX_ r, o, CELL, 8 + i));
+                    put_value(aTHX_ r, s, new, of_type(UNSET));
+                    cells = both(aTHX_ r, cells, just(aTHX_ r, new));
+                }
+                v = refs_to(aTHX_ r, cells);
                 l = is.first->list;                         /* (it may be a new one) */
                 *(is_rest ? &l->rest[i - l->n] : &l->at[i]) = entry_of(v);
             }
@@ -5667,7 +5674,7 @@ static items
 op(pTHX_ rhei *r, state *s, op_t *o)
 {
     items is = NOTHING;
-    const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV) && o->var >= 0;
+    const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);     /* (one that follows a reference says itself where it dies) */
     if (r->scratch && r->scratch->all > MOST_SCRATCH) give_up(aTHX_ r, "it takes too much memory to read");
     if (r->gave_up) s->dead = TRUE;
     if (s->dead || !o) return is;

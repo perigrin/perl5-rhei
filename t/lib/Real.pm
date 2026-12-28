@@ -2,7 +2,7 @@
 # ABOUTME: For t/lib/Run.pm, which holds the types to them. A kind has its wider names after it.
 package Real;
 use v5.44;
-use builtin qw(blessed reftype is_bool created_as_number);
+use builtin qw(is_bool created_as_number);
 no warnings 'experimental::builtin';
 
 sub kind ($value) {

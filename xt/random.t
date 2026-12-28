@@ -12,19 +12,22 @@ our @VARS = qw($a1 $b1 $g1 $h1);
 my @ARRAYS = qw(@l1 @k1);    # a `my` and an `our`, as the hashes are
 my @HASHES = qw(%m1 %n1);
 our ( $depth, $in_loop, $in_sub, $in_defer );
+our $nest = 0;               # how many expressions this one is in
 
 sub pick (@from) { return $from[ rand @from ] }
 
 sub constant () { return pick( qw(1 0 2.5 (undef) [] {} "w" "" "7" "0" !!1 !!0 9**9**9), '-3', '"3.0"' ) }
 
 sub part () {
+    return pick( map { ( "\$ra->[$_]", "\$\$ra[$_]" ) } 0, 1, -1 ) if rand() < .2;
+    return pick( '$rh->{a}', '$rh->{b}', '${$rh}{a}', '$rh->{' . pick(@VARS) . '}' ) if rand() < .15;
     my $holder = pick( @ARRAYS, @HASHES );
     my $name   = substr $holder, 1;
     return "\$$name" . pick( '[0]', '[1]', '[2]', '[-1]', '[!!' . pick(@VARS) . ']', '[$#' . $name . ']' ) if $holder =~ /^\@/;
     return "\$$name" . pick( '{a}', '{b}', '{' . pick(@VARS) . '}' );
 }
 
-sub place () { return rand() < .3 ? part() : pick(@VARS) }
+sub place () { return rand() < .3 ? part() : rand() < .1 ? '$$rs' : pick(@VARS) }
 
 # a list of anything, for map, sort and others
 sub items () {
@@ -33,14 +36,42 @@ sub items () {
         'keys ' . pick(@HASHES), 'values ' . pick(@HASHES), 'reverse(' . pick( @ARRAYS, list() ) . ')',
         'map { ' . pick( '$_', '($_, 1)', '()', '$_ => ' . expr(0), expr(1) ) . ' } ' . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ),
         'grep { ' . pick( '$_', 'defined', '!ref', 'ref $_ eq "ARRAY"', expr(1) ) . ' } ' . pick( @ARRAYS, list() ),
-        'sort ' . pick( '', '{ $a <=> $b } ', '{ $b cmp $a } ', 'f1 ', '{ ' . expr(0) . ' } ' ) . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ),
+        'sort(' . pick( '', '{ $a <=> $b } ', '{ $b cmp $a } ', 'f1 ', '{ ' . expr(0) . ' } ' ) . pick( @ARRAYS, 'keys ' . pick(@HASHES), list() ) . ')',
         '@l1[0, 1]', '@k1[1, -1]', '@m1{"a", "c"}', '@n1{' . pick(@VARS) . ', "b"}', '%m1{"a", "b"}', '%l1[0, 1]',
+        '@$ra', '@{$ra}[0, 1]', 'keys %$rh', 'values %$rh', '%$rh', '$rf->(' . expr(0) . ')',
         'splice(' . pick(@ARRAYS) . pick( '', ', 1', ', 0, 1', ', 1, 1, ' . expr(0) ) . ')',
         'delete @m1{"a", "b"}', '(' . list() . ')[' . pick( '0', '1', '0, 1', '-1' ) . ']',
     );
 }
 
+# $ra, $rh, $rs and $rf always lead to an array, a hash, a scalar and a sub
+sub ref_expr ($l) {
+    return pick(
+        '$$rs', '($$rs ' . pick( '=', '.=', '||=' ) . ' ' . expr($l) . ')', 'scalar(@$ra)', '$#$ra', '$rf->(' . pick( '', list() ) . ')', '&$rf()',
+        '\\' . place(), '\\' . pick( @ARRAYS, @HASHES ), 'sub { ' . expr($l) . ' }', '$ra', '$rh', '$rs', '$rf', '\\&f1', '\\"abc"', '(\\(' . items() . '))[0]',
+        'eval { $rh->{c}{a} }', 'eval { ' . place() . '->[0] }', 'eval { @{' . place() . '} }', 'eval { $$rs->() }', '(ref ' . place() . ' eq ' . pick( '"ARRAY"', '"HASH"', '"CODE"', '"SCALAR"', '""' ) . ')',
+    );
+}
+
+sub ref_statement () {
+    my $way = int rand 12;
+    return '$ra = ' . pick( @ARRAYS, @ARRAYS, '@$ra' ) =~ s/^/\\/r . ";\n" if $way < 2;
+    return '$ra = [' . items() . "];\n"                                  if $way == 2;
+    return '$rh = ' . pick( '\\%m1', '\\%n1', '{a => ' . expr(1) . ', b => ' . expr(1) . '}' ) . ";\n" if $way == 3;
+    return '$rs = \\' . pick( place(), place(), 'my $new', '("abc" . ' . pick(@VARS) . ')' ) . ";\n" if $way == 4;
+    if ( $way < 7 ) {
+        local ( $in_loop, $in_sub, $in_defer ) = ( 0, 1, 0 );
+        return pick( '$rf', '$rf', pick(@VARS) ) . ' = sub ' . block('return if $calls++ > 8; my $got = $_[0];') . ";\n";
+    }
+    return pick( '$$rs', '$ra->[1]', '$rh->{a}', '$ra->[$#$ra]' ) . ' = ' . expr() . ";\n" if $way == 7;
+    return pick( 'push', 'unshift' ) . ' @$ra, ' . items() . " if \@\$ra < 20;\n" if $way == 8;
+    return pick( '@$ra = (' . items() . ') if @$ra < 20', '%$rh = (a => ' . expr(1) . ')', 'delete $rh->{a}', 'eval { $rh->{c}{b}[1] = ' . expr(1) . ' }', 'eval { push @{$rh->{c}{a}}, ' . expr(1) . ' }' ) . ";\n" if $way == 9;
+    return pick(@VARS) . ' = $rf->(' . pick( '', list() ) . ");\n"         if $way == 10;
+    return 'PROBE($ra, $rh, $rs, $rf, $$rs, $ra->[0], $rh->{a}, ' . pick( '@$ra', '%$rh', '\\(' . items() . ')' ) . ");\n";
+}
+
 sub data_expr ($l) {
+    return ref_expr($l) if rand() < .35;
     my $way = int rand 12;
     return part()                                                       if $way < 4;
     return '(' . part() . pick( ' = ', ' .= ', ' += ', ' ||= ', ' //= ' ) . expr($l) . ')' if $way < 6;
@@ -53,6 +84,7 @@ sub data_expr ($l) {
 }
 
 sub data_statement () {
+    return ref_statement() if rand() < .5;
     my $way    = int rand 16;
     my $array  = pick(@ARRAYS);
     my $hash   = pick(@HASHES);
@@ -72,7 +104,8 @@ sub data_statement () {
         my $over  = pick( $array, "values $hash", "$array, " . pick(@VARS), items(), "$array, $hash" );
         my $two   = pick( $hash, $array, items() );
         local @VARS = ( @VARS, $name );
-        return "$label: for my $name ($over) " . block('last if $turns++ > 60;') . "\n" if $way < 13;
+        my $hold = $over =~ /^\S+$|^values/ ? '' : 'my @hold = \\(@l1, @k1, @$ra, %m1, %n1, %$rh); ';    # (perl frees an element that a list still has)
+        return $hold . "$label: for my $name ($over) " . block('last if $turns++ > 60;') . "\n" if $way < 13;
         push @VARS, "\$v$depth";
         return "$label: for my ($name, \$v$depth) ($two) " . block('last if $turns++ > 60;') . "\n" if $way == 13;
         return "$label: while (my ($name, \$v$depth) = each " . pick( $hash, $array ) . ') ' . block('last if $turns++ > 60;') . "\n";
@@ -89,9 +122,10 @@ sub checked () {
 }
 
 sub expr ( $left = 2 ) {
-    return rand() < .6 ? pick(@VARS) : constant() if $left <= 0;
+    local $nest = $nest + 1;
+    return rand() < .6 ? pick(@VARS) : constant() if $left <= 0 || $nest > 5;
     my $l = $left - 1;
-    return data_expr($l) if rand() < .25;
+    return data_expr($l) if rand() < .35;
     my $way = int rand 26;
     return pick( @VARS, @VARS, '$c1', '$d1' ) if $way < 6;
     return constant()  if $way < 9;
@@ -123,7 +157,7 @@ sub block ( $new = '' ) {
 
 sub statement () {
     return checked()        if rand() < .1;
-    return data_statement() if rand() < ( $depth > 3 ? 0 : .3 );
+    return data_statement() if rand() < ( $depth > 3 ? 0 : .4 );
     my $way = int rand( $depth > 3 ? 8 : 25 );
     my $guard = sub { 'last if $turns++ > 60;' };
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
@@ -162,12 +196,12 @@ sub statement () {
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
     my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\";\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
-    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;};
+    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] };};
     $code .= statement() for 1 .. 4;
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
         local $depth  = 1;
-        $code .= "sub f$n { return if \$calls++ > 8; my \$own = " . constant() . ";\n";
+        $code .= "sub f$n { return if \$calls++ > 8; my \$own = " . constant() . ";\n" . ( rand() < .2 ? "state \$st = " . expr(0) . ";\nPROBE(\$st); \$st = " . expr(0) . ";\n" : '' );
         local @VARS = ( @VARS, '$own' );
         $code .= statement() for 1 .. 3;
         $code .= "}\n";
