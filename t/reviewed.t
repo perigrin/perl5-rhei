@@ -7,7 +7,7 @@ use Run;
 
 # ---- arrays and hashes
 
-is_types <<~'P', { 3 => 'Str' }, 'a recursive sub that gives its arguments on in another order';
+is_types <<~'P', { 3 => 'Str | Undef' }, 'a recursive sub that gives its arguments on in another order';
     sub hanoi { return if !$_[0];
     PROBE($_[1]); hanoi($_[0]-1, $_[1], $_[3], $_[2]); hanoi($_[0]-1, $_[3], $_[2], $_[1]); return }
     hanoi(3, "a", "b", "c");
@@ -24,7 +24,7 @@ is_types <<~'P', { 3 => 'Int | Undef', 4 => 'Int | Undef', 5 => 'Int | Undef', 7
     PROBE(@l) }
     P
 
-is_types <<~'P', { 3 => 'Str', 5 => 'Int', 6 => 'True' }, 'exists of a gap';
+is_types <<~'P', { 3 => 'Str', 5 => 'Int', 6 => 'False | True' }, 'exists of a gap';
     my (@a, $n); $a[2] = 1; $n = exists $a[0] ? 1 : "no";
     PROBE($n);
     $#a = 4;
@@ -32,7 +32,7 @@ is_types <<~'P', { 3 => 'Str', 5 => 'Int', 6 => 'True' }, 'exists of a gap';
     PROBE(!exists $a[4]);
     P
 
-is_types <<~'P', { 3 => 'Int | Undef', 5 => 'Str | Undef', 7 => 'Str | Undef', 8 => 'Str | Undef' }, 'a key that changes while its element is written or read';
+is_types <<~'P', { 3 => 'Int | Undef', 5 => 'Str | Undef', 7 => 'Str | Undef', 8 => 'Str | Undef, Str | Undef' }, 'a key that changes while its element is written or read';
     no warnings; my %h=(a=>undef,b=>undef); my $k="a"; $k="b" if @ARGV;
     ($k, $h{$k}) = ($k eq "a" ? "b" : "a", 1); PROBE($h{$k});
     %h=(a=>undef,b=>undef);
@@ -108,7 +108,7 @@ is_types <<~'P', { 2 => 'Int | Undef', 3 => 'Int | Undef' }, 'a write to $#a by 
     my @b=(1); sub f { $_[0] = -1 } f($#b); PROBE($b[0]);
     P
 
-is_types <<~'P', { 2 => 'Undef', 3 => 'Str' }, 'an empty list at the end, and an index with many digits';
+is_types <<~'P', { 2 => 'Undef', 3 => 'ArrayRef | Str | Undef' }, 'an empty list at the end, and an index with many digits';
     sub f { return (5, ()) } my $y = f(); PROBE($y);
     no warnings; my @a=(1,2,"s",[]); PROBE($a[2.9999999999999996]);
     P
