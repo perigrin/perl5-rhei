@@ -166,9 +166,10 @@ static const value_t NOTHING_YET;
 typedef struct { atom name; int var; bool required; } named_t;
 typedef struct { U32 least, n, nnamed; int *vars; char slurpy; int rest; named_t *named; } signature_t;
 
-/* What is known of a pattern before it runs. sure: a bit for each group that takes part in each match. */
+/* What is known of a pattern before it runs. sure: a bit for each group that takes part in each match. fills: it
+ * does not match the empty string. */
 typedef struct { SV *name; U32 n; const I32 *at; } group_name;
-typedef struct { bool known, empty, all, keeps; U32 n, nnames; UV sure; group_name *names; } pattern;
+typedef struct { bool known, empty, all, keeps, fills; U32 n, nnames; UV sure; group_name *names; } pattern;
 #define IS_SURE(p, i) ((i) < 64 && (p)->sure >> (i) & 1)
 
 typedef struct op_t {
@@ -204,6 +205,7 @@ typedef struct op_t {
     const char *says;               /* what is always wrong here, unless it is */
     const signature_t *sig;
     bool in_value;                  /* a test of an || or && whose value is used: known texts tell which way it goes */
+    bool asks_number;               /* a call of looks_like_number */
     bool is_goto;                   /* a return that was `goto &f` */
     bool is_c;                      /* a call of a sub that is written in C */
     bool is_join;                   /* a stringify that was a join of one scalar */
@@ -865,6 +867,7 @@ copy_pattern(pTHX_ rhei *r, CV *cv, OP *o, op_t *to, int depth)
             HE *he;
             p->n = RX_NPARENS(rx);
             p->empty = !RX_PRELEN(rx);
+            p->fills = RX_MINLEN(rx) > 0;
             p->sure = sure_groups(RX_PRECOMP(rx), RX_PRECOMP(rx) + RX_PRELEN(rx), cBOOL(RX_EXTFLAGS(rx) & RXf_PMf_EXTENDED), p->n);
             if (names && HvUSEDKEYS(names)) {
                 p->names = TAKE(&r->memory, HvUSEDKEYS(names), group_name);
@@ -1118,6 +1121,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
                 a->sibling = NULL;
             }
         }
+        to->asks_number = strEQ(pack, "Scalar::Util") && strEQ(name, "looks_like_number") && a->sibling == last && o->op_flags & OPf_STACKED;
         if (strEQ(pack, "List::Util") && strnEQ(name, "reduc", 5)) sorts = TRUE;
     }
     if ((o->op_type == OP_COND_EXPR || o->op_type == OP_AND || o->op_type == OP_OR) && to->first && to->first->type == OP_LINESEQ) {
@@ -1657,6 +1661,7 @@ captured(pTHX_ const rhei *r, const state *s, U32 which)
     type_t t = l ? NONE : UNDEF;
     U32 i, k, j;
     atom m;
+    /* the undef of a group that the pattern has not, or may pass over, is one that the program wrote */
     if (l) EACH(r, l->v.set, i, m) {
         const pattern *p = m == ABSENT || m == WORLD ? NULL : (INT2PTR(const op_t *, r->atoms[m].a))->pat;
         if (m == ABSENT) t |= UNDEF;
@@ -1664,14 +1669,14 @@ captured(pTHX_ const rhei *r, const state *s, U32 which)
         else if (!p || !p->known || which == ANY_GROUP) t |= STR | UNDEF;
         else if (which == LAST_GROUP) t |= !p->n ? UNDEF : p->sure & ~(UV)1 & (((UV)2 << (p->n < 62 ? p->n : 62)) - 1) ? STR : STR | UNDEF;
         else if (which & NAMED) {
-            type_t it = UNDEF;
+            type_t it = UNSET;
             for (k = 0; k < p->nnames; k++) if (sv_eq(p->names[k].name, r->atoms[which & ~NAMED].text)) {
-                it = STR | UNDEF;
+                it = STR | UNSET;
                 for (j = 0; j < p->names[k].n; j++) if (IS_SURE(p, (U32)p->names[k].at[j])) it = STR;
             }
             t |= it;
         }
-        else t |= which > p->n ? UNDEF : IS_SURE(p, which) ? STR : STR | UNDEF;
+        else t |= which > p->n ? UNSET : IS_SURE(p, which) ? STR : STR | UNSET;
     }
     return of_type(t);
 }
@@ -5029,6 +5034,15 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         SV *text;
         if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
         if (k && k->type == OP_PUSHMARK) k = k->sibling;
+        if (o->asks_number) {
+            is = op(aTHX_ r, s, k);
+            v = scalar_of(aTHX_ r, s, is);
+            if (!is.last) break;
+            fork_on(aTHX_ r, s, no, is, limit(aTHX_ r, v, NUMBER & ~FALSE_ | STR | DUAL), limit(aTHX_ r, v, ~(type_t)(TRUE_ | INT | FLOAT)), if_yes, if_no);
+            *if_yes = value(aTHX_ r, TRUE_);
+            *if_no = value(aTHX_ r, FALSE_);
+            return;
+        }
         what = k ? k->sibling : NULL;
         last = what ? what->sibling : NULL;
         if (!last || last->sibling || !last->method || last->klass || last->is_super || what->type != OP_CONST) break;
@@ -5125,7 +5139,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
         if (s->dead || l->always) return;
         least = l->parity == 1 ? 2 : 1;             /* there is one, so these positions were there */
         if (m) {                                    /* and it matched */
-            if (m->pat->known && !m->pat->all && !m->pat->empty && m->pat->n) least = m->pat->n;
+            if (m->pat->known && !m->pat->empty && m->pat->n) least = m->pat->n;
             if (!other) {
                 put_name(aTHX_ r, s, MATCHED, m->matched);
                 put_name(aTHX_ r, *no, MATCHED, matched);
@@ -5142,7 +5156,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
                 EACH(r, t->e.cells, k, a) if (has_atom(r, rest, a)) again = TRUE;
                 if (again) break;
                 const entry e = i < l->n ? l->at[i] : l->rest[(i - l->n) & 1];
-                write_listed(aTHX_ r, s, t, e.v);
+                write_listed(aTHX_ r, s, t, m && m->pat->all && least > 1 && !other ? captured(aTHX_ r, s, i + 1) : e.v);
                 write_item(aTHX_ r, *no, t, of_type(UNDEF));
             }
         return;
@@ -8396,6 +8410,17 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     if (s->dead || r->gave_up) { LET_GO(r, pinned2); LET_GO(r, pinned); return; }
     o->matched = both(aTHX_ r, o->matched, ids);
     p = only_pattern(r, ids);
+    if (p && p->known && p->fills && is.last && is.last->kind == ONE && was.type) {     /* so there was a string */
+        const value_t filled = limit(aTHX_ r, was, ~(type_t)(UNDEFS | FALSE_));
+        bool of_match = FALSE;              /* $1 =~ ... writes $1 */
+        atom a;
+        EACH(r, is.last->e.cells, i, a) if (r->atoms[a].how == BY_MATCH) of_match = TRUE;
+        if (!filled.type) s->dead = TRUE;
+        else if (!of_match && filled.type != was.type) {
+            item one = *is.last;
+            know(aTHX_ r, s, &one, filled);
+        }
+    }
     put_name(aTHX_ r, s, MATCHED, ids);
     if (by) {                                       /* read after the match, if there was one */
         taken(aTHX_ r, s, by, o, to, NOT_A_STRING, MAYBE_STRING);
@@ -8419,7 +8444,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         LET_GO(r, pinned);
         return;
     }
-    if (code) {
+    if (code && !s->dead) {
         bool grew;
         do {
             state *before = copy_state(aTHX_ r, s);

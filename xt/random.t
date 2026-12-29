@@ -198,10 +198,15 @@ sub pattern_statement () {
     my $seen = 'PROBE(' . join( ', ', @CAPTURES, 'scalar(@{^CAPTURE})' ) . ");\n";
     my $of   = subject() . ' =~ m{' . pattern() . '}';
     return $of . pick( '', 'g', 'i' ) . ";\n$seen" if $way == 0;
+    if ( $way < 2 ) {       # a guard, and what it tells of the variable
+        my $it = place();
+        my $test = pick( "looks_like_number($it)", "$it =~ m{" . pattern() . '}' );
+        return "if ($test) {\nPROBE($it);\n" . statement() . "} else {\nPROBE($it);\n" . statement() . "}\n";
+    }
     return "if ($of) {\n$seen" . statement() . "} else {\n$seen" . statement() . "}\n" if $way < 4;
     my ( $x, $y ) = ( pick(@VARS), pick(@VARS) );
     return "($x, $y) = $of" . pick( '', '', 'g' ) . pick( '', ' or die "x\n"' ) . ";\nPROBE($x, $y, \$1);\n" if $way == 4;
-    return "if (($x, $y) = $of) {\nPROBE($x, $y);\n$seen} else {\nPROBE($x, $y);\n$seen}\n" if $way == 5;
+    return "if (($x, $y) = $of" . pick( '', 'g' ) . ") {\nPROBE($x, $y);\n$seen} else {\nPROBE($x, $y);\n$seen}\n" if $way == 5;
     return pick( '', pick(@VARS) . ' = ' ) . pick( @VARS, part() ) . ' =~ s{' . pattern() . '}{' . pick( 'b', '$1', 'x$2', $y ) . '}' . pick( '', 'g', 'r' ) . ";\n$seen" if $way < 8;
     return pick(@VARS) . ' =~ s{' . pattern() . '}{' . expr(1) . '}' . pick( 'e', 'ge' ) . ";\n$seen" if $way == 8;
     return pick(@VARS) . ' =~ tr/' . pick( 'a-w0-9/b-x1-9/', 'a-z//', 'a-z//d' ) . ";\n" if $way == 9;

@@ -143,7 +143,7 @@ finds 'my $u; $u =~ s/a/b/;',           'certain: Use of uninitialized value $u 
 finds 'my $u; my $n = $u =~ tr/a/b/;',  'certain: Use of uninitialized value $u in transliteration (tr///) at FILE line 2.', 'tr of undef';
 finds 'my $u; my @l = split /,/, $u;',  'certain: Use of uninitialized value $u in split at FILE line 2.', 'split of undef';
 finds 'my $u; my $m = "a" =~ /$u/;',    'certain: Use of uninitialized value $u in regexp compilation at FILE line 2.', 'a pattern with undef';
-finds 'my $x = "a"; my $m = $x =~ /(b)?a/ && $1 . "c";', '', 'a group that may have taken no part says nothing';
+finds 'my $x = "a"; my $m = $x =~ /(b)?a/ && $1 . "c";', 'possible: Use of uninitialized value $1 in concatenation (.) or string at FILE line 2.', 'a group that may take no part';
 finds 'my $re = qr/a/; my $m = "a$re" =~ /$re/; my $s = $re . "b";', '', 'a pattern may be a string';
 
 gives_up 'my $y; my $m = "a" =~ /a(?{ $y = 1 })/; PROBE($y);', 'code in a pattern at FILE line 2', 'code in a pattern';
@@ -183,6 +183,48 @@ is_types <<~'P', { 4 => 'Str | Undef', 5 => 'Str | Undef' }, 'a variable of a ma
         $_[0] = $_[0]; PROBE($_[0]);
         $_[0] = $_[0] =~ s/z//r; PROBE($_[0]) }
     f($1);
+    P
+is_types <<~'P', { 5 => 'Str', 6 => 'Str | Undef', 7 => 'Str | Undef', 8 => 'Str | Undef' }, 'a match of what cannot be empty proves the string defined';
+    no warnings;
+    my ($s, $t, $u) = @ARGV;
+    if ($s =~ /b|c+/) {
+        PROBE($s) }
+    else { PROBE($s) }
+    if ($t =~ /b*/) { PROBE($t) }
+    if ($u !~ /b/) { PROBE($u) }
+    P
+
+is_types <<~'P', { 3 => 'Str | Undef', 4 => 'Str | Undef' }, 'a match does not say it of a variable that it writes';
+    no warnings;
+    sub f { if ($_[0] =~ /(x)?b|c/) { PROBE($_[0]) }
+        "ab" =~ /b/; $_[0] =~ /c/ or PROBE($_[0]) }
+    "bc" =~ /(b)/; f($1);
+    P
+
+is_types <<~'P', { 4 => 'Str, Str, Str | Undef', 6 => 'Str, Str | Undef' }, 'a match of many turns gives the groups of the first one';
+    no warnings;
+    for my $line (@ARGV) {
+        if (my ($k, $v, $next) = $line =~ /(\w)=(\d)/g) { PROBE($k, $v, $next) }
+        my ($p, $q) = $line =~ /(\w)(=)?/g or next;
+        PROBE($p, $q);
+    }
+    P
+finds <<~'P', <<~'W', 'the undef of a group that a pattern has not, or may pass over';
+    my $line = $ARGV[0] // 'x';
+    if ($line =~ /(a)|b(c)/) {
+        my $n = "$1";
+        $n = "$3";
+    }
+    if (my ($p, $q) = $line =~ /(a)(b)?/) { $p = "$p$q" }
+    P
+    possible: Use of uninitialized value $1 in string at FILE line 4.
+    certain: Use of uninitialized value $3 in string at FILE line 5.
+    possible: Use of uninitialized value $q in concatenation (.) or string at FILE line 7.
+    W
+is_types <<~'P', { 4 => 'Str | Undef, Str' }, 's///r that finds nothing says nothing of its string';
+    no warnings;
+    my $u = $ARGV[0]; my $v = $u;
+    my $w = $u =~ s/b/c/r; PROBE($w, "$v");
     P
 
 done_testing;

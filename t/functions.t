@@ -403,5 +403,15 @@ is_types <<~'P', { 3 => 'Blessed[Ref[Hash]] | Int', 4 => 'Int', 5 => 'Inf | NaN 
     PROBE(sum([]));
     PROBE(sum(1, bless {}, 'Thing'));
     P
+is_types <<~'P', { 5 => 'Num', 6 => 'ArrayRef | False | Str | Undef', 8 => 'Int', 9 => 'Str | Undef' }, 'looks_like_number tells what is no number';
+    use Scalar::Util 'looks_like_number'; no warnings;
+    my $n = @ARGV; my %h = (a => $ARGV[0]);
+    my $x = $n == 1 ? 7 : $n == 2 ? [] : $n == 3 ? undef : $n == 4 ? 1.5 : $n == 5 ? 'word' : 1 == 2;
+    if (looks_like_number($x)) { PROBE($x) }
+    else { PROBE($x) }
+    my $y = $n ? 7 : undef;
+    if ($n && looks_like_number $y) { PROBE($y) }
+    unless (looks_like_number($h{a})) { PROBE($h{a}) }
+    P
 
 done_testing;
