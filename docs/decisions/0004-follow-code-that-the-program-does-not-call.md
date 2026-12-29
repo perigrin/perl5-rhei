@@ -28,7 +28,8 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
 3. **A file with a known name is compiled, and not run.** Its text is read as a sub that `require` or `do` calls, once for
    `require`. Compiling it changes the program, as it makes subs and runs `use` lines. So without `-c` this is done in a child process,
    which gives the answer, and the program itself goes on as if nothing had been read. If the name is not known, or a hook in `@INC` may
-   answer, the check stops.
+   answer, the check stops. perl compiles the file in the package of the code that reads it, so the check does too; if two packages
+   may read it and it uses that package, the check stops.
 4. **A glob is a set of names.** `*x = \$y` leads the name `$x` to the cell of `$y`, as an alias does now. The sub of a
    glob is one more name of that kind, but only for globs that something assigns to. A method of that name may be each sub that was ever
    assigned to it. An lvalue sub gives the cells and not their values.

@@ -42,7 +42,7 @@ One new rule will not make one of them readable.
 | 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
 | 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
 | 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
-| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,348 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,371 |
 
 The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
 The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,678 lines in `t/`, and the random programs are 704 in `xt/random.t`.
+The tests are 3,716 lines in `t/`, and the random programs are 704 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -163,6 +163,7 @@ What the goal left out: `tie`, overloading, string `eval`, formats, threads, cod
 - names made of a counter or a range (`"n$i"`), or by `ucfirst` or `s/.*:://r` on `$AUTOLOAD`;
 - `local (*a, *b) = ...`, `(*x) = ...`, `local ${"x"}`, `Exporter->import` when the program runs, and a `sort` whose sub is replaced;
 - a list in an assignment that an lvalue sub gives, `undef &x`, and a method that is only declared;
+- a file without a `package` line of its own that code in two packages reads;
 - a class that gets, when the program runs, a parent that overloads;
 - a file that uses, in a `BEGIN` block, what the program may have changed before; a file that the program itself writes;
 - more than 20,000 pieces of data at the start, more than 512 MB, or too much work.

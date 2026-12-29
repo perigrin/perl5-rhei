@@ -306,6 +306,8 @@ struct file {
     int want;                       /* the context of a `do`, which perl compiles it for, or 0 for a require */
     enum { WANTED, IS_READ, IS_USED, IS_LOST } how;     /* IS_USED: a file before it uses it. IS_LOST: perl does not find it, or it does not compile */
     sub_t *sub;
+    HV *package;                    /* that of the code that reads it. perl compiles it there */
+    bool in_package;                /* it has code there or puts names there, so it is not the same for another package */
     const struct node *before, *after;      /* what perl had in its memory before it was compiled, and after it */
     AV *paths;                      /* @INC when it was compiled */
     HV *touched;                    /* what its BEGIN blocks and what they call used: a sigil and the address of the glob, or 'f' and that of a sub */
@@ -1162,6 +1164,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             : (isWARN_on(cCOPo->cop_warnings, WARN_UNINITIALIZED) ? NONE : UNDEFS) | (isWARN_on(cCOPo->cop_warnings, WARN_NUMERIC) ? NONE : TEXTS);
         if (label) to->label = copy_text(aTHX_ r, label, strlen(label));
         r->stash = CopSTASH(cCOPo);
+        if (r->compiling && r->stash == r->compiling->package) r->compiling->in_package = TRUE;
         break;
     }
     case OP_MULTIPARAM: {
@@ -6746,7 +6749,7 @@ given_by(pTHX_ rhei *r, const frame *f, int want)
     return one_value(aTHX_ r, f->scalar);
 }
 
-static file *file_of(pTHX_ rhei *r, SV *name, int want, bool is_new);
+static file *file_of(pTHX_ rhei *r, SV *name, int want, HV *new_in);
 static items read_file(pTHX_ rhei *r, state *s, op_t *o, op_t *k);
 static items run_file(pTHX_ rhei *r, state *s, op_t *o, file *f, int want);
 
@@ -10960,7 +10963,7 @@ read_one(pTHX_ rhei *r, state *s, op_t *o, SV *name)
 {
     const bool is_do = o->type == OP_DOFILE;
     const int want = is_do ? want_of(r, o) : 0;
-    file *f = file_of(aTHX_ r, name, want == G_VOID ? G_SCALAR : want, FALSE);
+    file *f = file_of(aTHX_ r, name, want == G_VOID ? G_SCALAR : want, NULL);
     atom flag;
     type_t was;
     int i;
@@ -10979,6 +10982,7 @@ read_one(pTHX_ rhei *r, state *s, op_t *o, SV *name)
         give_up(aTHX_ r, "a file that is read when the program runs, which @INC may change");
         return NOTHING;
     }
+    if (f->in_package && o->stash != f->package) { give_up(aTHX_ r, "%s, which uses the package that reads it", SvPV_nolen(name)); return NOTHING; }
     if (r->changes_dir) for (i = 0; i <= (int)av_count(f->paths); i++) {
         const char *path = i ? SvPV_nolen(*av_fetch(f->paths, i - 1, 1)) : SvPV_nolen(name);
         if (i ? *path != '/' && *SvPV_nolen(name) != '/' : *path == '.') { give_up(aTHX_ r, "%s, which depends on the directory", SvPV_nolen(name)); return NOTHING; }
@@ -11313,15 +11317,16 @@ reach_destroy(pTHX_ rhei *r, HV *stash)
     }
 }
 
-/* The file of that name, or NULL if the program had it when it started. is_new: it is wanted if nobody knew it. */
+/* The file of that name, or NULL if the program had it when it started. new_in: it is wanted for that package if nobody knew it. */
 static file *
-file_of(pTHX_ rhei *r, SV *name, int want, bool is_new)
+file_of(pTHX_ rhei *r, SV *name, int want, HV *new_in)
 {
     file *f;
     if (!want && (hv_exists_ent(r->had, name, 0) || looks_like_number(name) || strEQ(SvPV_nolen(name), "Carp.pm"))) return NULL;
     for (f = r->files; f; f = f->next) if (f->want == want && sv_eq(f->name, name)) return f;
-    if (!is_new) return NULL;
+    if (!new_in) return NULL;
     f = TAKE(&r->memory, 1, file);
+    f->package = new_in;
     f->name = keep_text(aTHX_ r, newSVsv(name));
     f->want = want;
     f->asked = r->file;
@@ -11362,7 +11367,7 @@ reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
         r->line = o->line;
         r->file = o->file;
         if (o->first && o->first->type == OP_CONST && r->sets[o->first->constant.set].n == 1 && (o->type == OP_REQUIRE || want))
-            (void)file_of(aTHX_ r, r->atoms[r->sets[o->first->constant.set].at[0]].text, want == G_VOID ? G_SCALAR : want, TRUE);
+            (void)file_of(aTHX_ r, r->atoms[r->sets[o->first->constant.set].at[0]].text, want == G_VOID ? G_SCALAR : want, o->stash ? o->stash : PL_defstash);
         else r->asks = TRUE;
     }
     if (o->data) reach(aTHX_ r, SvRV(o->data));
@@ -11842,6 +11847,21 @@ run_and_note(pTHX)
     return 0;
 }
 
+/* How many names a package has, without the packages in it. */
+static U32
+count_names(pTHX_ HV *stash)
+{
+    U32 n = 0;
+    HE *e;
+    hv_iterinit(stash);
+    while ((e = hv_iternext(stash))) {
+        STRLEN len;
+        const char *key = HePV(e, len);
+        if (isIDFIRST(*key) && !strnEQ(key, "_<", 2) && strNE(key, "BEGIN") && (len < 2 || strNE(key + len - 2, "::"))) n++;
+    }
+    return n;
+}
+
 /* perl compiles the file and all that it uses, and does not run it. */
 static void
 compile(pTHX_ rhei *r, file *f)
@@ -11850,12 +11870,14 @@ compile(pTHX_ rhei *r, file *f)
     dJMPENV;
     int ret;
     U32 i;
-    SV *code = newSVpvf("%s q%c%" SVf "%c", f->want ? "do" : "require", 0, SVfARG(f->name), 0);
+    U32 names;
+    SV *code = newSVpvf("package %" HEKf "; %s q%c%" SVf "%c", HEKfARG(HvNAME_HEK(f->package)), f->want ? "do" : "require", 0, SVfARG(f->name), 0);
     CV *const ignore = get_cv("Devel::Rhei::_ignore", 0);
     AV *const paths = GvAVn(PL_incgv);
     for (i = 0; i < av_count(paths); i++) if (SvROK(*av_fetch(paths, i, 1))) { give_up(aTHX_ r, "a file that a hook in @INC may give"); return; }
     for (i = 0; i < r->ndata; i++) SvREFCNT_inc_simple_void_NN(r->data[i]);     /* the address of each must stay its own */
     r->compiled = NULL;
+    names = count_names(aTHX_ f->package);
     JMPENV_PUSH(ret);
     if (!ret) {
         ENTER;
@@ -11900,6 +11922,7 @@ compile(pTHX_ rhei *r, file *f)
     }
     SvREFCNT_dec(code);
     if (r->gave_up || f->how == IS_LOST) return;
+    if (count_names(aTHX_ f->package) != names) f->in_package = TRUE;
     f->sub = r->compiled;
     if (!f->sub) { give_up(aTHX_ r, "%s, which perl did not compile", SvPV_nolen(f->name)); return; }
     f->sub->is_once = !f->want;
@@ -13124,7 +13147,7 @@ can_read(pTHX_ rhei *r, int *status)
             if (!r->opened) r->opened = newAV();
             av_push(r->opened, SvREFCNT_inc((SV *)gv_fetchpvn_flags(at + 1, strlen(at + 1), GV_ADDMULTI | (is_utf8_string((const U8 *)at + 1, 0) ? SVf_UTF8 : 0), SVt_PV)));
         }
-        else (void)file_of(aTHX_ r, newSVpvn_flags(at + 1, strlen(at + 1), SVs_TEMP), at[0] == 'r' ? 0 : at[0] == 'l' ? G_LIST : G_SCALAR, TRUE);
+        else (void)file_of(aTHX_ r, newSVpvn_flags(at + 1, strlen(at + 1), SVs_TEMP), at[0] == 'r' ? 0 : at[0] == 'l' ? G_LIST : G_SCALAR, PL_defstash);      /* shortcut: a name made at run time is read in main. Send the package too once a program needs it */
         gather(aTHX_ r);
     }
 #endif

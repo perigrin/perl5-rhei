@@ -223,7 +223,8 @@ directory may have changed by then.
 =item *
 
 A file that is read when the program runs, if its C<BEGIN> blocks or C<use> lines use what the program may have changed before,
-or use another file that the program reads when it runs, or set a handler.
+or use another file that the program reads when it runs, or set a handler. Also a file that code in two packages reads, if it
+has code before its own C<package> line, or none: perl compiles it in the package of the code that reads it first.
 
 =item *
 

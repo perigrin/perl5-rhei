@@ -131,6 +131,44 @@ is_types <<~'P', { 4 => 'Str' }, 'a file that is used by another one that was re
     PROBE($A::Base::count);
     P
 
+file 'A/bare.pl', <<~'F';
+    use v5.44; our $x = 5; our @list = ( our $seen );
+    sub bare { return [] }
+    F
+is_types <<~'P', { 3 => 'True', 5 => 'Undef, Int', 7 => 'Str' }, 'a file has the package of the code that reads it';
+    our $x = 'a'; our $seen = 1; package Other { our $seen = {}; sub in { no strict 'refs';
+        PROBE(scalar require 'A/bare.pl');
+    } } Other::in();
+    PROBE($main::list[0], $Other::x);
+    package main;
+    PROBE($x);
+    P
+is_types <<~'P', { 4 => 'HashRef | Undef, ArrayRef' }, 'and a do FILE';
+    package Other; our $seen = {};
+    do 'A/bare.pl';
+    main::PROBE($Other::list[0], Other::bare());
+    P
+gives_up <<~'P', 'A/bare.pl, which uses the package that reads it at FILE line 3', 'a file that two packages may read';
+    package Other { sub in { require 'A/bare.pl' } }
+    @ARGV ? Other::in() : require 'A/bare.pl';
+    P
+file 'A/late.pm', <<~'F';
+    use strict; use warnings; package A::late; our $x = 5;
+    1;
+    F
+is_types <<~'P', { 4 => 'Int' }, 'a file with a package of its own';
+    package Other { sub in { require A::late } }
+    @ARGV ? Other::in() : require A::late;
+    PROBE($A::late::x);
+    P
+file 'A/imports.pm', <<~'F';
+    use Scalar::Util 'blessed'; package A::imports; our $x = 5;
+    1;
+    F
+gives_up <<~'P', 'A/imports.pm, which uses the package that reads it at FILE line 3', 'a file that imports before its package';
+    package Other { sub in { require A::imports } }
+    @ARGV ? Other::in() : require A::imports;
+    P
 gives_up 'my $f = shift; require $f;', 'a file that is read when the program runs at FILE line 2', 'a name that is not known';
 gives_up "unshift \@INC, 'x';\nrequire A::One;", 'a file that is read when the program runs, which @INC may change at FILE line 3', '@INC changes';
 is_types <<~'P', { 3 => 'Int' }, 'a dot leaves @INC, which has none';
