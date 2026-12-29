@@ -6784,7 +6784,7 @@ with_handle(pTHX_ rhei *r, state *s, op_t *o, const char *kinds, bool is_made)
         const list_t *l = read_list(aTHX_ r, s, *is);
         const type_t t = of_list(aTHX_ r, s, l) | MAYBE_NONE(l);
         if (o->type == OP_OPEN && ++n == 2 && !only_reads && t & (WILD | KNOWN)) { give_up(aTHX_ r, "open on a reference"); return FALSE; }     /* what is written goes to a variable */
-        if (*kinds == 'w') { if (is->last) write_item(aTHX_ r, s, is->last, with_type(aTHX_ r, scalar_of(aTHX_ r, s, *is), STR)); }         /* (or it was not read) */
+        if (*kinds == 'w') { if (is->last) write_item(aTHX_ r, s, is->last, with_type(aTHX_ r, limit(aTHX_ r, scalar_of(aTHX_ r, s, *is), ~(type_t)UNDEFS), STR)); }        /* (or it was not read, but undef is "" then) */
         else if (*kinds && !(o->type == OP_OPEN && k->type == OP_UNDEF && !k->first)) takes(k, o, t, *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);        /* (undef: a file without a name) */
         if (*kinds == 'n') converted(aTHX_ r, s, *is);
         if (*kinds && kinds[1] != '*') kinds++;
