@@ -119,8 +119,8 @@ is_types <<~'P', { 3 => 'Str', 4 => 'Str, Int' }, 'AUTOLOAD gets the calls that 
     my $d = Dog->new; PROBE($d->foo, $d->real);
     P
 is_types 'package Dog { our $AUTOLOAD; sub AUTOLOAD { return [] } } PROBE(Dog::foo(1));', { 2 => 'ArrayRef' }, 'also those of a sub';
-gives_up 'package Dog { sub DESTROY { $x::y = 1 } } my $d = bless {}, "Dog";', 'a sub named DESTROY, which perl calls by itself at FILE line 2', 'DESTROY that does something';
-gives_up 'package Dog { sub AUTOLOAD { return } } my $d = bless {}, "Dog";', 'an object of Dog, whose AUTOLOAD perl calls to destroy it at FILE line 2', 'AUTOLOAD without DESTROY';
+finds 'package Dog { sub DESTROY { $x::y = 1 } } my $d = bless {}, "Dog";', '', 'DESTROY that does something';
+finds 'package Dog { sub AUTOLOAD { return } } my $d = bless {}, "Dog";', '', 'AUTOLOAD without DESTROY';
 
 # ---- class
 

@@ -117,9 +117,6 @@ is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1],
 {
     my %module = (
         'a tied variable'  => [ 'package M; sub TIESCALAR { bless [] } sub FETCH { $main::g = "s" } tie $main::t, "M"; 1', '\$t, which is tied' ],
-        'a warn handler'   => [ '$SIG{__WARN__} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
-        'a signal handler' => [ '$SIG{USR1} = sub { $main::g = "s" }; 1', 'a handler in %SIG' ],
-        'an INIT block'    => [ 'INIT { $main::g = "s" } 1', 'an INIT block' ],
     );
     my $lib = "$Run::dir/lib";
     mkdir $lib or die $!;
@@ -130,6 +127,13 @@ is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1],
         close $fh or die $!;
         my ( undef, $err, $status ) = run_perl( 'use v5.44; use M; our ($g, $t); $g = 1; my $x = $t; $x = $g + 1;', "-I$lib", '-c', '-MDevel::Rhei' );
         like $err, qr/^FILE types not checked: $why at FILE line 1\.$/, "$name that a module leaves behind";
+    }
+    for my $code ( '$SIG{__WARN__} = sub { $main::g = "s" }; 1', '$SIG{USR1} = sub { $main::g = "s" }; 1', 'INIT { $main::h = "s" } 1' ) {
+        open my $late, '>', "$lib/M.pm" or die $!;
+        print $late $code;
+        close $late or die $!;
+        is( ( run_perl( 'use v5.44; use M; our ($g, $h); $g = 1; PROBE($g . "", $g, $h);', "-I$lib", '-c', '-MDevel::Rhei=PROBE' ) )[1],
+            $code =~ /INIT/ ? "PROBE(Str, Int, Str) at FILE line 1.\nFILE types OK\nFILE syntax OK\n" : "PROBE(Str, Str, Undef) at FILE line 1.\nFILE types OK\nFILE syntax OK\n", "what a module leaves behind: $code" );
     }
     open my $fh, '>', "$lib/M.pm" or die $!;
     print $fh 'package main; our $t; *g = \$t; 1';

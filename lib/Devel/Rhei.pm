@@ -187,8 +187,8 @@ The answer is C<types not checked> if the program, or a sub of a module that it 
 
 =item *
 
-String C<eval>, C<tie>, overloaded operators, formats, threads, C<goto LABEL>, code in a pattern, a handler in C<%SIG>, a
-C<DESTROY> that does something, and names that are made at run time (C<*{$name}>, C<< $class->can($name) >> with a
+String C<eval>, C<tie>, overloaded operators, formats, threads, C<goto LABEL>, code in a pattern,
+a handler in C<%SIG> whose name is not known, and names that are made at run time (C<*{$name}>, C<< $class->can($name) >> with a
 name that is not known, symbolic references).
 
 =item *
@@ -203,7 +203,7 @@ L<Data::Dumper>, L<MIME::Base64> and C<Digest::*>.
 
 =item *
 
-An C<INIT> or C<CHECK> block, C<exit> together with C<defer>, or a print to a handle that nothing opens.
+C<exit> together with C<defer>, or a print to a handle that nothing opens.
 
 =item *
 
@@ -214,6 +214,11 @@ More data than it can hold: modules that load large tables, or a program that wo
 Other limits:
 
 =over
+
+=item *
+
+A signal may come, and an object may go, at any time. So what a handler in C<%SIG> or a C<DESTROY> writes may be there from the start of the
+program to its end, also where the program has just written something else.
 
 =item *
 

@@ -45,7 +45,7 @@ is_types 'my $x = 1; my $y = "$x"; my $z = -$x; PROBE($y);', { 2 => 'Str' }, 'qu
 # An op without a rule may write, jump or make an alias, so there are no types at all.
 gives_up "my \$x = 1; PROBE(\$x);\nmy \$r = setpgrp 0, \$x;", 'no rule for setpgrp at FILE line 3', 'an op without a rule';
 is_types "my \$x = 1;\nBEGIN { \$x = [] }\nPROBE(\$x);", { 4 => 'Int' }, 'a BEGIN block that is no use line';
-gives_up "my \$x = 1;\nINIT { \$x = [] }\nPROBE(\$x);", 'an INIT block at FILE line 3', 'an INIT block';
+is_types "my \$x = 1;\nINIT { \$x = [] }\nPROBE(\$x);", { 4 => 'Int' }, 'an INIT block';
 gives_up "PROBE(1);\nsub f { goto G }", 'no rule for goto at FILE line 3', 'a sub that nothing calls';
 is_types 'state $x = 1; PROBE($x);', { 2 => 'Int' }, 'a state variable';
 is_types "use constant LIST => [];\nmy \$x = LIST; PROBE(\$x);", { 3 => 'ArrayRef' }, 'a constant that is a reference';

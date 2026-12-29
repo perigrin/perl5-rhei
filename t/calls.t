@@ -18,7 +18,7 @@ is_types 'sub f { my $y; sub g { $y = "s" } PROBE($y) } g(); f();', { 2 => 'Str 
 is_types 'my $x = 1; PROBE($x, $x = "s");', { 2 => 'Str, Str' }, 'an argument is the variable, read when the call begins';
 is_types "sub f { return ('a', 1) }\nPROBE(f());\nPROBE(\@ARGV);", { 3 => 'Str', 4 => 'Str' }, 'an argument that is a list has the types of all its items';
 is_types 'use integer; my $x = 9**9**9; my $y = -$x; PROBE($y);', { 2 => 'Int' }, 'a minus gives a whole number under use integer';
-gives_up 'sub f { 1 } INIT { main->f }', 'an INIT block at FILE line 2', 'a block that runs after the answer';
+finds 'sub f { 1 } INIT { main->f }', '', 'a block that runs after the answer';
 is_types 'my $x; sub f { $x = "s" } BEGIN { main->f } PROBE($x);', { 2 => 'Str' }, 'a BEGIN block that calls the program';
 is_types 'my $x; sub Foo::import { $x = "s" } BEGIN { Foo->import } PROBE($x);', { 2 => 'Str' }, 'a sub that a use line may call';
 gives_up 'use English; $_ = 1; $English::ARG = "s"; PROBE($_);', '\$English::ARG, which has another name too at FILE line 2', 'one variable with two names';

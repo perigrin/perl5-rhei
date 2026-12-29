@@ -5,7 +5,7 @@ use FindBin '$Bin';
 use lib "$Bin/lib";
 use Run;
 
-is_types <<~'P', { 4 => 'Undef', 5 => 'GlobRef', 6 => 'Str', 7 => 'Str', 8 => 'Str | Undef', 9 => 'Str', 12 => 'Str | Undef', 14 => 'Str' }, 'files';
+is_types <<~'P', { 4 => 'Undef', 5 => 'GlobRef', 6 => 'Str', 7 => 'Str', 8 => 'Str | Undef', 9 => 'Str', 12 => 'Str', 14 => 'Str' }, 'files';
     use feature 'bareword_filehandles';
     my ($fh, $x);
     PROBE($fh);
@@ -282,7 +282,7 @@ is_types <<~'P', { 4 => 'False | Str' }, 'chop of a boolean';
     chop $f;
     PROBE($f);
     P
-gives_up <<~'P', q(an object of Gd, whose DESTROY perl calls by itself at .*), 'DESTROY in a module, and @ISA in the program';
+is_types <<~'P', { 6 => 'ArrayRef | Int' }, 'DESTROY in a module, and @ISA in the program';
     BEGIN { eval 'package Gd; sub new { bless {}, shift } sub DESTROY { $main::k = [] } 1' or die }
     package Cl { our @ISA; }
     our $k = 1;

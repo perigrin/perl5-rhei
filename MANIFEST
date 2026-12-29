@@ -6,6 +6,7 @@ MANIFEST.SKIP
 README.md
 Rhei.xs
 t/arguments.t
+t/called.t
 t/calls.t
 t/check.t
 t/control.t
@@ -16,6 +17,7 @@ t/functions.t
 t/hook.t
 t/lib/Mod/Data.pm
 t/lib/Mod/Export.pm
+t/lib/Mod/Late.pm
 t/lib/Real.pm
 t/lib/Run.pm
 t/modules.t

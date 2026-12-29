@@ -13,6 +13,8 @@ our @ARRAYS = qw(@l1 @k1);    # a `my` and an `our`, as the hashes are
 our @HASHES = qw(%m1 %n1);
 our ( $depth, $in_loop, $in_sub, $in_defer );
 our $main = '';             # the package of f1, f2 and f3, if it is not this one
+our $signals = 0;
+our $calls_by_perl;            # the program has code that perl calls
 our $nest = 0;               # how many expressions this one is in
 
 sub pick (@from) { return $from[ rand @from ] }
@@ -109,6 +111,12 @@ sub object_statement () {
 }
 
 # The packages and classes, each with some methods
+sub destroyer ($word) {
+    return '' if !$calls_by_perl || rand() < .4;
+    local $main = 'main::';
+    return "$word DESTROY " . called_block( $word eq 'sub' ? 'my $self = shift;' : '', '$self', $word eq 'sub' ? () : '$y' ) . "\n";
+}
+
 sub method ( $word, $name, @more ) {
     local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 1, 0, 0, 1 );
     my ( $signature, $start, @names ) = parameters();
@@ -122,10 +130,10 @@ sub method ( $word, $name, @more ) {
 sub classes () {
     local $main = 'main::';
     my $super = pick( '$self->SUPER::m1(1)', '$self->SUPER::m1(@_)', 'eval { $self->SUPER::m2 }' );
-    my $code  = 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]', 'scalar(@_)' ) . '}, ref($c) || $c }' . "\n" . method( 'sub', 'm1' ) . method( 'sub', 'm2' ) . "}\n";
+    my $code  = 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]', 'scalar(@_)' ) . '}, ref($c) || $c }' . "\n" . method( 'sub', 'm1' ) . method( 'sub', 'm2' ) . destroyer('sub') . "}\n";
     $code .= "package C2 { our \@ISA; BEGIN { }\n" . pick( method( 'sub', 'm1' ), "sub m1 { my \$self = shift; return $super }\n", '' ) . "}\n" =~ s/ BEGIN \{ \}//r;
     $code =~ s/ BEGIN \{ \}//;
-    $code .= "package C3 { " . method( 'sub', 'm3' ) . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' ) . "}\n";
+    $code .= "package C3 { " . method( 'sub', 'm3' ) . ( $calls_by_perl ? 'our $AUTOLOAD; sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' : '' ) x ( rand() < .2 ) . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' ) . "}\n";
     my $param = 'field $x :param ' . pick( '', ':reader ' ) . pick( '= ', '//= ', '||= ' ) . constant() . '; ';
     my $has_x = $param =~ /reader/;
     local $depth = 1;
@@ -135,7 +143,7 @@ sub classes () {
     $code .= ( $has_x ? '' : 'method x { return $x } ' ) . 'method get { return $y } method all { return @fl } method size { return scalar(%fh) } method set ($v = undef, @) { $y = $v; push @fl, $v if @fl < 9; return $self }' . "\n";
     {
         local @ARRAYS = ( @ARRAYS, '@fl' );
-        $code .= method( 'method', 'm1', @fields ) . method( 'method', 'm2', @fields );
+        $code .= method( 'method', 'm1', @fields ) . method( 'method', 'm2', @fields ) . destroyer('method');
     }
     $code .= "}\nclass Kid :isa(Pt) { field \$z = " . expr(1) . "; method m3 { return \$z } " . pick( '', method( 'method', 'm1', '$z' ), 'method x { return $self->SUPER::x }' ) . "}\n";
     return $code;
@@ -369,6 +377,8 @@ sub statement () {
     return pattern_statement() if rand() < ( $depth > 3 ? 0 : .2 );
     my $way = int rand( $depth > 3 ? 8 : 25 );
     my $guard = sub { 'last if $turns++ > 60;' };
+    return handler_statement() if $calls_by_perl && $depth < 3 && rand() < .08;
+    return 'kill ' . pick(qw(USR1 USR2)) . " => \$\$;\n" if $calls_by_perl && $signals && rand() < .2;
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
     return expr() . ";\n" if $way == 3;
     return '(' . join( ', ', pick(@VARS), pick( 'undef', @VARS ), pick(@VARS) ) . ') = (' . list() . ");\n" if $way == 4;
@@ -402,13 +412,37 @@ sub statement () {
     return pick( '', pick(@VARS) . ' = ', '(' . join( ', ', pick(@VARS), 'undef', pick(@VARS) ) . ') = ' ) . call_to( $main . 'f' . pick( 1, 2, 3 ) ) . ";\n";
 }
 
+# Code that perl calls: some of the handlers and blocks. A signal comes where the program asks for one.
+sub called_block ( $start, @names ) {
+    local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 1, 0, 0, 1 );
+    local @VARS = ( @VARS, @names );
+    return "{ return if \$comes++ > 20; $start\n" . join( '', map { statement() } 1 .. pick( 1, 2 ) ) . '}';
+}
+
+sub handler_statement () {
+    my $way = int rand 7;
+    $signals = 1 if $way < 5;
+    return 'local ' x ( rand() < .3 ) . '$SIG{' . pick(qw(USR1 USR2)) . '} = ' . pick( 'sub ' . called_block( 'my ($s1) = @_;', '$s1' ), "\\&${main}f1", qq("${main}f2"), "'IGNORE'" ) . ";\n" if $way < 5;
+    return '$SIG{__DIE__} = sub ' . called_block( 'my ($s1) = @_;', '$s1' ) . ";\n" if $way == 5;
+    return '$SIG{__WARN__} = sub { warn $_[0]; ' . called_block( 'my ($s1) = @_;', '$s1' ) =~ s/^\{//r . ";\n";
+}
+
+sub phase_block () {
+    local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 0, 0, 0, 1 );
+    return pick(qw(INIT INIT CHECK UNITCHECK)) . ' { ' . statement() . "}\n";
+}
+
 my $uses = 'use Scalar::Util qw(weaken dualvar looks_like_number); use Carp; use List::Util qw(sum sum0 product max min maxstr minstr first any none notall reduce reductions uniq shuffle pairs pairkeys pairvalues head tail sample);';
 
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
-    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nuse feature 'try'; BEGIN { unshift \@INC, 't/lib' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
+    $calls_by_perl = rand() < .5;
+    $signals       = 0;
+    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nuse feature 'try'; BEGIN { unshift \@INC, 't/lib' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
     $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$re = qr{(\\w)}; my \$o; our \$p; my \$q;};
     $code .= classes() =~ s/^((?:package|class) [^{]*\{)/$1 $uses/gmr;
+    $code .= handler_statement() . phase_block() if $calls_by_perl;
+    $code .= '$SIG{USR1} = sub {}; $SIG{USR2} = sub {};' . "\n" if $calls_by_perl;
     $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
     $code .= statement() for 1 .. pick( 1 .. 4 );
     for my $n ( 1 .. 3 ) {

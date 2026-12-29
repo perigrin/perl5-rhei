@@ -179,4 +179,15 @@ causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is
 
 finds "open my \$f, '<', 'x';\nread \$f, my \$b, 10;\nprint 1 if \$b =~ /a/;", '', 'read makes a string of its variable, also where it fails';
 
+# ---- what a review found: calls that share a state, and variables that keep what the last call left
+
+my $often = 'set(); ' x 41;
+is_types "our \$g; my \$z; \$g = \\\$z; sub set { \$\$g = undef; return } $often\nsub f { my \$y = 5; return 1 if defined wantarray; \$g = \\\$y; my \$r = f(); set();\nPROBE(\$y); return }\nf();",
+    { 4 => 'Int | Undef' }, 'a variable of a call further out, by a reference that got older';
+finds "our \$g; my \$z; \$g = \\\$z; sub set { \$\$g = 5; return } $often\nsub f { my \$y; return 1 if defined wantarray; \$g = \\\$y; my \$r = f(); set();\nprint \"a\$y\"; return }\nf();",
+    q{possible: Use of uninitialized value $y in concatenation (.) or string at FILE line 4.}, 'and that is not certain';
+finds "sub h { my \$x if \$_[0];\nprint \"a\$x\";\n\$x = 1; return }", q{possible: Use of uninitialized value $x in concatenation (.) or string at FILE line 3.}, 'a my that may not run';
+finds "sub h { \$_[0] and my \$x = 1;\nprint \"a\$x\";\n\$x = 5; return }", q{possible: Use of uninitialized value $x in concatenation (.) or string at FILE line 3.}, 'and one with a value';
+finds 'sub mk { my $h = {}; bless $h, "P"; return $h } sub P::noop { return } ' . 'mk()->noop; ' x 41 . 'my $o = mk(); my $p = mk(); $o->noop;', '', 'two objects of a constructor that is called often';
+
 done_testing;
