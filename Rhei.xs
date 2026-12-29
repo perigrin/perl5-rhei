@@ -12703,16 +12703,17 @@ mark_reads(rhei *r, op_t *o, sub_t *sub, bool moves)
 typedef enum { ON, THERE, ENDS } reach_t;
 
 static bool
-is_harmless(const op_t *o)
+is_harmless(const rhei *r, const op_t *o)
 {
     const op_t *k;
     if (o->taker && o->has & o->bad) return FALSE;
     switch (o->type) {
     case OP_SASSIGN:
-        if (!o->first || !o->first->sibling || o->first->sibling->type != OP_PADSV) return FALSE;       /* an element may be read-only */
+        k = o->first ? o->first->sibling : NULL;
+        if (!k || !(k->type == OP_PADSV || (k->type == OP_RV2SV && k->var >= 0 && strNE(r->vars[k->var].name, "$_")))) return FALSE;     /* an element may be read-only, or $_ in a foreach */
         break;
     case OP_AELEM: case OP_RV2AV: case OP_RV2HV: case OP_RV2SV: case OP_HELEM:
-        if (o->flags & OPf_MOD) return FALSE;
+        if (o->flags & OPf_MOD && o->var < 0) return FALSE;
         break;
     case OP_AASSIGN: case OP_NULL: case OP_LINESEQ: case OP_SCOPE: case OP_LEAVE: case OP_ENTER: case OP_NEXTSTATE: case OP_DBSTATE: case OP_PUSHMARK: case OP_CONST: case OP_PADSV: case OP_PADAV: case OP_PADHV:
     case OP_LIST: case OP_GV: case OP_SHIFT: case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY: case OP_CONCAT: case OP_MULTICONCAT: case OP_STRINGIFY: case OP_EQ: case OP_NE: case OP_LT:
@@ -12722,20 +12723,20 @@ is_harmless(const op_t *o)
     default:
         return FALSE;
     }
-    for (k = o->first; k; k = k->sibling) if (!is_harmless(k)) return FALSE;
+    for (k = o->first; k; k = k->sibling) if (!is_harmless(r, k)) return FALSE;
     return TRUE;
 }
 
 static reach_t
-comes_to(const op_t *o, const op_t *to)
+comes_to(const rhei *r, const op_t *o, const op_t *to)
 {
     const op_t *k = o->first;
     switch (o->type) {
     case OP_AND: case OP_OR: case OP_DOR: case OP_COND_EXPR: case OP_ANDASSIGN: case OP_ORASSIGN: case OP_DORASSIGN: {
-        const reach_t first = k ? comes_to(k, to) : ON;
+        const reach_t first = k ? comes_to(r, k, to) : ON;
         if (first != ON) return first;
         if (o == to) return THERE;
-        for (k = k ? k->sibling : NULL; k; k = k->sibling) if (!is_harmless(k)) return ENDS;
+        for (k = k ? k->sibling : NULL; k; k = k->sibling) if (!is_harmless(r, k)) return ENDS;
         return ON;
     }
     case OP_LEAVELOOP: case OP_LEAVETRY: case OP_LEAVETRYCATCH: case OP_PUSHDEFER: case OP_GREPSTART: case OP_MAPSTART: case OP_ANYSTART: case OP_SORT: case OP_SUBST: case OP_SUBSTCONT: case OP_ONCE:
@@ -12745,7 +12746,7 @@ comes_to(const op_t *o, const op_t *to)
         break;
     }
     for (; k; k = k->sibling) {
-        const reach_t in = comes_to(k, to);
+        const reach_t in = comes_to(r, k, to);
         if (in != ON) return in;
         if (k->taker && k->taker != to && k->has & k->bad) return ENDS;         /* it may die, also of a warning */
     }
@@ -12756,7 +12757,7 @@ comes_to(const op_t *o, const op_t *to)
         op_t alone = *o;
         if (o->type != OP_SASSIGN) alone.first = NULL;
         alone.taker = NULL;
-        return is_harmless(&alone) ? ON : ENDS;
+        return is_harmless(r, &alone) ? ON : ENDS;
     }
 }
 
@@ -12806,7 +12807,7 @@ blame(pTHX_ rhei *r, const op_t *by, type_t why, const op_t *k, const op_t *to, 
     if (call->turn == r->turn) return call->is_said;    /* another way leads to it too */
     call->turn = r->turn;
     call->is_said = TRUE;
-    is_certain = is_certain && call->ncallees == 1 && fits(call, sub) && comes_to(sub->tree, to) == THERE;
+    is_certain = is_certain && call->ncallees == 1 && fits(call, sub) && comes_to(r, sub->tree, to) == THERE;
     if (arg->param_of) for (up = arg->reads; up; up = up->next) if (up->has & why) {
         const bool all = why == STR || !(up->has & ~(by->bad & why));
         if (!blame(aTHX_ r, by, why, arg, call, up, is_certain && all)) call->is_said = FALSE;

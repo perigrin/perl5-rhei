@@ -66,6 +66,8 @@ finds "sub f (\$n) {\nreturn \$n + 1 +\n\$n * 2 }\nf(undef);", 'certain: argumen
 like( said($_), qr/^possible: argument 1 of f/, "not certain: $_" ) for 'sub f ($n) { return $n + 1 } f(undef, @ARGV ? () : 1);', 'sub f ($n, $m) { return $n + 1 } f(undef, @ARGV);', 'sub f ($n, %h) { return $n + 1 } f(undef, 1, @ARGV);', 'sub f ($n, $m = @ARGV ? 1 : die("x")) { return $n + 1 } f(undef);';
 like( said($_), qr/^possible: argument 2 of f/m, "not certain: $_" ) for 'sub f ($h, $n) { my $z = $h->{a}; return $n + 1 } f(@ARGV ? {} : 1, undef);';
 
+like( said($_), qr/^certain: argument 1 of f/, "certain: $_" ) for 'our $z = "b"; sub f ($n) { $z = "$z a"; $z = 1; return $n + 1 } f(undef);', 'sub f ($n) { my %h = (a => 1); my $x = $h{a} . "b"; if ($x) { $x = 2 } return $n + 1 } f(undef);';
+
 # What cannot be said at a call is said in the sub.
 finds "use Mod::Calls; sub f (\$n) {\nreturn \$n + 1 } Mod::Calls::go();", 'certain: Use of uninitialized value $n in addition (+) at FILE line 3.', 'a module makes the call';
 finds "sub f (\$n) {\n\$n = undef if !\@ARGV;\nreturn \$n + 1 } f(1); f(undef);", 'possible: Use of uninitialized value $n in addition (+) at FILE line 4.', 'the sub itself makes it wrong';

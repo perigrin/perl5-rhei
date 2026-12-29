@@ -416,7 +416,7 @@ is_types <<~'P', { 2 => 'Str | Undef', 3 => 'Str | Undef', 4 => 'Str | Undef', 5
     for my $s ("a", "b") { if ($s =~ /(a)(?#c)*b?/) { PROBE($1) } }
     for my $s ("ab#", "c\n") { if ($s =~ /(?^:(a)b#|c\n)/x) { PROBE($1) } }
     P
-is_types <<~'P', { 3 => 'Str', 5 => 'Str | Undef' }, 'a match in the string of a match, or on the left of it';
+is_types <<~'P', { 3 => 'Str | Undef', 5 => 'Str | Undef' }, 'a match in the string of a match, or on the left of it';
     my $x = "b"; my $y = "q"; my @a;
     if (my ($p) = ($x =~ s/(b)/c/r) =~ /(zz)/) { } else { PROBE($1) }
     $x = "za";

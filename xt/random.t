@@ -149,7 +149,7 @@ sub classes () {
     my $code  = 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]', 'scalar(@_)' ) . '}, ref($c) || $c }' . "\n" . method( 'sub', 'm1' ) . method( 'sub', 'm2' ) . destroyer('sub') . "}\n";
     $code .= "package C2 { our \@ISA; BEGIN { }\n" . pick( method( 'sub', 'm1' ), "sub m1 { my \$self = shift; return $super }\n", '' ) . "}\n" =~ s/ BEGIN \{ \}//r;
     $code =~ s/ BEGIN \{ \}//;
-    $code .= "package C3 { " . method( 'sub', 'm3' ) . ( $calls_by_perl ? 'our $AUTOLOAD; sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' : '' ) x ( rand() < .2 ) . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' ) . "}\n";
+    $code .= "package C3 { " . method( 'sub', 'm3' ) . ( $calls_by_perl ? 'our $AUTOLOAD; sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' : '' ) x ( rand() < .2 ) . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[0] }' ) . "}\n";
     my $param = 'field $x :param ' . pick( '', ':reader ' ) . pick( '= ', '//= ', '||= ' ) . constant() . '; ';
     my $has_x = $param =~ /reader/;
     local $depth = 1;
@@ -512,8 +512,8 @@ sub file_statement () {
 # see that it ran.
 my $tags = 0;
 sub asks ( $n, @names ) {
-    my $e   = pick( @names, @names, rand() < .1 ? '$_[0]' : () );
-    my $way = int rand 26;
+    my $e   = pick( @names, @names, rand() < .3 ? '$_[0]' : () );
+    my $way = int rand 28;
     my $tag = 'k' . ++$tags;
     my $op  = pick( "$e + 1", "$e * 2", "$e . 'a'", "\"\$ran$e\"", "$e == 1", "$e eq 'a'", "-$e", "int($e)", "uc($e)", "length($e)", "$e < 3", "join('-', $e, 1)", "${e}->{a}", "${e}->[0]", "\$$e" =~ s/\$\$_\[0\]/\${\$_[0]}/r, "scalar(\@{$e})", "${e}->()", "($e)[0]" );
     my $say = "\$ran = \"\$ran $tag\"; \$z1 = $op;\n";
@@ -524,6 +524,7 @@ sub asks ( $n, @names ) {
     return $e . pick( ' //= ', ' ||= ', ' = ', ' &&= ' ) . constant() . ";\n" if $way < 23;
     return "for my \$t (" . pick( '1, 2', '@ARGV', $e ) . ") { " . ( rand() < .3 ? pick( 'last', 'next' ) . pick( ' if $t', ' if @ARGV' ) . ';' : '' ) . asks( $n, @names, '$t' ) . "}\n" if $way == 23;
     return "{ my \$t = \\$e; \$\$t = 1 if \@ARGV; }\n" if $way == 24;
+    return pick( '$_[0] = 1;', '$_ = 1 for @_;', 'unshift @_, 5;', 'shift;', '&main::ask1;', 'my $all = \@_; $all->[0] = 1;', '@_ = (1, 2);', "$e .= 'a';", 'local $_[0] = 1;' ) . "\n" if $way > 25 && $n > 1;
     return $say =~ s/\$z1 = (.*);/\$z1 = \@ARGV && $1;/r;
 }
 
@@ -531,8 +532,8 @@ sub asker ($n) {
     my @names = ( '$e1', '$e2' )[ 0 .. pick( 0, 1 ) ];
     my $head  = pick(
         '(' . join( ', ', $names[0] . pick( '', '', ' = 1', ' //= 1', ' ||= 1' ), map { $_ . pick( ' = 1', ' //= 1', ' ||= 1' ) } @names[ 1 .. $#names ] ) . ', @) {',
-        '{ my (' . join( ', ', @names ) . ') = @_;',
-        '{ ' . join( ' ', map { "my $_ = shift;" } @names )
+        '($e1, $e2 = ($e1 = 1), @) {', '{ my (' . join( ', ', @names ) . ') = @_;', '{ my $e1 = $_[0]; my $e2 = $_[1];',
+        '{ ' . join( ' ', map { "my $_ = shift;" } @names ),
     );
     return "sub ask$n $head\n" . join( '', map { asks( $n, @names ) } 1 .. pick( 1, 2, 3 ) ) . "return " . pick( 1, @names ) . " }\n";
 }
