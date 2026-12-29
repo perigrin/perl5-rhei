@@ -567,9 +567,9 @@ sub program () {
     $small         = rand() < .8;                    # most programs are, as the others take much more time
     $calls_by_perl = rand() < .5;
     $signals       = 0;
-    $files         = rand() < .5;
-    $globs         = rand() < .5;
-    $asks          = rand() < .5;
+    $files         = rand() < .7;
+    $globs         = rand() < .7;
+    $asks          = rand() < .7;
     my $code = $features . "BEGIN { unshift \@INC, 't/lib', '$Run::dir' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
     $code .= qq(our (\$g2, \$name, \$glob); BEGIN { \$name = 'g1'; \$glob = \\*g1 }\nsub lv :lvalue { \$_[0] ? \$l1[0] : \$g1 }\nsub le :lvalue { \$n1{ \$_[0] // 'b' } }\n) if $globs;
     $code .= "our \$ran = '';\n" if $asks;
