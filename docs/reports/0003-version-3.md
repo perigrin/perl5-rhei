@@ -151,7 +151,7 @@ The reviews and random programs also found errors in version 2. All are fixed:
 - a false `isn't numeric` for `"a" | "b"` in code without the feature `bitwise`;
 - a false "certain" for `open` on a reference to a text, and for an `AUTOLOAD` that nothing calls;
 - overloading that comes through an `@ISA` set at run time was not seen, nor that `can` gives undef before a file brings the method;
-- a reference to a variable that has a glob in it was a `ScalarRef`; to perl it is a `GlobRef`, and `*$r = ...` goes to that glob;
+- a reference to a variable that has a glob in it was a `ScalarRef`; to perl it is a `GlobRef`. The random run found this one last;
 - a crash from two parts of one C statement that perl's compiler may run in either order, and a hash key with bytes that were never set.
 
 ## Known limits
