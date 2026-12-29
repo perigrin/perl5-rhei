@@ -106,4 +106,15 @@ finds "sub f { state \$n = shift;\nreturn \$n + 1 } f(undef); f(1);", 'certain: 
 }
 is( ( run_perl( 'my $s = "ab"; if (@ARGV > 9) { $s =~ s/\p{IsFoo}/x/ } sub IsFoo { print "RUNS\n"; return "61\n" }', '-c', '-MDevel::Rhei' ) )[0], '', 'a property that the program makes' );
 
+# Who writes 0 + $x asks for the number.
+finds 'my $s = @ARGV ? undef : "abc"; ' . $_ . ';', '', "$_ is asked for" for '$s + 0', '0 + $s', '$s - 0', '1 * $s', '$s * 1', '$s / 1', 'my $t = "" . $s', 'my $t = $s . ""', 'my $t = !!$s';
+finds "my \$s = \"abc\";\n$_;", "certain: Argument \$s isn't numeric in " . ( /-/ ? 'subtraction (-)' : /\// ? 'division (/)' : 'addition (+)' ) . ' at FILE line 3.', "$_ is not" for '0 - $s', '1 / $s', '$s + 1', '$s += 0';
+finds "my \$s;\nmy \$t = \"\$s\";", 'certain: Use of uninitialized value $s in string at FILE line 3.', 'a text in quotes is not';
+finds "sub f (\$n) { return 0 + \$n } my \$m = f(undef); f([]);\n\$m * 2;", '', 'an argument for it';
+like said(q{use warnings FATAL => 'all'; sub f ($n) { my $z = 0 + "@ARGV"; return $n + 1 } f(undef);}), qr/^possible: argument 1 of f/m, 'and it may still end the sub';
+
+# A pattern that only a number matches.
+finds 'my $s = @ARGV ? "12" : "abc"; if ($s =~ /' . $_ . ') { my $n = $s * 2 }', '', "$_ finds numbers" for '^\d+$/a', '^[0-9]+$/', '\A-?[0-9]{1,3}\z/', '^[-+]?\d+(?:\.\d+)?$/a', '^([0-9]+)$/', '^[0-9]+\.[0-9]+\Z/';
+like said( 'my $s = @ARGV ? "12" : "abc"; if ($s =~ /' . $_ . ') { my $n = $s * 2 }' ), qr/^possible: Argument \$s isn't numeric/m, "$_ finds more" for '^\d+$/', '^[0-9]*$/', '^[0-9]+$/m', '[0-9]+$/', '^[0-9]+/', '^[0-9]+|x$/';
+
 done_testing;

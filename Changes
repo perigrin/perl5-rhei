@@ -9,6 +9,8 @@ Revision history for Devel-Rhei
         - Gives the right type for |, &, ^ and ~ of strings that read as numbers, without the feature 'bitwise'
         - Has rules for |=, <<= and the like
         - Says which argument of which call does not fit what the sub does with it
+        - Says nothing about 0 + $x, 1 * $x and "" . $x, which ask for the conversion
+        - Knows that a text is a number after a pattern such as /^\d+$/a
         - The option -causes prints all that a program has that cannot be read
 
 0.002   not released

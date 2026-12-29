@@ -248,7 +248,7 @@ sub pattern_statement () {
     return $of . pick( '', 'g', 'i' ) . ";\n$seen" if $way == 0;
     if ( $way < 2 ) {       # a guard, and what it tells of the variable
         my $it = place();
-        my $test = pick( "looks_like_number($it)", "$it =~ m{" . pattern() . '}' );
+        my $test = pick( "looks_like_number($it)", "$it =~ m{" . pattern() . '}', "$it =~ " . pick( 'm{^\d+$}a', 'm{^([0-9]+)$}', 'm{^-?\d+(?:\.\d+)?\z}a' ) );
         return "if ($test) {\nPROBE($it);\n" . statement() . "} else {\nPROBE($it);\n" . statement() . "}\n";
     }
     return "if ($of) {\n$seen" . statement() . "} else {\n$seen" . statement() . "}\n" if $way < 4;
@@ -515,10 +515,10 @@ sub asks ( $n, @names ) {
     my $e   = pick( @names, @names, rand() < .3 ? '$_[0]' : () );
     my $way = int rand 28;
     my $tag = 'k' . ++$tags;
-    my $op  = pick( "$e + 1", "$e * 2", "$e . 'a'", "\"\$ran$e\"", "$e == 1", "$e eq 'a'", "-$e", "int($e)", "uc($e)", "length($e)", "$e < 3", "join('-', $e, 1)", "${e}->{a}", "${e}->[0]", "\$$e" =~ s/\$\$_\[0\]/\${\$_[0]}/r, "scalar(\@{$e})", "${e}->()", "($e)[0]" );
+    my $op  = pick( "$e + 1", "$e * 2", "0 + $e", "1 * ($e + 1)", "$e . 'a'", "\"\$ran$e\"", "$e == 1", "$e eq 'a'", "-$e", "int($e)", "uc($e)", "length($e)", "$e < 3", "join('-', $e, 1)", "${e}->{a}", "${e}->[0]", "\$$e" =~ s/\$\$_\[0\]/\${\$_[0]}/r, "scalar(\@{$e})", "${e}->()", "($e)[0]" );
     my $say = "\$ran = \"\$ran $tag\"; \$z1 = $op;\n";
     return $say if $way < 11;
-    return "if (" . pick( "defined $e", "ref $e", $e, "!$e", "!ref $e", "defined $e && !ref $e", "looks_like_number($e)", "!defined $e || ref $e", '@ARGV' ) . ") { " . asks( $n, @names ) . '}' . ( rand() < .4 ? ' else { ' . asks( $n, @names ) . '}' : '' ) . "\n" if $way < 15;
+    return "if (" . pick( "defined $e", "ref $e", $e, "!$e", "!ref $e", "defined $e && !ref $e", "looks_like_number($e)", "$e =~ /^\\d+\$/a", "!defined $e || ref $e", '@ARGV' ) . ") { " . asks( $n, @names ) . '}' . ( rand() < .4 ? ' else { ' . asks( $n, @names ) . '}' : '' ) . "\n" if $way < 15;
     return "return " . pick( '', '1 ' ) . pick( 'if', 'unless' ) . ' ' . pick( "defined $e", "ref $e", $e, '@ARGV' ) . ";\n" if $way < 18;
     return "main::ask" . pick( 1 .. $n - 1 ) . '(' . join( ', ', pick( @names, 1 ), rand() < .3 ? pick(@names) : () ) . ");\n" if $way < 21 && $n > 1;
     return $e . pick( ' //= ', ' ||= ', ' = ', ' &&= ' ) . constant() . ";\n" if $way < 23;

@@ -57,6 +57,7 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
 - What a sub needs is not worked out from its ops alone. The first build did that beside the reading of the program, and gave lines that were wrong:
   it did not know what the reading knows of writes and tests. Now each operator keeps what it got for each call, and a line at a call only moves
   a finding that is there. The ops are asked just one thing: does the sub always come to that operator? If not, the line says "possible".
+- An operator with the value that changes nothing, as in `0 + $x`, is no finding: it only converts, and that is what the author wrote. perl still warns.
 
 ## Other ways that were weighed
 

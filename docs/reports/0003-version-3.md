@@ -42,7 +42,7 @@ One new rule will not make one of them readable.
 | 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
 | 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
 | 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
-| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,266 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,327 |
 
 The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
 The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
@@ -54,8 +54,10 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Stage 5 was built twice.** The first way looked only at the ops of a sub to say what it needs of an argument. The first review showed that this gives many
   false "certain" lines. Now the reading of the sub notes what each operator really read in each call, and the finding at the call comes from that.
   No answer about types changed with it.
+- **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
+  And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,661 lines in `t/`, and the random programs are 701 in `xt/random.t`.
+The tests are 3,672 lines in `t/`, and the random programs are 701 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -140,6 +142,9 @@ What the goal left out: `tie`, overloading, string `eval`, formats, threads, cod
 - With `-c`, the `BEGIN` blocks of files that the program loads when it runs are run, also if the program would not come there.
 - Method calls and calls by reference are not held to their arguments at the call; the finding is in the sub, as before.
 - For a sub that calls itself, or that is reached through a branch, a finding at the call is only "possible". With more than 40 calls of a sub, a finding may be in the sub.
+- **For arguments the revised paper asks for more.** It wants a "possible" for each text from outside that goes to a sub which wants a number, as in `area($ARGV[0], 2)`.
+  The module says this only of what a match gave (`$1`), and of the rest nothing, as its documentation says since version 2.
+- The paper wants one line for each value that does not fit. Here an undef and a word in one value give two lines, and two operators give two.
 - Some warnings are not looked for: undef in a range, in `die`, in `reverse`, as the key of a new hash, and what `length(undef)` gives. Neither did version 2.
 
 ### It says a "possible" that does not happen

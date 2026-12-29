@@ -174,7 +174,7 @@ typedef struct { U32 least, n, nnamed; int *vars; char slurpy; int rest; named_t
 /* What is known of a pattern before it runs. sure: a bit for each group that takes part in each match. fills: it
  * does not match the empty string. */
 typedef struct { SV *name; U32 n; const I32 *at; } group_name;
-typedef struct { bool known, empty, all, keeps, fills; U32 n, nnames; UV sure, digits; group_name *names; REGEXP *rx; } pattern;       /* rx: if it is the same each time */
+typedef struct { bool known, empty, all, keeps, fills, is_number; U32 n, nnames; UV sure, digits; group_name *names; REGEXP *rx; } pattern;       /* rx: if it is the same each time */
 #define IS_SURE(p, i) ((i) < 64 && (p)->sure >> (i) & 1)
 
 typedef struct op_t {
@@ -233,6 +233,9 @@ typedef struct op_t {
     U32 turn;
     bool is_said, is_sure;          /* is_sure: whenever its sub runs, it comes here */
     type_t hush;                    /* the warnings that are off here */
+    bool is_plain;                  /* of a multiconcat: "" . $x */
+    char unit;                      /* of a constant: 0, 1 or ", which is the empty string */
+    bool is_meant;                  /* of an operand: 0 + $x, who writes this asks for the conversion */
     bool is_doubtful;               /* of an argument: it was a string that no test proved to be a number */
     set_t made;                     /* the texts that it gave so far, if it joins strings that are known */
 } op_t;
@@ -903,18 +906,46 @@ true_glob(const SV *sv)
 #define MOST_WORK ((UV)1 << 30)          /* some seconds */
 #define DEEPEST 1000    /* the copy and the rules call themselves for each level of the program */
 
-/* Is there nothing but digits in this group, maybe with a sign? \d means more than 0 to 9 without /a. */
-static bool
-is_digits(const char *c, const char *end, bool is_ascii)
+/* Behind the digits that a pattern has here, maybe with a sign, or NULL. \d means more than 0 to 9 without /a. */
+static const char *
+skip_digits(const char *c, const char *end, bool is_ascii)
 {
     if (end - c > 2 && *c == '-' && c[1] == '?') c += 2;
     else if (end - c > 5 && (strnEQ(c, "[-+]?", 5) || strnEQ(c, "[+-]?", 5))) c += 5;
     if (end - c > 2 && is_ascii && strnEQ(c, "\\d", 2)) c += 2;
     else if (end - c > 5 && strnEQ(c, "[0-9]", 5)) c += 5;
-    else return FALSE;
+    else return NULL;
     if (c < end && *c == '+') c++;
     else if (end - c > 2 && *c == '{' && isDIGIT_A(c[1]) && c[1] != '0') while (c < end && *c++ != '}') NOOP;
-    return c < end && *c == ')';
+    return c;
+}
+
+/* Is there nothing else in this group? */
+static bool
+is_digits(const char *c, const char *end, bool is_ascii)
+{
+    c = skip_digits(c, end, is_ascii);
+    return c && c < end && *c == ')';
+}
+
+/* Does it match only what is a number as a whole? */
+static bool
+is_number_pattern(const char *c, const char *end, bool is_ascii)
+{
+    bool in_group = FALSE, may_miss = FALSE;
+    if (end - c > 1 && *c == '^') c++;
+    else if (end - c > 2 && strnEQ(c, "\\A", 2)) c += 2;
+    else return FALSE;
+    if (c < end && *c == '(' && c + 1 < end && c[1] != '?') { in_group = TRUE; c++; }
+    if (!(c = skip_digits(c, end, is_ascii))) return FALSE;
+    if (end - c > 5 && strnEQ(c, "(?:\\.", 5)) { may_miss = TRUE; c += 3; }
+    if (end - c > 2 && strnEQ(c, "\\.", 2)) {
+        c += 2;
+        if (*c == '-' || strnEQ(c, "[-", 2) || strnEQ(c, "[+", 2) || !(c = skip_digits(c, end, is_ascii))) return FALSE;
+    }
+    if (may_miss) { if (end - c < 2 || !strnEQ(c, ")?", 2)) return FALSE; c += 2; }
+    if (in_group) { if (c == end || *c != ')') return FALSE; c++; }
+    return (end - c == 1 && *c == '$') || (end - c == 2 && *c == '\\' && (c[1] == 'z' || c[1] == 'Z'));
 }
 
 /* Which groups take part in each match? A group in one of several ways or that may be there no times does not. What this
@@ -1053,6 +1084,9 @@ copy_pattern(pTHX_ rhei *r, CV *cv, OP *o, op_t *to, int depth)
                         p->fills = RX_MINLEN(rx) > 0;
             p->sure = sure_groups(RX_PRECOMP(rx), RX_PRECOMP(rx) + RX_PRELEN(rx), cBOOL(RX_EXTFLAGS(rx) & RXf_PMf_EXTENDED), p->n,
                                   get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_RESTRICTED_CHARSET || get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_MORE_RESTRICTED_CHARSET, &p->digits);
+            p->is_number = !(RX_EXTFLAGS(rx) & RXf_PMf_MULTILINE)
+                && is_number_pattern(RX_PRECOMP(rx), RX_PRECOMP(rx) + RX_PRELEN(rx),
+                                     get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_RESTRICTED_CHARSET || get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_MORE_RESTRICTED_CHARSET);
             if (names && HvUSEDKEYS(names)) {
                 p->names = TAKE(&r->memory, HvUSEDKEYS(names), group_name);
                 hv_iterinit(names);
@@ -1214,6 +1248,9 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         }
         to->is_number = sv && SvNIOKp(sv);
         if (sv && SvROK(sv)) to->data = keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(sv));
+        if (!sv || SvROK(sv) || to->is_ref) NOOP;
+        else if (SvPOK(sv) && !SvCUR(sv)) to->unit = '"';
+        else if (SvNIOK(sv) && !SvPOK(sv)) to->unit = SvNV_nomg(sv) == 0 ? '0' : SvNV_nomg(sv) == 1 ? '1' : 0;
         to->constant = sv && SvOK(sv) && !SvROK(sv) ? of_text(aTHX_ r, sv_mortalcopy(sv)) : of_type(type_of(aTHX_ sv));
         break;
     }
@@ -1235,6 +1272,9 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             if (len > 0) to->between[i] = keep_text(aTHX_ r, newSVpvn(at, len));
             if (len > 0) at += len;
         }
+        to->is_plain = n == 2 && !(o->op_private & (OPpMULTICONCAT_APPEND | OPpMULTICONCAT_FAKE))
+            && aux[PERL_MULTICONCAT_IX_LENGTHS].ssize <= 0 && aux[PERL_MULTICONCAT_IX_LENGTHS + 1].ssize <= 0
+            && (!aux[PERL_MULTICONCAT_IX_LENGTHS].ssize || !aux[PERL_MULTICONCAT_IX_LENGTHS + 1].ssize);
         to->var = pad_var(aTHX_ r, cv, o->op_targ);
         break;
     }
@@ -9199,6 +9239,20 @@ longer_text(pTHX_ rhei *r, op_t *o, value_t a, value_t b)
     return v;
 }
 
+/* Does the operator only convert its other operand with this one? */
+static bool
+changes_nothing(U16 type, const op_t *with, bool is_right)
+{
+    switch (type) {
+    case OP_CONCAT: return with->unit == '"';
+    case OP_ADD: case OP_I_ADD: return with->unit == '0';
+    case OP_MULTIPLY: case OP_I_MULTIPLY: return with->unit == '1';
+    case OP_SUBTRACT: case OP_I_SUBTRACT: return is_right && with->unit == '0';
+    case OP_DIVIDE: case OP_I_DIVIDE: return is_right && with->unit == '1';
+    default: return FALSE;
+    }
+}
+
 static items
 binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
 {
@@ -9225,6 +9279,10 @@ binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
     }
     takes(a, o, ta, from_undef ? bad & ~UNDEFS : bad, may);
     takes(b, o, tb, bad, may);
+    if (!is_assign) {
+        a->is_meant = changes_nothing(o->type, b, TRUE);
+        b->is_meant = changes_nothing(o->type, a, FALSE);
+    }
     if (!is_string) converted(aTHX_ r, s, is[1]);
     v = of_type(sum_of(o->type, look(r, s, va), look(r, s, vb)));
     if (o->type == OP_CONCAT && !is_assign) v = longer_text(aTHX_ r, o, va, vb);
@@ -9277,6 +9335,7 @@ join_strings(pTHX_ rhei *r, state *s, op_t *o)
     for (k = o->first, i = 0; k; k = k->sibling, i++)       /* all are there before the first is read */
         if (is[i].last) {
             const value_t part = taken(aTHX_ r, s, k, o, is[i], NOT_A_STRING, MAYBE_STRING);
+            k->is_meant = o->is_plain;
             if (!o->between) continue;
             if (o->between[n]) v = longer_text(aTHX_ r, o, v, of_text(aTHX_ r, o->between[n]));
             v = longer_text(aTHX_ r, o, v, part);
@@ -9868,7 +9927,9 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     o->matched = both(aTHX_ r, o->matched, ids);
     p = only_pattern(r, ids);
     if (p && p->known && p->fills && is.last && is.last->kind == ONE && was.type) {     /* so there was a string */
-        const value_t filled = limit(aTHX_ r, was, ~(type_t)(UNDEFS | FALSE_));
+        const bool is_number = p->is_number && o->type == OP_MATCH;
+        value_t filled = limit(aTHX_ r, was, is_number ? (NUMBER & ~FALSE_) | STR | DUAL : ~(type_t)(UNDEFS | FALSE_));
+        if (is_number && filled.type & STR) filled.type |= CLEAN;
         bool of_match = FALSE;              /* $1 =~ ... writes $1 */
         atom a;
         EACH(r, is.last->e.cells, i, a) if (r->atoms[a].how == BY_MATCH) of_match = TRUE;
@@ -12857,7 +12918,7 @@ blame_calls(pTHX_ rhei *r, op_t *k)
     struct read *of;
     unsigned i;
     for (in = k->first; in; in = in->sibling) blame_calls(aTHX_ r, in);
-    if (!k->taker || !k->param_of) return;
+    if (!k->taker || k->is_meant || !k->param_of) return;
     for (of = k->reads; of; of = of->next) {
         bool all;
         type_t wrong = wrong_of(of->has, k->bad, &all);
@@ -12973,7 +13034,7 @@ answer_for(pTHX_ rhei *r, op_t *o, bool is_module)
     op_t *k;
     for (k = o->first; k; k = k->sibling) {
         n += answer_for(aTHX_ r, k, is_module);
-        if (k->taker && k->has && !is_module) {
+        if (k->taker && k->has && !k->is_meant && !is_module) {
             bool is_certain;
             const type_t wrong = wrong_of(k->has, k->bad, &is_certain);
             unsigned i;
