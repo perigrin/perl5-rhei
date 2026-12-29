@@ -97,7 +97,7 @@ is_types <<~'P', { 3 => 'False | True', 4 => 'Int' }, 'any and all as keywords';
 finds 'use List::Util "sum"; my $u; my $s = sum(1, $u);', 'certain: Use of uninitialized value in subroutine entry at FILE line 2.', 'an undef in sum';
 finds 'use List::Util "sum"; my $s = sum("a", 1);', q(certain: Argument isn't numeric in subroutine entry at FILE line 2.), 'a word in sum';
 gives_up 'my $x; open my $fh, ">", \$x; print $fh "a"; PROBE($x);', 'open on a reference at FILE line 2', 'a file in a variable';
-gives_up 'our $x = 1; my $g = \*x; $$g = []; PROBE($x);', 'a glob as a scalar at FILE line 2', 'a glob that leads to a variable';
+gives_up 'our $x = 1; my $g = \*x; $$g = []; PROBE($x);', '\*x, which leads to a variable at FILE line 2', 'a glob that leads to a variable';
 is_types 'our $x = 1; my $g = \*x; ${*$g} = []; PROBE($x);', { 2 => 'ArrayRef' }, 'and the variable that it leads to';
 gives_up "use Sys::Hostname ();\nmy \$x = Sys::Hostname::ghname();", 'a call of Sys::Hostname::ghname, which is no sub of this program at FILE line 3', 'a sub in C without a rule';
 

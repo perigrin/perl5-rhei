@@ -4522,7 +4522,7 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
         set_t globs;
         k->bad &= ~((by_ref ? GREF | OBJ : NONE) | GLOB | (by_name ? TEXTS : NONE));
         if (kind == CELL) EACH(r, v.set, i, a) if (r->atoms[a].kind == GLOB_) {        /* ${\*x} is *x, not $x */
-            if (slot_by(aTHX_ r, a, '$') >= 0) { give_up(aTHX_ r, "a glob as a scalar"); return 0; }
+            if (slot_by(aTHX_ r, a, '$') >= 0) { give_up(aTHX_ r, "*%s, which leads to a variable", GvNAME(INT2PTR(GV *, r->atoms[a].a))); return 0; }
             to = both(aTHX_ r, to, just(aTHX_ r, WORLD));
         }
         if (kind != CODE || !by_ref) EACH(r, v.set, i, a) if (r->atoms[a].kind == GLOB_) those.set = without(aTHX_ r, those.set, a);
@@ -8525,8 +8525,6 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any)
         bool stub;
         all.n = 0;
         all.stub = NULL;
-        if (may_be_any) add_named(aTHX_ r, s, PL_defstash, newSVpvs_flags("((", SVs_TEMP), &all, 0);
-        if (all.n) { give_up(aTHX_ r, "an object of a class that may get a parent which overloads operators"); return; }
         add_named(aTHX_ r, s, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &all, 0);
         for (i = 0; i < all.n; i++)
             if (find_sub(r, all.at[i].cv) && !sub_in(aTHX_ CvSTASH(all.at[i].cv), newSVpvs_flags("DESTROY", SVs_TEMP), &stub))
@@ -12388,6 +12386,33 @@ read_all_late(pTHX_ rhei *r)
     }
 }
 
+/* An @ISA that gets a class which overloads operators, when the program runs: then no operator on an object was read right. */
+static void
+find_overloads(pTHX_ rhei *r)
+{
+    int v;
+    U32 i, k, n, j;
+    atom a, c, t;
+    for (v = 0; v < r->nvars && !r->gave_up; v++) {
+        GV *gv = r->vars[v].gv;
+        const leaf *l = r->vars[v].key < r->cap_ever ? r->ever[r->vars[v].key] : NULL;
+        if (!gv || !l || !r->vars[v].reached || r->vars[v].name[0] != '@' || strNE(GvNAME(gv), "ISA") || !GvSTASH(gv) || Gv_AMG(GvSTASH(gv))) continue;
+        EACH(r, l->v.set, i, a) {
+            const shape *all = a < r->cap_ever && r->ever[a] ? r->ever[a]->shape : NULL;
+            for (k = 0; all && k <= all->n; k++) EACH(r, k < all->n ? all->at[k].cells : all->rest, n, c) {
+                if (c >= r->cap_ever || !r->ever[c]) continue;
+                EACH(r, r->ever[c]->v.set, j, t) if (r->atoms[t].kind == TEXT) {
+                    HV *stash = gv_stashsv(r->atoms[t].text, 0);
+                    if (stash && Gv_AMG(stash)) {
+                        give_up(aTHX_ r, "%s, which gets %s, a class that overloads operators", r->vars[v].name, HvNAME(stash));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* UNITCHECK, CHECK or INIT blocks that perl has not run yet. */
 static void
 run_blocks(pTHX_ rhei *r, state *s, AV *blocks)
@@ -12507,6 +12532,7 @@ follow(pTHX_ rhei *r)
                 (void)keep_cause(aTHX_ r);
             } while ((r->ever_grew || r->shared_grew) && !r->gave_up);
     } while (r->late_grew && !r->gave_up);
+    find_overloads(aTHX_ r);
     r->is_late = FALSE;
 }
 
@@ -12523,6 +12549,7 @@ typedef struct {
     int at;                         /* its place in @_ now, or -1 */
     bool used, may_end;
     const op_t *why[3];             /* the first op that asks: of undef, of a text, of a reference */
+    type_t differs;                 /* those of which the first op is not the same on each way */
     const op_t *doubt;              /* the first for which any string may be wrong */
 } way;
 typedef struct { way at[MOST_ASKS]; int n; bool lost; } ways;
@@ -12536,7 +12563,13 @@ add_a_way(ways *to, const way *w)
     int i;
     for (i = 0; i < to->n; i++) {
         way *old = &to->at[i];
-        if (old->bad == w->bad && old->may == w->may && old->var == w->var && old->at == w->at && old->used == w->used && old->may_end == w->may_end) { old->sure &= w->sure; return; }
+        if (old->bad == w->bad && old->may == w->may && old->var == w->var && old->at == w->at && old->used == w->used && old->may_end == w->may_end) {
+            unsigned j;
+            old->sure &= w->sure;
+            old->differs |= w->differs;
+            for (j = 0; j < 3; j++) if (old->why[j] != w->why[j]) old->differs |= WHYS[j];
+            return;
+        }
     }
     if (to->n == MOST_ASKS) to->lost = TRUE;
     else to->at[to->n++] = *w;
@@ -12571,6 +12604,7 @@ ask_of(way *w, const op_t *why, const way *inner, type_t bad, type_t may, type_t
     unsigned i;
     for (i = 0; i < 3; i++) if (bad & ~w->bad & WHYS[i] && !w->why[i]) w->why[i] = inner ? inner->why[i] : why;
     if (may & STR && !w->doubt) w->doubt = inner ? inner->doubt : why;
+    if (inner) w->differs |= inner->differs & ~w->bad;
     w->may = (w->may | may) & ~(w->bad | bad);
     w->bad |= bad;
     if (!w->may_end) w->sure |= sure;
@@ -12842,9 +12876,15 @@ go_on(pTHX_ rhei *r, op_t *o, ways *s, leaving *l, const sub_t *sub, U32 n)
         else if (w->at >= 0 && o->var == r->args && !(o->type == OP_AELEM || o->type == OP_SHIFT || o->type == OP_RV2AV || o->type == OP_GV)) w->at = -1;
         switch (o->type) {
         case OP_NULL: case OP_LINESEQ: case OP_SCOPE: case OP_LEAVE: case OP_ENTER: case OP_NEXTSTATE: case OP_DBSTATE: case OP_PUSHMARK: case OP_CONST: case OP_PADSV: case OP_PADAV: case OP_PADHV:
-        case OP_SASSIGN: case OP_AASSIGN: case OP_LIST: case OP_GV: case OP_RV2AV: case OP_RV2SV: case OP_RV2HV: case OP_SHIFT: case OP_AELEM: case OP_HELEM: case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY:
+        case OP_SASSIGN: case OP_AASSIGN: case OP_LIST: case OP_GV: case OP_SHIFT: case OP_HELEM: case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY:
         case OP_CONCAT: case OP_MULTICONCAT: case OP_STRINGIFY: case OP_EQ: case OP_NE: case OP_LT: case OP_GT: case OP_LE: case OP_GE: case OP_SEQ: case OP_SNE: case OP_LENGTH: case OP_UNDEF: case OP_ARGCHECK:
         case OP_DEFINED: case OP_REF: case OP_NOT: case OP_JOIN:
+            break;
+        case OP_RV2AV: case OP_RV2SV: case OP_RV2HV:
+            if (o->var < 0) w->may_end = TRUE;          /* what it follows may be no reference */
+            break;
+        case OP_AELEM:
+            if (o->flags & OPf_MOD) w->may_end = TRUE;  /* there may be no such place */
             break;
         default:
             w->may_end = TRUE;
@@ -12879,7 +12919,11 @@ wants(pTHX_ rhei *r, sub_t *sub, U32 n, way *all)
         all->sure &= w->sure;
         if (!w->used && !w->bad) continue;
         if (!(ANY & ~w->bad)) return FALSE;             /* nothing fits */
-        for (j = 0; j < 3; j++) if (!all->why[j]) all->why[j] = w->why[j];
+        all->differs |= w->differs;
+        for (j = 0; j < 3; j++) {
+            if (!all->why[j]) all->why[j] = w->why[j];
+            else if (w->why[j] && w->why[j] != all->why[j]) all->differs |= WHYS[j];
+        }
         if (!all->doubt) all->doubt = w->doubt;
         if (is_first) { all->bad = w->bad; all->may = w->may; }
         else {
@@ -12976,7 +13020,7 @@ say_arguments(pTHX_ rhei *r, op_t *o, bool aloud)
             if (!wants(aTHX_ r, sub, n, &asked)) continue;
             bad = k->has & asked.bad;
             written = bad & (UNSET | WORD | KNOWN | NUMBER);
-            is_certain = bad && o->ncallees == 1 && !(k->has & ~asked.sure) && (!(bad & ~UNDEFS) || !(bad & ~TEXTS) || !(bad & ~KNOWN));
+            is_certain = bad && !(bad & asked.differs) && o->ncallees == 1 && !(k->has & ~asked.sure) && (!(bad & ~UNDEFS) || !(bad & ~TEXTS) || !(bad & ~KNOWN));
             for (i = 0; i < 3; i++) {
                 const op_t *by;
                 const bool is_said = cBOOL((is_certain ? bad : written) & WHYS[i]);

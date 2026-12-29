@@ -232,5 +232,10 @@ gives_up 'package P { use overload "+" => sub { [] } } package K { our @ISA = "P
 gives_up 'use List::Util (); my $f = \&List::Util::reduce; my $z = $f->(sub { 1 }, 1, 2);', '.*reduce.* at FILE line 2', 'reduce by a reference';
 is +( run_perl( 'use List::Util (); my $f = \&List::Util::reduce; print $f->( sub { 1 }, 1, 2 )', '-MDevel::Rhei' ) )[0], 1, 'and it runs';
 finds 'open my $g, "<", \"b\n" or die; my $l = <$g>; close $g;', '', 'a file in memory';
+is_types <<~'P', { 4 => 'Blessed[Ref[Hash]]' }, 'a parent that does not, with one that does in the program';
+    package Ov { use overload '+' => sub { return [] } } package Pl { }
+    package Q { our @ISA = 'Pl' } my $o = bless {}, 'Q';
+    PROBE($o);
+    P
 
 done_testing;

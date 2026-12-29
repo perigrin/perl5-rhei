@@ -21,6 +21,8 @@ finds "sub f (\$n //= 2) {\nreturn \$n + 1 }\nf(undef);", '', 'a default lets an
 finds "sub f (\$n ||= 2) {\nreturn \$n + 1 }\nf(''); f(undef);", '', 'and one for what is false';
 finds "sub f (\$n) {\nreturn 1 if \@ARGV; return \$n + 1 }\nf([]);", $wrong =~ s/certain/possible/r, 'not on every way';
 finds "sub f (\$n) {\ndie if \@ARGV; return \$n + 1 }\nf([]);",      $wrong =~ s/certain/possible/r, 'not if the sub may end before';
+finds "sub f (\$r, \$n) {\n\$\$r; return \$n + 1 }\nf(\@ARGV ? \\1 : 'a', []);", "possible: argument 1 of f: Can't use string (\"a\") as a SCALAR ref at FILE line 3, called at FILE line 4.\npossible: argument 2 of f: Reference \$n used as a number in addition (+) at FILE line 3, called at FILE line 4.", 'nor after a dereference that may die';
+finds "sub f (\$n) {\nmy \$x = \@ARGV && \$n + 1; return \$n + 2 }\nf([]);", $wrong =~ s/certain/possible/r, 'the first operator that is wrong is not the same on every way';
 finds "sub f (\$n) {\n\$n = 1; return \$n + 1 }\nf([]);", '', 'a parameter that is written before';
 finds "sub g (\$m) { return f(\$m) }\nsub f (\$n) {\nreturn \$n + 1 }\ng([]);",
     'certain: argument 1 of g: Reference $n used as a number in addition (+) at FILE line 4, called at FILE line 5.',

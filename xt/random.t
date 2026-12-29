@@ -663,7 +663,7 @@ my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, 
 my @used   = (0) x @STAGES;
 for my $seed ( $first .. $first + $programs - 1 ) {
     note "seed $seed" if $ENV{RHEI_SHOW};
-    srand $seed;
+    srand( $seed * 2654435761 % 2**32 );    # (the first numbers of seeds in a row are alike)
     my $code = program();
     my $whole = $code;    # with the files under it
     if ($files) {
