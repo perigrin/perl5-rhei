@@ -129,4 +129,11 @@ is_types <<~'P', { 4 => 'Int' }, 'nothing runs after a call with too few';
 is_types q{no strict "refs"; sub g { return [] } sub f { return $_[0]->(1) } my $x = f("main::g"); PROBE($x);}, { 2 => 'ArrayRef' }, "an argument that names a sub";
 gives_up q{our $v; sub g { PROBE($_[0]) } sub f { local $v = 1; goto &g } f(1);}, "goto &sub after local at FILE line 2", "@_ that goto hands on after local";
 
+is_types <<~'P', { 3 => 'Undef, Int', 4 => 'Undef', 5 => 'Int | Undef' }, 'an element that is not there, out of a list';
+    my (%h, @l); $h{b} = 1; $l[1] = 1 if @ARGV;
+    sub named ($x, $y) { PROBE($x, $y) } named(($h{a})[0], (1, $l[3])[0]);
+    sub any { PROBE($_[0]) } any(($h{a})[0]);
+    sub one ($x) { PROBE($x) } one((@l[0, 1])[1]);
+    P
+
 done_testing;

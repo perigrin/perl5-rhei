@@ -3666,18 +3666,20 @@ write_item(pTHX_ rhei *r, state *s, item *i, value_t v)
 static set_t
 alias_of(pTHX_ rhei *r, state *s, const entry *e, const op_t *o, U32 which, bool many)
 {
-    set_t cells = e->cells;
-    if (!cells || e->mixed) {
+    const bool may_lack = has_atom(r, e->cells, ABSENT);     /* an element that is not there, which gives undef */
+    set_t cells = without(aTHX_ r, e->cells, ABSENT);
+    if (!cells || e->mixed || may_lack) {
+        const value_t v = may_lack ? with_type(aTHX_ r, e->v, UNDEF) : e->v;
         const atom cell = at_op(aTHX_ r, o, CELL, which);
         if (many) r->atoms[cell].many = TRUE;
         if (which >= 1 << 8) r->atoms[cell].passed = !r->atoms[cell].leaked;
         r->quiet = TRUE;
         make(aTHX_ r, s, cell);
         r->quiet = FALSE;
-        put_value(aTHX_ r, s, cell, e->v);
+        put_value(aTHX_ r, s, cell, v);
         has_value_now(aTHX_ r, s, cell);
         r->atoms[cell].fixed = TRUE;
-        if (e->v.type & REF_) mark_taken(r, texts_only(aTHX_ r, e->v.set, FALSE));
+        if (v.type & REF_) mark_taken(r, texts_only(aTHX_ r, v.set, FALSE));
         cells = both(aTHX_ r, cells, just(aTHX_ r, cell));
     }
     mark_taken(r, cells);
