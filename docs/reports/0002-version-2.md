@@ -43,7 +43,7 @@ The shared cases were revised at the end of the work, which added 25; all of tho
 | Last corrections | | | | 2 | 10,095 |
 | All | 366 | 17 | 86 | 100 | |
 
-The tests are 2,470 lines in `t/`, and the random programs are 463 in `xt/random.t`.
+The tests are 2,474 lines in `t/`, and the random programs are 463 in `xt/random.t`.
 
 ### Why a case is not checked
 
