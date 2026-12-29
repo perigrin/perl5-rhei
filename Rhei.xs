@@ -6828,6 +6828,11 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         if (to->always) gives = NONE;
         if (to->n || to->more) gives |= t | (to->n == 1 && !to->more ? NONE : sum_of(OP_MULTIPLY, t, t)) | (t & ~(type_t)(WHOLE | UNDEFS | INF_ | NAN_ | REFS) ? INT | FLOAT : INT);
         gives &= INT | FLOAT | (c->gives & UNDEF);
+        if (to->always < 2 && (to->n || to->more)) {        /* a lone object comes back as it is */
+            const entry e = list_at(aTHX_ r, to, 0);
+            const value_t v = read_entry(aTHX_ r, s, &e);
+            if (look(r, s, v) & (OBJECT | WILD)) return one_value(aTHX_ r, with_type(aTHX_ r, limit(aTHX_ r, v, REFS), gives));
+        }
         return value(aTHX_ r, gives);
     }
     case 'd': {

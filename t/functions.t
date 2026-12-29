@@ -397,5 +397,11 @@ is_types <<~'P', { 4 => 'Int | Undef, Int', 7 => 'Int | Undef', 9 => 'Str | Unde
     my $w; for my $e ($w) {
         ($e) = (4); PROBE($e) }
     P
+is_types <<~'P', { 3 => 'Blessed[Ref[Hash]] | Int', 4 => 'Int', 5 => 'Inf | NaN | Num' }, 'the sum of a lone object';
+    use List::Util qw(sum sum0); no warnings;
+    PROBE(sum0(bless {}, 'Thing'));
+    PROBE(sum([]));
+    PROBE(sum(1, bless {}, 'Thing'));
+    P
 
 done_testing;
