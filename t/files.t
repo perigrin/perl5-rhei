@@ -260,4 +260,17 @@ is $with[0], $alone[0], 'without -c the program prints the same';
 is $with[1], "FILE types not checked: a file that is read when the program runs, which only a check with -c reads at FILE line 5.\n$alone[1]", 'and says the same after the answer';
 is $with[2], $alone[2], 'and ends the same way';
 
+file 'Redo.pm', "sub main::old { return [] } 1;\n";
+is_types <<~'P', { 4 => 'ArrayRef | Int' }, 'a file that defines again a sub with two names';
+    no warnings; sub old { return 1 } sub other { return 's' } *other = *old;
+    require Redo; my $z = other();
+    PROBE($z);
+    P
+file 'Fresh.pm', "sub Fr::fresh { return [] } 1;\n";
+is_types <<~'P', { 4 => 'ArrayRef | Int' }, 'can, before a file has the sub';
+    package Fr { } my $z = Fr->can('fresh') ? 1 : [];
+    require Fresh;
+    PROBE($z);
+    P
+
 done_testing;

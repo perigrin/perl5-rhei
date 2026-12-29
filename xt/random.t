@@ -2,6 +2,7 @@
 # ABOUTME: RHEI_PROGRAMS is how many, and RHEI_SEED the seed of the first, to run one again.
 use v5.44;
 use Test2::V0;
+use List::Util 'max';
 use lib 't/lib';
 use Run;
 
@@ -17,6 +18,7 @@ our $signals = 0;
 our $files         = 0;       # the program reads files when it runs
 our $small = 0;               # the program is a small one
 our $globs = 0;               # the program gives names other things
+our $asks  = 0;               # it has subs that ask for something of their arguments
 our $calls_by_perl;            # the program has code that perl calls
 our $nest = 0;               # how many expressions this one is in
 
@@ -393,6 +395,7 @@ sub statement () {
     my $guard = sub { 'last if $turns++ > 60;' };
     return file_statement() if $files && rand() < ( $small ? .3 : .12 );
     return glob_statement() if $globs && rand() < .2;
+    return ask_statement() if $asks && rand() < .2;
     return handler_statement() if $calls_by_perl && $depth < 3 && rand() < .08;
     return 'kill ' . pick(qw(USR1 USR2)) . " => \$\$;\n" if $calls_by_perl && $signals && rand() < .2;
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
@@ -505,6 +508,44 @@ sub file_statement () {
     return "{ my \$file = \@ARGV ? 'rc.pl' : 'rd.pl'; ${to}do \$file; }\n";
 }
 
+# Subs that ask for something of their arguments, and nothing that may end them before is a must. Each op has a tag, to
+# see that it ran.
+my $tags = 0;
+sub asks ( $n, @names ) {
+    my $e   = pick( @names, @names, rand() < .1 ? '$_[0]' : () );
+    my $way = int rand 26;
+    my $tag = 'k' . ++$tags;
+    my $op  = pick( "$e + 1", "$e * 2", "$e . 'a'", "\"\$ran$e\"", "$e == 1", "$e eq 'a'", "-$e", "int($e)", "uc($e)", "length($e)", "$e < 3", "join('-', $e, 1)", "${e}->{a}", "${e}->[0]", "\$$e" =~ s/\$\$_\[0\]/\${\$_[0]}/r, "scalar(\@{$e})", "${e}->()", "($e)[0]" );
+    my $say = "\$ran = \"\$ran $tag\"; \$z1 = $op;\n";
+    return $say if $way < 11;
+    return "if (" . pick( "defined $e", "ref $e", $e, "!$e", "!ref $e", "defined $e && !ref $e", "looks_like_number($e)", "!defined $e || ref $e", '@ARGV' ) . ") { " . asks( $n, @names ) . '}' . ( rand() < .4 ? ' else { ' . asks( $n, @names ) . '}' : '' ) . "\n" if $way < 15;
+    return "return " . pick( '', '1 ' ) . pick( 'if', 'unless' ) . ' ' . pick( "defined $e", "ref $e", $e, '@ARGV' ) . ";\n" if $way < 18;
+    return "main::ask" . pick( 1 .. $n - 1 ) . '(' . join( ', ', pick( @names, 1 ), rand() < .3 ? pick(@names) : () ) . ");\n" if $way < 21 && $n > 1;
+    return $e . pick( ' //= ', ' ||= ', ' = ', ' &&= ' ) . constant() . ";\n" if $way < 23;
+    return "for my \$t (" . pick( '1, 2', '@ARGV', $e ) . ") { " . ( rand() < .3 ? pick( 'last', 'next' ) . pick( ' if $t', ' if @ARGV' ) . ';' : '' ) . asks( $n, @names, '$t' ) . "}\n" if $way == 23;
+    return "{ my \$t = \\$e; \$\$t = 1 if \@ARGV; }\n" if $way == 24;
+    return $say =~ s/\$z1 = (.*);/\$z1 = \@ARGV && $1;/r;
+}
+
+sub asker ($n) {
+    my @names = ( '$e1', '$e2' )[ 0 .. pick( 0, 1 ) ];
+    my $head  = pick(
+        '(' . join( ', ', $names[0] . pick( '', '', ' = 1', ' //= 1', ' ||= 1' ), map { $_ . pick( ' = 1', ' //= 1', ' ||= 1' ) } @names[ 1 .. $#names ] ) . ', @) {',
+        '{ my (' . join( ', ', @names ) . ') = @_;',
+        '{ ' . join( ' ', map { "my $_ = shift;" } @names )
+    );
+    return "sub ask$n $head\n" . join( '', map { asks( $n, @names ) } 1 .. pick( 1, 2, 3 ) ) . "return " . pick( 1, @names ) . " }\n";
+}
+
+sub ask_statement () {
+    my @with = map { rand() < .6 ? constant() : place() } 1 .. pick( 1, 2 );
+    my $with = join ', ', @with;
+    my $in   = rand() < .4 ? pick(@VARS) : '';
+    my $set  = $in ? "$in = " . pick( constant(), constant(), '$ARGV[0]', '("@INC" =~ /(\w)/)[0]' ) . ";\n" : '';
+    $with = $in if $in;
+    return "$set\$ran = ''; PROBE($with); eval { main::ask" . pick( 1 .. 3 ) . "($with) }; print STDERR \"ran\$ran \\n\$\@\\n\";\n";
+}
+
 # The text of each. The lines of the files follow those of the program, so that a PROBE there has a line of its own.
 sub files () {
     local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 1, 0, 0, 1 );
@@ -528,13 +569,17 @@ sub program () {
     $signals       = 0;
     $files         = rand() < .5;
     $globs         = rand() < .5;
+    $asks          = rand() < .5;
     my $code = $features . "BEGIN { unshift \@INC, 't/lib', '$Run::dir' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
     $code .= qq(our (\$g2, \$name, \$glob); BEGIN { \$name = 'g1'; \$glob = \\*g1 }\nsub lv :lvalue { \$_[0] ? \$l1[0] : \$g1 }\nsub le :lvalue { \$n1{ \$_[0] // 'b' } }\n) if $globs;
+    $code .= "our \$ran = '';\n" if $asks;
     $code .= classes() =~ s/^((?:package|class) [^{]*\{)/$1 $uses/gmr;
     $code .= handler_statement() . phase_block() if $calls_by_perl;
     $code .= '$SIG{USR1} = sub {}; $SIG{USR2} = sub {};' . "\n" if $calls_by_perl;
     $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
     $code .= statement() for 1 .. pick( 1 .. ( $small ? 2 : 4 ) );
+    $code .= join '', map { asker($_) } 1 .. 3 if $asks;
+    $code .= join q{}, map { ask_statement() } 1 .. 4 if $asks;
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
         local $depth  = 1;
@@ -550,7 +595,19 @@ sub program () {
     return $code . "PROBE(\$c1, \$d1);\n" . q{PROBE(} . join( ', ', @VARS ) . ");\n";
 }
 
-my $certain = 0;
+# The types at each line. A file that two `do` read has two answers.
+sub all_types () {
+    my %types;
+    while ( $Run::TYPED =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg ) {
+        my ( $types, $line ) = ( $1, $2 );
+        if ( !defined $types{$line} ) { $types{$line} = $types; next }
+        my @both = map { [ split /, / ] } $types{$line}, $types;
+        $types{$line} = join ', ', map { my $n = $_; join ' | ', map { $_->[$n] // 'None' } @both } 0 .. max( map { $#$_ } @both );
+    }
+    return \%types;
+}
+
+my ( $certain, $of_arguments ) = ( 0, 0 );
 
 # What the check calls certain at the line of a checked op, and perl does not say when it runs that line.
 sub unsaid ($code) {
@@ -579,12 +636,30 @@ sub unsaid ($code) {
             push @unsaid, "line $line: certain, but perl does not say: $what" if grep { !/^$how\b.* in \Q$op\E at FILE line $line\b/m } @turns;
         }
     }
+    while ( $err =~ /^certain: argument (\d+) of \w+: (.*) at FILE line (\d+), called at FILE line (\d+)\.$/mg ) {
+        my ( $n, $what, $line, $call ) = ( $1, $2, $3, $4 );
+        next if $lines[ $call - 1 ] !~ /^\$ran = ''; PROBE/;
+        $of_arguments++;
+        my ($tag) = $lines[ $line - 1 ] =~ /\$ran (k\d+)"/;
+        my ( $how, $op ) = $what =~ /^(Use of uninitialized value|Argument).*? (?:isn't numeric )?in (.*)/;
+        for my $said (@Run::SAID) {
+            my @turns = split /^(?=real $call: )/m, $said;
+            shift @turns if @turns && $turns[0] !~ /^real $call: /;
+            pop @turns if @turns && $turns[-1] !~ /\n.*\n/;                    # perl itself was stopped there
+            splice @turns, 1 if $what =~ /^Argument/;
+            for (@turns) {
+                my $kind = ( split /, /, /^real \d+: (.*)/ ? $1 : '' )[ $n - 1 ] // 'Undef';
+                next if $what =~ /^Reference/ ? $kind =~ /Ref/ && ( !/^ran(.*)$/m || " $1 " =~ / $tag / ) : $how ? /^$how\b.* in \Q$op\E at FILE line $line\b/m : ( !/^ran/m || /^\Q$what\E(?: while "strict refs" in use)? at FILE line $line\b/m || ( $what =~ /^(Can't use )a (string )(.*)/ && /^$1$2\(.*\) \Q$3\E .*at FILE line $line\b/m ) );
+                push @unsaid, "line $call: certain for argument $n, but perl does not say: $what (line $line)";
+            }
+        }
+    }
     return @unsaid;
 }
 
 # (A call goes only 8 deep: perl 5.44.0 uses freed memory when a defer block that runs for a die needs a larger stack.)
 my ( $read, $wrong, %why ) = ( 0, 0 );
-my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, qr/\brequire \$?["\w]|\bdo (?:'|\$file)/, qr/\*\{?["\\\\]|^\W*(?:local )?\*|\*[a-z]\w*\b|\bl[ve]\(.*\) \S*= |\$\{"/m );    # what each stage of version 3 reads
+my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, qr/\brequire \$?["\w]|\bdo (?:'|\$file)/, qr/\*\{?["\\\\]|^\W*(?:local )?\*|\*[a-z]\w*\b|\bl[ve]\(.*\) \S*= |\$\{"/m, qr/\bmain::ask\d\(/ );    # what each stage of version 3 reads
 my @used   = (0) x @STAGES;
 for my $seed ( $first .. $first + $programs - 1 ) {
     note "seed $seed" if $ENV{RHEI_SHOW};
@@ -610,7 +685,7 @@ for my $seed ( $first .. $first + $programs - 1 ) {
     }
     $read++;
     $whole =~ $STAGES[$_] and $used[$_]++ for 0 .. $#STAGES;
-    my @missing = ( missing( $whole, $types, $code ), unsaid($whole) );
+    my @missing = ( missing( $whole, all_types(), $code ), unsaid($whole) );
     next if !@missing;
     $wrong++;
     fail("seed $seed: $missing[0]");
@@ -618,7 +693,7 @@ for my $seed ( $first .. $first + $programs - 1 ) {
     last if $wrong > 5;
 }
 is $wrong, 0, "no type is too narrow in $read programs";
-diag "$read of $programs programs were read, and $certain certain lines";
+diag "$read of $programs programs were read, and $certain certain lines, $of_arguments of arguments";
 diag "$used[$_] of them use stage " . ( $_ + 1 ) for 0 .. $#STAGES;
 diag "$why{$_}{count} $_, as with seed $why{$_}{seed}" for sort { $why{$b}{count} <=> $why{$a}{count} } keys %why;
 

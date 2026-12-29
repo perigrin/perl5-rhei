@@ -1,14 +1,15 @@
 Changes
-lib/Devel/Rhei.pm
-Makefile.PL
 MANIFEST			This list of files
 MANIFEST.SKIP
+Makefile.PL
 README.md
 Rhei.xs
+lib/Devel/Rhei.pm
 t/arguments.t
 t/called.t
 t/calls.t
 t/check.t
+t/coerce.t
 t/control.t
 t/data.t
 t/examples.t

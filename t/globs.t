@@ -166,4 +166,71 @@ is_types <<~'P', { 4 => 'Int' }, 'a glob that the program gave to a sub';
     PROBE(first_of($g));
     P
 
+is_types <<~'P', { 4 => 'Int, Str', 6 => 'ArrayRef' }, 'a name that a substitution makes';
+    sub Bu::AUTOLOAD { my $n = $Bu::AUTOLOAD; $n =~ s/^.*:://; no strict 'refs'; my $as = "Bu::got_$n"; *$as = sub { return $n eq "foo" ? 1 : 2 }; goto &$as }
+    our $a_b_c = "x"; my $n = "a-b-c"; $n =~ s/-/_/g; no strict 'refs';
+    PROBE(scalar Bu->foo, $$n);
+    our $b = []; my $k = @ARGV ? "ab" : "b"; $k =~ s/^a//;
+    PROBE($$k);
+    P
+is_types 'my @x = (1, 2); { local $" = ","; my $s = "@x"; PROBE($s); } local $.; PROBE("@x");', { 2 => 'Str' }, 'local of $" and $.';
+
+# what a reviewer found
+is_types <<~'P', { 4 => 'ArrayRef | Str | Undef', 5 => 'ArrayRef | Str | Undef', 6 => 'ArrayRef | Str | Undef' }, 'text that is added to a variable';
+    my %h = (ab => 1, abx => [], x => 's'); my $n = 'a'; $n .= 'b'; my $m = 'ab'; $m .= 'x';
+    my $u; $u .= 'x'; my $v = @ARGV ? 'a' : 'b'; my $w = 0; if ($n eq 'ab') { $w = $h{$n} }
+    PROBE($w);
+    PROBE($h{$m});
+    PROBE($h{$u});
+    P
+finds "my \$x = 'x'; \$x .= '5';\nmy \$y = \$x + 1; my \$z = []; \$z .= 'a';", <<~'F', 'and what is wrong with it';
+    certain: Reference $z used as a string in concatenation (.) or string at FILE line 3.
+    F
+gives_up 'my $x = 1; sub lv :lvalue { $x } (lv()) = ([]);', 'a list that an lvalue sub gives.* at FILE line 2', 'an lvalue sub in a list assignment';
+gives_up 'my $s = "abc"; sub sb :lvalue { substr($s, 0, 1) } sb() = "zz";', '.* at FILE line 2', 'an lvalue sub that gives a part of a string';
+is_types <<~'P', { 4 => 'ArrayRef', 6 => 'HashRef', 8 => 'ArrayRef | Int', 10 => 'CodeRef' }, 'an lvalue sub that gives what another gives';
+    my $x = 1; sub in :lvalue { $x } sub out :lvalue { in() }
+    out() = [];
+    PROBE($x);
+    sub ret :lvalue { return in() } ret() = {};
+    PROBE($x);
+    my @a = (1, 1); sub at :lvalue { my $n = shift; $n > 5 ? at($n - 6) : $a[$n] } at(7) = [];
+    PROBE($a[1]);
+    $_ = sub { 1 } for out();
+    PROBE($x);
+    P
+is_types <<~'P', { 4 => 'ArrayRef | Undef', 6 => 'HashRef' }, 'a slice that an lvalue sub gives';
+    my @a = (1); sub sl :lvalue { @a[0, 3] }
+    $_ = [] for sl();
+    PROBE($a[3]);
+    my %h; sub hs :lvalue { @h{qw(a b)} } sub set { $_[1] = {} } set(hs());
+    PROBE($h{b});
+    P
+gives_up 'package P { sub aa { 1 } } no strict "refs"; my $z = %{"P::"} ? 1 : [];', '.*names of a package at FILE line 2', 'the names of a package, by name';
+gives_up 'package P { sub hi { 1 } } no strict "refs"; *{"K::"} = *{"P::"}; my $z = eval { K->hi } // [];', '.*names of a package at FILE line 2', 'a package that gets another name';
+is_types <<~'P', { 4 => 'ArrayRef | Int' }, 'can, before a method is made';
+    package K { } *K::m = sub { 1 } if @ARGV; my $r = 1;
+    unless (K->can('m')) { $r = [] }
+    PROBE($r);
+    P
+is_types <<~'P', { 4 => 'Str, Str, Int' }, 'the operators on bits without their feature';
+    no feature 'bitwise'; no warnings; my $x = "3"; my $u;
+    my ($z, $w, $n) = ($x ^ "4", ~$u, $x | 1);
+    PROBE($z, $w, $n);
+    P
+finds 'no feature "bitwise"; my $x = "ab"; my $y = $x | 1; my $z = $x | "b";', q{certain: Argument $x isn't numeric in bitwise or (|) at FILE line 2.}, 'and a text with a number';
+is_types <<~'P', { 6 => 'Int | Undef', 7 => 'Int', 8 => 'Int' }, 'the name that AUTOLOAD gets';
+    package P { our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { my %w = ('K::foo' => 1, 'P::foo' => [], 'P::bar' => 1, 'main::P::bar' => []); $w{$AUTOLOAD} } }
+    package K { BEGIN { *K::AUTOLOAD = \&P::AUTOLOAD } }
+    sub c { my $c = shift; return $c->foo }
+    "@INC K" =~ /(\w+)$/; my $z = eval { c($1) }; $z = 1 if ref $z;
+    PROBE($z);
+    PROBE(scalar main::P->bar);
+    PROBE(scalar '::P'->bar);
+    P
+gives_up 'package P { use overload "+" => sub { [] } } package K { our @ISA = "P" } my $o = bless {}, "K"; my $z = $o + 1;', '.*overload.* at FILE line 2', 'a parent that overloads, when the program runs';
+gives_up 'use List::Util (); my $f = \&List::Util::reduce; my $z = $f->(sub { 1 }, 1, 2);', '.*reduce.* at FILE line 2', 'reduce by a reference';
+is +( run_perl( 'use List::Util (); my $f = \&List::Util::reduce; print $f->( sub { 1 }, 1, 2 )', '-MDevel::Rhei' ) )[0], 1, 'and it runs';
+finds 'open my $g, "<", \"b\n" or die; my $l = <$g>; close $g;', '', 'a file in memory';
+
 done_testing;

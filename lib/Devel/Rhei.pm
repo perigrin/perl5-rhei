@@ -97,6 +97,24 @@ reference that the program itself makes. Of a value from outside, such as one fr
 The first two are warnings that perl gives when the program runs, if warnings are on. perl does not warn about
 the third.
 
+If a sub cannot use what it gets as an argument, the call is what is wrong. So the line says which call, and which argument:
+
+    $ cat -n half.pl
+         1  use v5.44;
+         2
+         3  sub half ($n) {
+         4      return $n / 2;
+         5  }
+         6  say half(8);
+         7  say half('eight');
+
+    $ perl -c -MDevel::Rhei half.pl
+    certain: argument 1 of half: Argument $n isn't numeric in division (/) at half.pl line 4, called at half.pl line 7.
+
+This is for calls by the name of the sub. For a call of a method, or by a reference, the line is that of the operator in the sub.
+One more thing is said here only, as I<possible>: C<Argument $n may be no number>, if the argument is a string that no test proved
+to be a number, such as one from a pattern. A test is C<looks_like_number>, or a group such as C<(\d+)> in a pattern with C</a>.
+
 =item C<FILE types not checked: WHY at FILE line N.>, status 2
 
 There is something in the program that this module has no rule for. Places that it found before that are not
@@ -254,6 +272,11 @@ answer holds for this compile, with its constants and its environment.
 
 Load it with C<-MDevel::Rhei>. A C<use Devel::Rhei> line in the program comes too late to see what is before it,
 so the program is then not checked.
+
+=item *
+
+What a sub needs of an argument is not known if the sub changes the variable first, gives it to a sub that may, or has more than
+24 ways through it. The line is then that of the operator in the sub.
 
 =item *
 

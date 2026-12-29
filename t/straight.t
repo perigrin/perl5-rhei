@@ -64,4 +64,10 @@ is_types "use constant FIVE => 5; use constant { A => 'a' };\nPROBE(FIVE, A);", 
     is $out, "ran\n", 'and then the program runs';
 }
 
+is_types <<~'P', { 3 => 'Int, Str', 5 => 'Int, Str, Str' }, 'bits of numbers and of strings';
+    my $flags; $flags |= 4; $flags <<= 1; my $name = "9"; { no feature 'bitwise'; $name |= "6" }
+    PROBE($flags, $name);
+    no feature 'bitwise'; my $n = 1; my $s = "9";
+    PROBE($n | 2, $s | "6", $s ^ $s);
+    P
 done_testing;

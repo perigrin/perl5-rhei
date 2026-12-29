@@ -46,6 +46,14 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
 - An argument that does not fit moves from a line in the sub to a line at the call, so some answers of version 2 change. The report
   lists them.
 
+## Amended while it was built
+
+- Point 3: without `-c`, such a file is not read at all. A child process would run the `BEGIN` blocks and `use` lines of the file before the
+  program does, and what they do outside the process stays. The answer is then `types not checked`. With `-c`, a child process reads the program again
+  each time that it finds a name for which perl must make a variable or a sub.
+- Point 6: only a call by the name of the sub is held to what the sub needs. The arguments of the others are held to it in the sub, as before.
+  So no test of version 2 had to change for this.
+
 ## Other ways that were weighed
 
 - *Loading the file with `require` at check time* runs its code, which `perl -c` never does.

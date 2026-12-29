@@ -55,6 +55,7 @@ enum {
     REF_ = 1 << 12,                 /* a reference to one of the things in the set of the value */
     WILD = 1 << 13,                 /* a reference to nobody knows what */
     LISTED = 1 << 14,               /* the set of the value has each string and number that it may be */
+    CLEAN = 1 << 15,                /* what is STR in it reads as a number: a test said so. Only a hint, as a value may lose it */
     /* what a reference is, when it is looked at: */
     AREF = 1 << 16, HREF = 1 << 17, CREF = 1 << 18, SREF = 1 << 19, GREF = 1 << 20, AOBJ = 1 << 21, HOBJ = 1 << 22, OBJ = 1 << 23,
     QR_ = 1 << 24                   /* what qr gives: an object that may be used as a string */
@@ -87,7 +88,7 @@ show(pTHX_ type_t t)
     };
     SV *out = newSVpvs_flags("", SVs_TEMP);
     unsigned i;
-    t &= ~(LISTED | REF_);
+    t &= ~(LISTED | CLEAN | REF_);
     if (t & UNSET) t |= UNDEF;
     if (t & WORD) t |= STR;
     if (t & QR_) t = (t & ~QR_) | OBJ;
@@ -173,7 +174,7 @@ typedef struct { U32 least, n, nnamed; int *vars; char slurpy; int rest; named_t
 /* What is known of a pattern before it runs. sure: a bit for each group that takes part in each match. fills: it
  * does not match the empty string. */
 typedef struct { SV *name; U32 n; const I32 *at; } group_name;
-typedef struct { bool known, empty, all, keeps, fills; U32 n, nnames; UV sure; group_name *names; } pattern;
+typedef struct { bool known, empty, all, keeps, fills; U32 n, nnames; UV sure, digits; group_name *names; REGEXP *rx; } pattern;       /* rx: if it is the same each time */
 #define IS_SURE(p, i) ((i) < 64 && (p)->sure >> (i) & 1)
 
 typedef struct op_t {
@@ -198,6 +199,7 @@ typedef struct op_t {
     bool differs;                   /* it says one thing or another */
     bool has_match;                 /* there is a match in it, but not in a sub that it makes or calls */
     bool is_ref;                    /* and that is a reference to it */
+    bool is_number;                 /* or that is not written as a string */
     U32 count;                      /* and to a list of so many */
     value_t *each;                  /* what the first of these are */
     bool is_list;
@@ -221,6 +223,11 @@ typedef struct op_t {
     bool body_first;                /* do { } while: the null around the test and the body */
     bool asked;                     /* it is a call that is asked about */
     SV **between;                   /* of a multiconcat: the strings before, between and after what it joins */
+    struct sub_t **callees;         /* of a call: the subs whose parameters its arguments are held to */
+    U32 ncallees, held;             /* held: a bit for each argument */
+    const struct sub_t *param_of;   /* this reads a parameter of that sub, whose number is */
+    U32 param;
+    bool is_doubtful;               /* of an argument: it was a string that no test proved to be a number */
     set_t made;                     /* the texts that it gave so far, if it joins strings that are known */
 } op_t;
 
@@ -255,6 +262,10 @@ typedef struct sub_t {
     bool is_c;                      /* it is written in C, or there is a rule for it: see call_c */
     bool gives_places;              /* an lvalue sub */
     const file *from;               /* the file that perl compiled when it made this, or NULL */
+    U32 unheld;                     /* a bit for each argument that some call of it could not be held to */
+    U32 held;                       /* and one for each that some call was held to */
+    bool is_asked;                  /* what it asks of an argument is being found */
+    type_t told[32];                /* of each argument: what is said at a call */
 } sub_t;
 
 typedef struct {
@@ -332,6 +343,7 @@ typedef struct {
     int wants;                      /* the file they go to */
     AV *opened;                     /* globs whose names were made when the program ran */
     HV *in_c;                       /* the subs with is_c, by address */
+    U32 holds;                      /* the arguments that the next call is held to, a bit for each */
     set_t gave_globs;               /* the globs with variables that the program has as values */
     bool places;                    /* the next call may write to what the sub gives */
     bool is_child;                  /* a process of its own reads the program */
@@ -695,7 +707,8 @@ of_type(type_t t)
 static value_t
 limit(pTHX_ rhei *r, value_t v, type_t mask)
 {
-    v.type &= mask | LISTED;
+    v.type &= mask | LISTED | CLEAN;
+    if (!(v.type & STR)) v.type &= ~CLEAN;
     if (!(v.type & TEXTS)) v.type &= ~LISTED;
     if (v.set && !(v.type & LISTED)) v.set = texts_only(aTHX_ r, v.set, FALSE);
     if (v.set && !(v.type & REF_)) v.set = texts_only(aTHX_ r, v.set, TRUE);
@@ -708,7 +721,8 @@ join(pTHX_ rhei *r, value_t a, value_t b)
     value_t v;
     const bool a_listed = a.type & LISTED || !(a.type & TEXTS), b_listed = b.type & LISTED || !(b.type & TEXTS);
     if (a.type == b.type && a.set == b.set) return a;
-    v.type = (a.type | b.type) & ~LISTED;
+    v.type = (a.type | b.type) & ~(LISTED | CLEAN);
+    if (v.type & STR && (a.type & CLEAN || !(a.type & STR)) && (b.type & CLEAN || !(b.type & STR))) v.type |= CLEAN;
     v.set = both(aTHX_ r, a.set, b.set);
     if (v.type & TEXTS && a_listed && b_listed) v.type |= LISTED;
     if (v.set && !(v.type & LISTED)) v.set = texts_only(aTHX_ r, v.set, FALSE);
@@ -881,10 +895,24 @@ true_glob(const SV *sv)
 #define MOST_WORK ((UV)1 << 30)          /* some seconds */
 #define DEEPEST 1000    /* the copy and the rules call themselves for each level of the program */
 
+/* Is there nothing but digits in this group, maybe with a sign? \d means more than 0 to 9 without /a. */
+static bool
+is_digits(const char *c, const char *end, bool is_ascii)
+{
+    if (end - c > 2 && *c == '-' && c[1] == '?') c += 2;
+    else if (end - c > 5 && (strnEQ(c, "[-+]?", 5) || strnEQ(c, "[+-]?", 5))) c += 5;
+    if (end - c > 2 && is_ascii && strnEQ(c, "\\d", 2)) c += 2;
+    else if (end - c > 5 && strnEQ(c, "[0-9]", 5)) c += 5;
+    else return FALSE;
+    if (c < end && *c == '+') c++;
+    else if (end - c > 2 && *c == '{' && isDIGIT_A(c[1]) && c[1] != '0') while (c < end && *c++ != '}') NOOP;
+    return c < end && *c == ')';
+}
+
 /* Which groups take part in each match? A group in one of several ways or that may be there no times does not. What this
  * does not know well leaves all of them out. */
 static UV
-sure_groups(const char *at, const char *end, bool spaced, U32 n)
+sure_groups(const char *at, const char *end, bool spaced, U32 n, bool is_ascii, UV *digits)
 {
     struct { U32 outer, inner; bool ways, may_miss; } open[64];
     int depth = 0;
@@ -941,6 +969,7 @@ sure_groups(const char *at, const char *end, bool spaced, U32 n)
             if (++depth == C_ARRAY_LENGTH(open)) return 0;
             open[depth].outer = count;
             if (captures) count++;
+            if (captures && c[1] != '?' && is_digits(c + 1, end, is_ascii)) *digits |= (UV)1 << count;
             open[depth].inner = count;
             open[depth].ways = FALSE;
             open[depth].may_miss = may_miss;
@@ -1007,10 +1036,13 @@ copy_pattern(pTHX_ rhei *r, CV *cv, OP *o, op_t *to, int depth)
         if (p->known) {
             HV *names = RXp_PAREN_NAMES(ReANY(rx));
             HE *he;
-            p->n = RX_NPARENS(rx);
             p->empty = !RX_PRELEN(rx);
-            p->fills = RX_MINLEN(rx) > 0;
-            p->sure = sure_groups(RX_PRECOMP(rx), RX_PRECOMP(rx) + RX_PRELEN(rx), cBOOL(RX_EXTFLAGS(rx) & RXf_PMf_EXTENDED), p->n);
+            p->n = RX_NPARENS(rx);
+            if (p->empty || get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_LOCALE_CHARSET || pm->op_pmflags & PMf_ONCE) NOOP;
+            else p->rx = (REGEXP *)keep_text(aTHX_ r, SvREFCNT_inc_simple_NN((SV *)rx));
+                        p->fills = RX_MINLEN(rx) > 0;
+            p->sure = sure_groups(RX_PRECOMP(rx), RX_PRECOMP(rx) + RX_PRELEN(rx), cBOOL(RX_EXTFLAGS(rx) & RXf_PMf_EXTENDED), p->n,
+                                  get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_RESTRICTED_CHARSET || get_regex_charset(RX_EXTFLAGS(rx)) == REGEX_ASCII_MORE_RESTRICTED_CHARSET, &p->digits);
             if (names && HvUSEDKEYS(names)) {
                 p->names = TAKE(&r->memory, HvUSEDKEYS(names), group_name);
                 hv_iterinit(names);
@@ -1166,6 +1198,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             to->constant = of_type(all);
             break;
         }
+        to->is_number = sv && SvNIOKp(sv);
         if (sv && SvROK(sv)) to->data = keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(sv));
         to->constant = sv && SvOK(sv) && !SvROK(sv) ? of_text(aTHX_ r, sv_mortalcopy(sv)) : of_type(type_of(aTHX_ sv));
         break;
@@ -1848,6 +1881,7 @@ captured(pTHX_ const rhei *r, const state *s, U32 which)
 {
     const leaf *l = find(s->map, MATCHED);
     type_t t = l ? NONE : UNDEF;
+    bool is_clean = TRUE;
     U32 i, k, j;
     atom m;
     /* the undef of a group that the pattern has not, or may pass over, is one that the program wrote */
@@ -1865,8 +1899,13 @@ captured(pTHX_ const rhei *r, const state *s, U32 which)
             }
             t |= it;
         }
-        else t |= which > p->n ? UNSET : IS_SURE(p, which) ? STR : STR | UNSET;
+        else {
+            t |= which > p->n ? UNSET : IS_SURE(p, which) ? STR : STR | UNSET;
+            if (which < 63 && p->digits >> which & 1) continue;
+        }
+        is_clean = FALSE;
     }
+    if (is_clean && t & STR) t |= CLEAN;
     return of_type(t);
 }
 
@@ -2182,7 +2221,7 @@ in_env(const rhei *r, atom a)
 static value_t
 as_env(value_t v)
 {
-    return of_type((v.type & ~(REFS | BOOL_ | GLOB | DUAL | LISTED | WORD)) | STR);
+    return of_type((v.type & ~(REFS | BOOL_ | GLOB | DUAL | LISTED | CLEAN | WORD)) | STR);
 }
 
 static bool
@@ -3803,7 +3842,7 @@ is_qr(const rhei *r, atom a)                /* or one that was there before the 
 static type_t
 look(const rhei *r, const state *s, value_t v)
 {
-    type_t t = v.type & ~(REF_ | LISTED);
+    type_t t = v.type & ~(REF_ | LISTED | CLEAN);
     U32 i, k;
     atom a, c;
     bool some = FALSE;              /* one of them is there */
@@ -3862,7 +3901,7 @@ all_converted(pTHX_ rhei *r, state *s, items is)
             EACH(r, e->cells, n, c) if (c != ABSENT) {
                 value_t v = content(aTHX_ r, s, c);
                 if (!(v.type & WORD)) continue;
-                v.type |= STR;
+                v.type = (v.type & ~CLEAN) | STR;
                 put_value(aTHX_ r, s, c, v);
             }
         }
@@ -3883,7 +3922,7 @@ converted(pTHX_ rhei *r, state *s, items is)
     EACH(r, i->e.cells, k, c) {
         v = content(aTHX_ r, s, c);
         if (c == ABSENT || !(v.type & WORD)) continue;
-        v.type |= STR;
+        v.type = (v.type & ~CLEAN) | STR;
         if (!i->e.fixed && r->sets[i->e.cells].n == 1 && !r->atoms[c].many) v.type &= ~WORD;
         put_value(aTHX_ r, s, c, v);
     }
@@ -3893,7 +3932,7 @@ converted(pTHX_ rhei *r, state *s, items is)
 static type_t
 sum_of(OPCODE type, type_t a, type_t b)
 {
-    const type_t both = (a | b) & ~LISTED;
+    const type_t both = (a | b) & ~(LISTED | CLEAN);
     const bool inf_and_inf = a & b & INF_, inf_and_int = (a & INF_ && b & (WHOLE | UNDEFS)) || (b & INF_ && a & (WHOLE | UNDEFS));
     switch (type) {
     case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY:
@@ -4106,7 +4145,7 @@ open_my(pTHX_ rhei *r, state *s, const op_t *o, int var)
 static bool
 may_write(const char *name)
 {
-    static const char *const ONES[] = { "$/", "$\\", "$,", "$|", "$@", "$!", "$?", "$0", "$^W" };
+    static const char *const ONES[] = { "$/", "$\\", "$,", "$|", "$@", "$!", "$?", "$0", "$^W", "$\"", "$." };
     unsigned i;
     for (i = 0; i < C_ARRAY_LENGTH(ONES); i++) if (strEQ(name, ONES[i])) return TRUE;
     return FALSE;
@@ -4179,6 +4218,7 @@ kind_as_type(int kind)
 static atom
 glob_atom(pTHX_ rhei *r, GV *gv)
 {
+    if (gv && GvNAMELEN(gv) > 2 && strEQ(GvNAME(gv) + GvNAMELEN(gv) - 2, "::")) { give_up(aTHX_ r, "a use of the names of a package"); return 0; }
     return gv && slot_of(aTHX_ r, gv, '$') >= 0 ? atom_by(aTHX_ r, BY_SV, GLOB_, PTR2UV(gv), 0) : 0;
 }
 
@@ -4218,7 +4258,7 @@ full_name(pTHX_ const op_t *o, SV *text)
     static const char *const MAINS[] = { "ENV", "INC", "ARGV", "ARGVOUT", "SIG", "STDIN", "STDOUT", "STDERR", "_" };
     const char *at = SvPV_nolen(text);
     unsigned i;
-    if (*at == '*') at++;
+    if (*at == '*' && SvCUR(text) > 2) at++;
     if (!isIDFIRST_utf8_safe((const U8 *)at, (const U8 *)SvEND(text)) && strnNE(at, "::", 2)) return NULL;
     if (strstr(at, "::") || strchr(at, '\'')) return Perl_newSVpvf(aTHX_ "%s", at);
     for (i = 0; i < C_ARRAY_LENGTH(MAINS); i++) if (strEQ(at, MAINS[i])) return Perl_newSVpvf(aTHX_ "main::%s", at);
@@ -5074,7 +5114,6 @@ local_element(pTHX_ rhei *r, state *s, const op_t *o, const item *in, value_t in
     return got;
 }
 
-/* aelem and helem: the container, and then the index or key. */
 /* The caller may write to what this sub gives. */
 static bool
 gives_places(const rhei *r)
@@ -5084,6 +5123,7 @@ gives_places(const rhei *r)
     return f && f->places;
 }
 
+/* aelem and helem: the container, and then the index or key. */
 static items
 elem(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -5144,7 +5184,7 @@ slice(pTHX_ rhei *r, state *s, op_t *o, bool with_keys)
     pin p;
     list_t *l;
     U32 i;
-    const bool lval = cBOOL(o->flags & OPf_MOD);
+    const bool lval = o->flags & OPf_MOD || (o->private & OPpMAYBE_LVSUB && gives_places(r));
     if (!b || !is_holder(b) || (o->private & OPpLVAL_INTRO && with_keys)) { no_rule(aTHX_ r, o); return NOTHING; }
     is[0] = op(aTHX_ r, s, a);
     if (match_holder(r, b) && !with_keys && want_of(r, o) == G_LIST) {
@@ -5226,6 +5266,10 @@ target_of(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     }
     is = o->var >= 0 && r->vars[o->var].perls && r->vars[o->var].name[0] == '$' ? cells_at(aTHX_ r, just(aTHX_ r, WORLD), 0, 0) : op(aTHX_ r, s, o);
+    if (!s->dead && o->type == OP_ENTERSUB && (!is.last || is.last->kind != ONE || !is.last->e.cells)) {
+        give_up(aTHX_ r, is.last && is.last->kind == LIST ? "a list that an lvalue sub gives, in an assignment" : "an lvalue sub that gives no variable");
+        return NOTHING;
+    }
     if (!s->dead && is.last && !is.last->e.cells) s->dead = TRUE;
     return is;
 }
@@ -5945,7 +5989,9 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
             is = op(aTHX_ r, s, k);
             v = scalar_of(aTHX_ r, s, is);
             if (!is.last) break;
-            fork_on(aTHX_ r, s, no, is, limit(aTHX_ r, v, NUMBER & ~FALSE_ | STR | DUAL), limit(aTHX_ r, v, ~(type_t)(TRUE_ | INT | FLOAT)), if_yes, if_no);
+            value_t yes_n = limit(aTHX_ r, v, NUMBER & ~FALSE_ | STR | DUAL);
+            if (yes_n.type & STR) yes_n.type |= CLEAN;
+            fork_on(aTHX_ r, s, no, is, yes_n, limit(aTHX_ r, v, ~(type_t)(TRUE_ | INT | FLOAT)), if_yes, if_no);
             *if_yes = value(aTHX_ r, TRUE_);
             *if_no = value(aTHX_ r, FALSE_);
             return;
@@ -7045,11 +7091,15 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     sub_t *sub = r->sub_at[r->atoms[code].b];
     run *of;
     int v;
-    const bool places = sub->gives_places && o->type == OP_ENTERSUB && o->flags & OPf_MOD;
+    const bool places = sub->gives_places && o->type == OP_ENTERSUB && (o->flags & OPf_MOD || (o->private & OPpENTERSUB_INARGS && gives_places(r)));
+    const U32 holds = r->holds;
     const int depth = DEPTH(s);
     const atom name = r->vars[r->args].key;
     const knowledge known = known_now(r, s);
     op_t *const caller = r->caller;
+    r->holds = 0;
+    sub->unheld |= ~holds;
+    sub->held |= holds;
     if (sub->is_c) return call_c(aTHX_ r, s, o, sub->cv, args);
     if (sub->cannot) {
         give_up(aTHX_ r, "%s, which cannot be read: %s", SvPV_nolen(sub->full), SvPV_nolen(sub->cannot));
@@ -7433,8 +7483,8 @@ default_value(pTHX_ rhei *r, state *s, op_t *o)
     v.set = without(aTHX_ r, v.set, ABSENT);
     has = v;
     if (o->private & OPpARG_IF_UNDEF) has = limit(aTHX_ r, v, ~(type_t)UNDEFS);
-    if (o->private & OPpARG_IF_FALSE) has = that_is(aTHX_ r, v, TRUE, FALSE);
-    less = o->private & OPpARG_IF_UNDEF ? limit(aTHX_ r, v, UNDEFS) : o->private & OPpARG_IF_FALSE ? that_is(aTHX_ r, v, FALSE, FALSE) : NOTHING_YET;
+    if (o->private & OPpARG_IF_FALSE) has = that_is(aTHX_ r, v, TRUE, TRUE);
+    less = o->private & OPpARG_IF_UNDEF ? limit(aTHX_ r, v, UNDEFS) : o->private & OPpARG_IF_FALSE ? that_is(aTHX_ r, v, FALSE, TRUE) : NOTHING_YET;
     given = copy_state(aTHX_ r, s);
     if (!has.type) given->dead = TRUE;
     if (!missing && !less.type) s->dead = TRUE;
@@ -7513,7 +7563,7 @@ with_handle(pTHX_ rhei *r, state *s, op_t *o, const char *kinds, bool is_made)
         const type_t t = of_list(aTHX_ r, s, l) | MAYBE_NONE(l);
         if (o->type == OP_OPEN && ++n == 2 && !only_reads && t & (WILD | KNOWN)) { give_up(aTHX_ r, "open on a reference"); return FALSE; }     /* what is written goes to a variable */
         if (*kinds == 'w') { if (is->last) write_item(aTHX_ r, s, is->last, with_type(aTHX_ r, limit(aTHX_ r, scalar_of(aTHX_ r, s, *is), ~(type_t)UNDEFS), STR)); }        /* (or it was not read, but undef is "" then) */
-        else if (*kinds && !(o->type == OP_OPEN && k->type == OP_UNDEF && !k->first)) takes(k, o, t, *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);        /* (undef: a file without a name) */
+        else if (*kinds && !(o->type == OP_OPEN && k->type == OP_UNDEF && !k->first)) takes(k, o, t, *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING & ~(type_t)(only_reads && n == 2 ? REFS : NONE), *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);        /* (undef: a file without a name) */
         if (*kinds == 'n') converted(aTHX_ r, s, *is);
         if (*kinds && kinds[1] != '*') kinds++;
     }
@@ -7989,6 +8039,31 @@ static const CV *sub_in(pTHX_ HV *stash, SV *name, bool *stub);
 static void set_autoload(pTHX_ rhei *r, state *s, HV *stash, SV *as, bool surely);
 static bool written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *gave);
 
+/* The arguments of the call o are held to what the sub asks of them, up to the first that may be none or several. */
+static void
+hold(pTHX_ rhei *r, op_t *o, sub_t *sub, op_t *first, op_t *last, const items *is)
+{
+    op_t *k;
+    U32 bit = 1, i;
+    r->holds = 0;
+    for (k = first; k != last && bit; k = k->sibling, is++) {
+        if (k->type == OP_PUSHMARK) continue;
+        if (!is->last || is->first != is->last || is->last->kind != ONE) break;
+        r->holds |= bit;
+        bit <<= 1;
+    }
+    for (i = 0; i < o->ncallees && o->callees[i] != sub; i++) NOOP;
+    if (i == o->ncallees) {
+        sub_t **all = TAKE(&r->memory, i + 1, sub_t *);
+        Copy(o->callees, all, i, sub_t *);
+        all[i] = sub;
+        o->callees = all;
+        o->ncallees++;
+        o->held = r->holds;
+    }
+    else o->held &= r->holds;
+}
+
 static items
 call(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -8025,7 +8100,11 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     if (s->dead) return NOTHING;
     if (changed_sub(aTHX_ r, s, what->callee)) { give_up(aTHX_ r, "a call of %s, which its arguments give another body", GvNAME(gv)); return NOTHING; }
     for (k = first, i = 0; k != last; k = k->sibling, i++) {        /* the call gets the variables, as they are now */
-        if (k->type != OP_PUSHMARK) k->has |= of_list(aTHX_ r, s, read_list(aTHX_ r, s, is[i]));
+        if (k->type != OP_PUSHMARK) {
+            const type_t t = of_list(aTHX_ r, s, read_list(aTHX_ r, s, is[i]));
+            k->has |= t;
+            if (is[i].last && is[i].last->kind == ONE && (scalar_of(aTHX_ r, s, is[i]).type & (STR | CLEAN)) == STR) k->is_doubtful = TRUE;
+        }
         append(&all, is[i]);
     }
     if (c_sub_of(aTHX_ cv, gv) && !o->asked) {
@@ -8059,6 +8138,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     }
     may_die(aTHX_ r, s);
+    if (o->flags & OPf_STACKED) hold(aTHX_ r, o, found, first, last, is);
     all = call_sub(aTHX_ r, s, code_for(aTHX_ r, cv, found), o->flags & OPf_STACKED ? &all : NULL, o, want_of(r, o));
     if (!s->dead) may_die(aTHX_ r, s);
     return all;
@@ -8074,6 +8154,7 @@ call_c(pTHX_ rhei *r, state *s, const op_t *by, const CV *cv, const items *args)
     items all = args ? *args : cells_at(aTHX_ r, cells_in(aTHX_ r, s, first_atom(r, lead(aTHX_ r, s, r->args))), 0, 0), got = NOTHING, *is;
     pin p;
     U32 i, n;
+    if (c && !o->more && strchr("rR", c->how)) c = NULL;         /* perl compiled no $a and $b for it here */
     if (!args && (!c || !strchr("d=", c->how) || strpbrk(c->takes, "nswW"))) c = NULL;
     HOLD(r, p, &all, 1);
     if (c) {
@@ -8109,8 +8190,8 @@ call_c(pTHX_ rhei *r, state *s, const op_t *by, const CV *cv, const items *args)
 #define MOST_WAYS 64
 typedef struct { HV *at[MOST_KIN]; int n; bool sure, lacks; } kin;          /* lacks: one has no package */
                  /* a class and those before it, as perl goes through them */
-typedef struct { const CV *cv; SV *as; atom code; } way_in;                 /* as: the name for $AUTOLOAD, or NULL. code: if the program put it there */
-typedef struct { way_in at[MOST_WAYS]; int n; bool misses; HV *stub; } ways_in;     /* stub: the class where it is only declared */
+typedef struct { const CV *cv; SV *as; atom code; HV *in; } way_in;                 /* as: the name for $AUTOLOAD, or NULL. code: if the program put it there */
+typedef struct { way_in at[MOST_WAYS]; int n; bool misses, late; HV *stub; } ways_in;     /* late: there is one, or it is made later. stub: the class where it is only declared */
 typedef struct { set_t names; bool any, plain; } blessing;                  /* any: some class that is not known. plain: or no object */
 
 static blessing
@@ -8211,6 +8292,7 @@ add_way(pTHX_ rhei *r, ways_in *w, const CV *cv, SV *as, atom code)
     if (w->n == MOST_WAYS) { give_up(aTHX_ r, "a method of too many classes"); return; }
     w->at[w->n].cv = cv;
     w->at[w->n].code = code;
+    w->at[w->n].in = NULL;
     w->at[w->n++].as = as;
 }
 
@@ -8258,6 +8340,7 @@ find_method(pTHX_ rhei *r, state *s, SV *class, SV *name, bool is_super, bool ma
     const sub_t *sub;
     int i, turn;
     if (r->gave_up) return;
+    if (gv_stashsv(class, 0)) class = sv_2mortal(newSVhek(HvNAME_HEK(gv_stashsv(class, 0))));         /* main::P is P */
     if (k.n < MOST_KIN && gv_stashpvs("UNIVERSAL", 0)) k.at[k.n++] = gv_stashpvs("UNIVERSAL", 0);
     for (turn = 0; turn < (may_autoload ? 2 : 1); turn++) {
         SV *what = turn ? newSVpvs_flags("AUTOLOAD", SVs_TEMP) : name;
@@ -8280,7 +8363,8 @@ find_method(pTHX_ rhei *r, state *s, SV *class, SV *name, bool is_super, bool ma
             late = TRUE;
         }
     }
-    if (!late) w->misses = TRUE;            /* or it may: which parents there are is not sure */
+    if (late) w->late = TRUE;
+    else w->misses = TRUE;            /* or it may: which parents there are is not sure */
 }
 
 /* All subs of a name, whatever their package. */
@@ -8292,7 +8376,11 @@ add_named(pTHX_ rhei *r, const state *s, HV *stash, SV *name, ways_in *w, int de
     bool stub, stays;
     if (!add_changed(aTHX_ r, s, stash, name, w, &stays)) {
         const CV *cv = sub_in(aTHX_ stash, name, &stub);
-        if (cv) add_way(aTHX_ r, w, cv, NULL, 0);
+        if (cv) {
+            int n;
+            add_way(aTHX_ r, w, cv, NULL, 0);
+            for (n = 0; n < w->n; n++) if (w->at[n].cv == cv && !w->at[n].code) w->at[n].in = w->at[n].in && w->at[n].in != stash ? PL_defstash : stash;     /* (main: more than one) */
+        }
     }
     if (depth > 20 || !HvARRAY(stash)) return;
     all = HvARRAY(stash);
@@ -8346,9 +8434,9 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
             ways_in w;
             w.n = 0;
             w.stub = NULL;
-            w.misses = FALSE;
+            w.misses = w.late = FALSE;
             find_method(aTHX_ r, s, r->atoms[c].text, text, FALSE, FALSE, &w);
-            says |= (w.n || w.stub ? 1 : 0) | (w.misses ? 2 : 0);
+            says |= (w.n || w.stub ? 1 : 0) | (w.misses || w.late ? 2 : 0);
         }
         else if (how == IS_NAMED) says |= sv_eq(r->atoms[c].text, text) ? 1 : 2;
         else says |= strEQ(SvPV_nolen(r->atoms[c].text), "0") ? 2 : 1;
@@ -8437,6 +8525,8 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any)
         bool stub;
         all.n = 0;
         all.stub = NULL;
+        if (may_be_any) add_named(aTHX_ r, s, PL_defstash, newSVpvs_flags("((", SVs_TEMP), &all, 0);
+        if (all.n) { give_up(aTHX_ r, "an object of a class that may get a parent which overloads operators"); return; }
         add_named(aTHX_ r, s, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &all, 0);
         for (i = 0; i < all.n; i++)
             if (find_sub(r, all.at[i].cv) && !sub_in(aTHX_ CvSTASH(all.at[i].cv), newSVpvs_flags("DESTROY", SVs_TEMP), &stub))
@@ -8789,7 +8879,7 @@ name_for_autoload(pTHX_ const rhei *r, HV *stash, SV *method)
     SV *class = sv_2mortal(newSVhek(HvNAME_HEK(stash)));
     const HE *kids = PL_isarev ? hv_fetch_ent(PL_isarev, class, 0, 0) : NULL;
     int i;
-    if (stash == PL_defstash || (kids && HvTOTALKEYS((HV *)HeVAL(kids)))) return NULL;
+    if (stash == PL_defstash || strEQ(HvNAME(stash), "UNIVERSAL") || (kids && HvTOTALKEYS((HV *)HeVAL(kids)))) return NULL;
     for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) return NULL;
     return sv_2mortal(Perl_newSVpvf(aTHX_ "%" SVf "::%" SVf, SVfARG(class), SVfARG(method)));
 }
@@ -8845,6 +8935,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
             bool any;
             w.n = 0;
             w.stub = NULL;
+            w.late = FALSE;
             w.misses = b.plain || of.type & UNDEFS;
             if (!known_texts(aTHX_ r, which, &texts)) { give_up(aTHX_ r, "a name that is made at run time"); return TRUE; }
             any = b.any || of.type & (WILD | KNOWN | GLOB | DUAL);
@@ -8867,7 +8958,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
                 if (!sub) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
                 codes = both(aTHX_ r, codes, just(aTHX_ r, code_for(aTHX_ r, w.at[i].cv, sub)));
             }
-            *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), any ? ANY : w.misses ? UNDEF : NONE));
+            *gave = one_value(aTHX_ r, with_type(aTHX_ r, refs_to(aTHX_ r, codes), any ? ANY : w.misses || w.late ? UNDEF : NONE));
             return TRUE;
         }
     }
@@ -8995,8 +9086,8 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                 add_named(aTHX_ r, s, PL_defstash, name, &w, 0);
                 n = w.n;
                 add_named(aTHX_ r, s, PL_defstash, newSVpvs_flags("AUTOLOAD", SVs_TEMP), &w, 0);
-                for (; n < w.n; n++) if (!w.at[n].as && w.at[n].cv && CvGV(w.at[n].cv) && GvSTASH(CvGV(w.at[n].cv)))
-                    w.at[n].as = name_for_autoload(aTHX_ r, GvSTASH(CvGV(w.at[n].cv)), name);
+                for (; n < w.n; n++) if (!w.at[n].as && w.at[n].in)
+                    w.at[n].as = name_for_autoload(aTHX_ r, w.at[n].in, name);
                 w.misses = TRUE;
             }
         }
@@ -9126,7 +9217,7 @@ step(pTHX_ rhei *r, state *s, op_t *o, bool is_up, bool is_post)
     if (!is.last || is.last->kind != ONE || !is.last->e.cells) { give_up(aTHX_ r, "%s of no variable", PL_op_name[o->type]); return NOTHING; }
     if (o->first->var >= 0 && r->vars[o->first->var].perls) { give_up(aTHX_ r, "a write to %s", r->vars[o->first->var].name); return NOTHING; }
     v = taken(aTHX_ r, s, o->first, o, is, WILD | KNOWN, MAYBE_NUMBER);     /* perl does not warn about a string here */
-    t = v.type & ~LISTED;
+    t = v.type & ~(LISTED | CLEAN);
     write_item(aTHX_ r, s, is.last, of_type(step_of(t, is_up, FALSE)));
     if (!is_post) return is;
     return result(aTHX_ r, s, o, is_up && t & UNDEFS ? with_type(aTHX_ r, limit(aTHX_ r, v, ~(type_t)UNDEFS), INT) : v);
@@ -9163,6 +9254,16 @@ join_strings(pTHX_ rhei *r, state *s, op_t *o)
     if (o->between && o->between[n]) v = longer_text(aTHX_ r, o, v, of_text(aTHX_ r, o->between[n]));
     if (!o->between || !(v.type & LISTED)) v = of_type(STR);
     else v.type = STR | LISTED;
+    if (!target && is_append && o->var >= 0) {      /* $x .= '...', where perl has $x as a part of this op */
+        const value_t was = contents(aTHX_ r, s, lead(aTHX_ r, s, o->var));
+        op_t *old = o->first;
+        while (old && !(old->type == OP_NULL && old->was == OP_PADSV)) old = old->sibling;
+        if (old) {
+            old->var = o->var;
+            takes(old, o, look(r, s, was), WILD | KNOWN, NONE);
+        }
+        v = of_type(STR);
+    }
     if (!target) return result(aTHX_ r, s, o, v);
     if (is_append) {
         const items to = target_of(aTHX_ r, s, target);
@@ -9552,6 +9653,21 @@ simple_rule(OPCODE type)
     return NULL;
 }
 
+/* Does perl hold it as a number, and not as a string that reads as one? | and the like do another thing with two strings. */
+static bool
+is_held_as_number(const op_t *k, type_t t)
+{
+    switch (k->type) {
+    case OP_CONST:
+        return k->is_number;
+    case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY: case OP_DIVIDE: case OP_MODULO: case OP_POW: case OP_INT: case OP_HEX: case OP_OCT: case OP_ORD:
+    case OP_LENGTH: case OP_LEFT_SHIFT: case OP_RIGHT_SHIFT: case OP_NBIT_AND: case OP_NBIT_OR: case OP_NBIT_XOR: case OP_NCOMPLEMENT:
+        return !(t & ~(type_t)NUMBER);
+    default:
+        return t && !(t & ~(type_t)(TRUE_ | FALSE_));
+    }
+}
+
 static items
 simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
 {
@@ -9563,7 +9679,7 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
     const bool is_assign = o->flags & OPf_STACKED && k && k->flags & OPf_MOD;       /* |= and so on */
     const bool by_kind = o->type == OP_BIT_AND || o->type == OP_BIT_OR || o->type == OP_BIT_XOR || o->type == OP_COMPLEMENT;       /* of strings, if all are */
     const bool from_undef = is_assign && (o->type == OP_BIT_OR || o->type == OP_BIT_XOR || o->type == OP_NBIT_OR || o->type == OP_NBIT_XOR || o->type == OP_SBIT_OR || o->type == OP_SBIT_XOR);
-    type_t all = NONE;
+    bool is_held = FALSE;           /* one of them as a number */
     is = each_of(aTHX_ r, s, k, NULL);
     first = is;
     if (s->dead) return NOTHING;
@@ -9574,7 +9690,7 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
         if (!is->first && (k->type == OP_NULL || k->type == OP_PUSHMARK)) continue;
         l = read_list(aTHX_ r, s, *is);
         t = of_list(aTHX_ r, s, l) | (l->always && *what != 'a' ? NONE : DUAL);        /* (sprintf may not use one) */
-        all |= t;
+        if (is_held_as_number(k, t)) is_held = TRUE;
         if (*what == 'a') all_converted(aTHX_ r, s, *is);
         if (*what == 'u') {
             if (t & UNDEFS) gives |= UNDEF;
@@ -9586,7 +9702,10 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
         if (is_number) converted(aTHX_ r, s, *is);
         if (*what && what[1] != '*') what++;
     }
-    if (by_kind && !(all & ~(type_t)(WHOLE | FLOAT | UNDEFS | LISTED))) gives = INT;
+    if (by_kind && is_held) {
+        gives = INT;
+        for (k = o->first; k; k = k->sibling) if (k->taker == o) k->bad |= TEXTS & NOT_A_NUMBER;
+    }
     if (is_assign) {
         if (!first->last || first->last->kind != ONE || !first->last->e.cells) { no_rule(aTHX_ r, o); return NOTHING; }
         if (o->first->var >= 0 && r->vars[o->first->var].perls) { give_up(aTHX_ r, "a write to %s", r->vars[o->first->var].name); return NOTHING; }
@@ -9640,6 +9759,43 @@ only_pattern(const rhei *r, set_t patterns)
 }
 
 /* A match or a substitution: s is where it matched, and *no where it did not. */
+/* What a substitution makes of texts that are known, where there was something to replace. *rest: the value where there was nothing, without a text if there always was. */
+static value_t
+substituted(pTHX_ rhei *r, op_t *o, value_t was, value_t with, value_t *rest)
+{
+    set_t texts, news, to = 0, left = 0;
+    U32 i;
+    atom a;
+    value_t v = of_type(STR);
+    if (!o->pat->rx || !known_texts(aTHX_ r, was, &texts) || !known_texts(aTHX_ r, with, &news) || r->sets[news].n != 1 || r->sets[o->made].n > 4 * MOST_TEXTS) return v;
+    EACH(r, texts, i, a) {
+        SV *text = r->atoms[a].text, *new = newSVpvs_flags("", SVs_TEMP);
+        char *start = SvPV_nolen(text), *at = start, *end = SvEND(text);
+        const SV *put = r->atoms[r->sets[news].at[0]].text;
+        bool found = FALSE;
+        if (SvUTF8(text) || SvUTF8(put)) return v;
+        while (pregexec(o->pat->rx, at, end, start, 0, text, 0)) {
+            const SSize_t from = RX_OFFS_START(o->pat->rx, 0) , past = RX_OFFS_END(o->pat->rx, 0);
+            if (past <= from || start + from < at) return v;
+            sv_catpvn(new, at, start + from - at);
+            sv_catsv(new, (SV *)put);
+            at = start + past;
+            found = TRUE;
+            if (!o->pat->all || at >= end) break;
+        }
+        if (!found) { left = both(aTHX_ r, left, just(aTHX_ r, a)); continue; }
+        sv_catpvn(new, at, end - at);
+        if (SvCUR(new) > 200) return v;
+        to = both(aTHX_ r, to, just(aTHX_ r, atom_of_text(aTHX_ r, new)));
+    }
+    o->made = both(aTHX_ r, o->made, to);
+    if (was.type & LISTED && !(was.type & (UNDEFS | BOOL_))) rest->set = left;
+    if (!to) return v;
+    v.type |= LISTED;
+    v.set = to;
+    return v;
+}
+
 static void
 try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *lost)
 {
@@ -9648,7 +9804,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     const pattern *p;
     items is, to = NOTHING;
     set_t ids;
-    value_t was;
+    value_t was, new = of_type(STR);
     pin pinned, pinned2;
     U32 i;
     *won = *lost = NOTHING;
@@ -9685,6 +9841,15 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         taken(aTHX_ r, s, by, o, to, NOT_A_STRING, MAYBE_STRING);
         by->has |= DUAL;
     }
+    if (by && !code && o->type == OP_SUBST) {
+        value_t rest = was;
+        new = substituted(aTHX_ r, o, was, scalar_of(aTHX_ r, s, to), &rest);
+        if (!rest.set && was.set) (*no)->dead = TRUE;
+        else if (rest.set != was.set && is.last && is.last->kind == ONE) {
+            item one = *is.last;
+            know(aTHX_ r, *no, &one, rest);
+        }
+    }
     LET_GO(r, pinned2);
     if (o->type == OP_MATCH) {
         if (want != G_LIST) {
@@ -9717,7 +9882,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     }
     LET_GO(r, pinned);
     if (o->pat->keeps) {
-        *won = value(aTHX_ r, STR);
+        *won = one_value(aTHX_ r, new);
         *lost = one_value(aTHX_ r, was);            /* the variable itself, and no copy */
         if (is.last && is.last->kind == ONE && is.last->e.cells) {
             lost->first->e.cells = is.last->e.cells;
@@ -9725,7 +9890,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         }
         return;
     }
-    if (is.last && is.last->kind == ONE && is.last->e.cells) write_item(aTHX_ r, s, is.last, of_type(STR));
+    if (is.last && is.last->kind == ONE && is.last->e.cells) write_item(aTHX_ r, s, is.last, new);
     *won = value(aTHX_ r, INT);
     *lost = value(aTHX_ r, FALSE_);
 }
@@ -10257,7 +10422,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
                 if (s->dead || r->gave_up) return NOTHING;
                 if (!is.last || !is.last->e.cells) { no_rule(aTHX_ r, o); return NOTHING; }
                 v = taken(aTHX_ r, s, k, o, is, NOT_A_STRING, MAYBE_STRING);
-                write_item(aTHX_ r, s, is.last, of_type((v.type & ~(LISTED | (is_chomp ? NONE : REFS | (NUMBER & ~FALSE_) | WORD))) | STR));
+                write_item(aTHX_ r, s, is.last, of_type((v.type & ~(LISTED | (is_chomp ? NONE : CLEAN) | (is_chomp ? NONE : REFS | (NUMBER & ~FALSE_) | WORD))) | STR));
                 if (is_chomp && v.type & REF_) write_item(aTHX_ r, s, is.last, with_type(aTHX_ r, v, STR));
                 continue;
             }
@@ -10294,7 +10459,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         is = op(aTHX_ r, s, k);
         if (s->dead) return NOTHING;
         v = taken(aTHX_ r, s, k, o, is, NOT_A_NUMBER & ~WORD, MAYBE_NUMBER);
-        t = step_of(v.type & ~LISTED, FALSE, TRUE);
+        t = step_of(v.type & ~(LISTED | CLEAN), FALSE, TRUE);
         if (o->type == OP_I_NEGATE && t & FLOAT) t = (t & ~FLOAT) | INT;
         return result(aTHX_ r, s, o, of_type(t));
     case OP_STRINGIFY:
@@ -10457,6 +10622,7 @@ bring(pTHX_ rhei *r, state *s, const node *before, const node *after, bool is_fi
     now = find(s->map, after->key);
     if (now && !(is_first && !r->atoms[after->key].many && meet_leaves(aTHX_ r, now, was) == now && meet_leaves(aTHX_ r, was, now) == was)) to = meet_leaves(aTHX_ r, now, to);
     put(aTHX_ r, s, to);
+    if (r->atoms[after->key].how == BY_VAR && r->vars[r->atoms[after->key].a].twin) put_name(aTHX_ r, s, after->key, to->v.set);        /* one glob with two names */
 }
 
 static bool
@@ -12344,6 +12510,390 @@ follow(pTHX_ rhei *r)
     r->is_late = FALSE;
 }
 
+/* ---- what a sub asks of an argument
+ *
+ * This is found from the ops of the sub alone, once they are read. A way through the sub is what the ops on it ask; ways that
+ * ask the same are one. What is not understood ends the interest in the argument, and then the finding is in the sub, as before. */
+
+#define MOST_ASKS 24
+
+typedef struct {
+    type_t bad, may, sure;          /* what does not fit, or may not. sure: and nothing can end the sub before it is read, or no such value comes here */
+    int var;                        /* the variable that has it, or -1 */
+    int at;                         /* its place in @_ now, or -1 */
+    bool used, may_end;
+    const op_t *why[3];             /* the first op that asks: of undef, of a text, of a reference */
+    const op_t *doubt;              /* the first for which any string may be wrong */
+} way;
+typedef struct { way at[MOST_ASKS]; int n; bool lost; } ways;
+typedef struct { ways out, left; } leaving;         /* those that leave the sub, and those that leave a loop */
+
+static const type_t WHYS[] = { UNDEFS, TEXTS, KNOWN };
+
+static void
+add_a_way(ways *to, const way *w)
+{
+    int i;
+    for (i = 0; i < to->n; i++) {
+        way *old = &to->at[i];
+        if (old->bad == w->bad && old->may == w->may && old->var == w->var && old->at == w->at && old->used == w->used && old->may_end == w->may_end) { old->sure &= w->sure; return; }
+    }
+    if (to->n == MOST_ASKS) to->lost = TRUE;
+    else to->at[to->n++] = *w;
+}
+
+static void
+add_ways(ways *to, const ways *from)
+{
+    int i;
+    for (i = 0; i < from->n; i++) add_a_way(to, &from->at[i]);
+    to->lost |= from->lost;
+}
+
+/* Is it the value of the argument, as it came? */
+static bool
+is_param(const rhei *r, const op_t *k, const way *w)
+{
+    if (k->type == OP_NULL && k->first && !k->first->sibling) return is_param(r, k->first, w);
+    if (k->type == OP_PADSV) return k->var >= 0 && k->var == w->var && !(k->private & OPpLVAL_INTRO);
+    if (w->at < 0) return FALSE;
+    if (k->type == OP_SHIFT) return w->at == 0 && (!k->first || k->first->var == r->args) && (k->first || k->var < 0 || k->var == r->args);
+    if (k->type == OP_AELEM && k->first && k->first->var == r->args && k->first->sibling && k->first->sibling->type == OP_CONST && !(k->private & OPpLVAL_INTRO)) {
+        const members m = r->sets[k->first->sibling->constant.set];
+        return m.n == 1 && atoi(SvPVX(r->atoms[m.at[0]].text)) == w->at;
+    }
+    return FALSE;
+}
+
+static void
+ask_of(way *w, const op_t *why, const way *inner, type_t bad, type_t may, type_t sure)
+{
+    unsigned i;
+    for (i = 0; i < 3; i++) if (bad & ~w->bad & WHYS[i] && !w->why[i]) w->why[i] = inner ? inner->why[i] : why;
+    if (may & STR && !w->doubt) w->doubt = inner ? inner->doubt : why;
+    w->may = (w->may | may) & ~(w->bad | bad);
+    w->bad |= bad;
+    if (!w->may_end) w->sure |= sure;
+    w->used = TRUE;
+}
+
+/* A test leaves only the other ones. */
+static void
+leave(way *w, type_t gone)
+{
+    w->bad |= gone;
+    w->sure |= gone;
+    w->may &= ~gone;
+}
+
+static bool wants(pTHX_ rhei *r, sub_t *sub, U32 n, way *all);
+static void go_on(pTHX_ rhei *r, op_t *o, ways *s, leaving *l, const sub_t *sub, U32 n);
+
+static void
+through(pTHX_ rhei *r, op_t *k, const op_t *end, ways *s, leaving *l, const sub_t *sub, U32 n)
+{
+    for (; k && k != end; k = k->sibling) go_on(aTHX_ r, k, s, l, sub, n);
+}
+
+/* Both ways out of a test: s for what is true, and no for what is false. */
+static void
+test_ways(pTHX_ rhei *r, op_t *o, ways *s, ways *no, leaving *l, const sub_t *sub, U32 n)
+{
+    op_t *k = o->first;
+    int i;
+    while (o->type == OP_NULL && k && !k->sibling && !IS_STATEMENT(o)) { o = k; k = o->first; }
+    if (o->type == OP_NOT && k) {
+        ways yes;
+        test_ways(aTHX_ r, k, s, no, l, sub, n);
+        yes = *s;
+        *s = *no;
+        *no = yes;
+        return;
+    }
+    if ((o->type == OP_AND || o->type == OP_OR) && k && k->sibling) {
+        ways other;
+        test_ways(aTHX_ r, k, s, &other, l, sub, n);
+        if (o->type == OP_AND) {
+            test_ways(aTHX_ r, k->sibling, s, no, l, sub, n);
+            add_ways(no, &other);
+        }
+        else {
+            ways yes = *s;
+            *s = other;
+            test_ways(aTHX_ r, k->sibling, s, no, l, sub, n);
+            add_ways(s, &yes);
+        }
+        return;
+    }
+    if ((o->type == OP_DEFINED || o->type == OP_REF) && k && !k->sibling) {
+        const type_t gone = o->type == OP_REF ? ~(type_t)REFS : UNDEFS;
+        *no = *s;
+        for (i = 0; i < s->n; i++) if (is_param(r, k, &s->at[i])) {
+            leave(&s->at[i], gone);
+            leave(&no->at[i], ~gone);
+        }
+        if (k->type != OP_PADSV) { go_on(aTHX_ r, k, s, l, sub, n); go_on(aTHX_ r, k, no, l, sub, n); }
+        return;
+    }
+    if (o->type == OP_PADSV) {
+        *no = *s;
+        for (i = 0; i < s->n; i++) if (is_param(r, o, &s->at[i])) {
+            leave(&s->at[i], UNDEFS | FALSE_);
+            leave(&no->at[i], REFS | TRUE_);
+        }
+        return;
+    }
+    go_on(aTHX_ r, o, s, l, sub, n);
+    *no = *s;
+    if (o->asks_number && k) {
+        op_t *a = k->type == OP_NULL && k->was == OP_LIST ? k->first : k;
+        for (; a; a = a->sibling) for (i = 0; i < s->n; i++) if (a->type == OP_PADSV && is_param(r, a, &s->at[i])) leave(&s->at[i], ~(type_t)NUMBER);
+    }
+}
+
+/* Some ops run any number of times, or not to their end. */
+static void
+perhaps(pTHX_ rhei *r, op_t *k, ways *s, leaving *l, const sub_t *sub, U32 n)
+{
+    ways in = *s;
+    int i;
+    through(aTHX_ r, k, NULL, &in, l, sub, n);
+    add_ways(s, &in);
+    for (i = 0; i < s->n; i++) s->at[i].may_end = TRUE;
+}
+
+static void
+call_asks(pTHX_ rhei *r, op_t *o, ways *s, const sub_t *sub, U32 at)
+{
+    op_t *k = o->first;
+    U32 n = 0, c;
+    int i;
+    if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
+    for (; k; k = k->sibling) {
+        if (k->type == OP_PUSHMARK) continue;
+        for (i = 0; i < s->n; i++) {
+            way *w = &s->at[i];
+            if (!is_param(r, k, w)) continue;
+            if (k->type == OP_PADSV && o->held & (U32)1 << n) for (c = 0; n < 32 && c < o->ncallees; c++) {
+                way asked;
+                if (!wants(aTHX_ r, o->callees[c], n, &asked)) break;
+                ask_of(w, k, &asked, asked.bad, asked.may, o->ncallees == 1 ? asked.sure : NONE);
+                k->param_of = sub;
+                k->param = at;
+            }
+            w->var = -1;                                /* the sub that is called may write it */
+        }
+        n++;
+    }
+}
+
+static void
+go_on(pTHX_ rhei *r, op_t *o, ways *s, leaving *l, const sub_t *sub, U32 n)
+{
+    op_t *k = o->first;
+    ways no, before;
+    int i, v;
+    if (!s->n) return;
+    switch (o->type) {
+    case OP_AND: case OP_OR:
+        test_ways(aTHX_ r, k, s, &no, l, sub, n);
+        before = *s;
+        if (o->type == OP_AND) { through(aTHX_ r, k->sibling, NULL, s, l, sub, n); add_ways(s, &no); }
+        else { through(aTHX_ r, k->sibling, NULL, &no, l, sub, n); add_ways(s, &no); }
+        return;
+    case OP_DOR:
+        go_on(aTHX_ r, k, s, l, sub, n);
+        no = *s;
+        for (i = 0; i < s->n; i++) if (k->type == OP_PADSV && is_param(r, k, &s->at[i])) {
+            leave(&s->at[i], UNDEFS);
+            leave(&no.at[i], ~(type_t)UNDEFS);
+        }
+        through(aTHX_ r, k->sibling, NULL, &no, l, sub, n);
+        add_ways(s, &no);
+        return;
+    case OP_COND_EXPR:
+        test_ways(aTHX_ r, k, s, &no, l, sub, n);
+        go_on(aTHX_ r, k->sibling, s, l, sub, n);
+        if (k->sibling->sibling) go_on(aTHX_ r, k->sibling->sibling, &no, l, sub, n);
+        add_ways(s, &no);
+        return;
+    case OP_ANDASSIGN: case OP_ORASSIGN: case OP_DORASSIGN:
+        no = *s;
+        for (i = 0; i < s->n; i++) if (k->type == OP_PADSV && k->var == s->at[i].var && k->var >= 0) {
+            const type_t gone = o->type == OP_DORASSIGN ? UNDEFS : UNDEFS | FALSE_;
+            leave(o->type == OP_ANDASSIGN ? &no.at[i] : &s->at[i], gone);        /* here it stays */
+            leave(o->type == OP_ANDASSIGN ? &s->at[i] : &no.at[i], o->type == OP_DORASSIGN ? ~gone : REFS | TRUE_);
+            (o->type == OP_ANDASSIGN ? s : &no)->at[i].var = -1;
+        }
+        if (k->type != OP_PADSV) go_on(aTHX_ r, k, s, l, sub, n);
+        through(aTHX_ r, k->sibling, NULL, o->type == OP_ANDASSIGN ? s : &no, l, sub, n);
+        add_ways(s, &no);
+        return;
+    case OP_LEAVELOOP: {
+        leaving in;
+        in.out = l->out;
+        in.left.n = 0;
+        in.left.lost = FALSE;
+        if (k && k->type == OP_ENTERITER) { go_on(aTHX_ r, k, s, &in, sub, n); k = k->sibling; }
+        perhaps(aTHX_ r, k, s, &in, sub, n);
+        add_ways(s, &in.left);
+        l->out = in.out;
+        add_ways(&l->left, &in.left);                   /* some leave a loop further out */
+        return;
+    }
+    case OP_LEAVETRY: case OP_LEAVETRYCATCH: case OP_PUSHDEFER: case OP_GREPSTART: case OP_MAPSTART: case OP_ANYSTART: case OP_SORT: case OP_SUBSTCONT: case OP_ONCE:
+        perhaps(aTHX_ r, k, s, l, sub, n);
+        return;
+    case OP_RETURN: case OP_DIE: case OP_EXIT: case OP_GOTO:
+        through(aTHX_ r, k, NULL, s, l, sub, n);
+        if (o->type == OP_GOTO || o->is_goto) for (i = 0; i < s->n; i++) s->at[i].may_end = TRUE;
+        add_ways(&l->out, s);
+        s->n = 0;
+        return;
+    case OP_LAST: case OP_NEXT: case OP_REDO:
+        through(aTHX_ r, k, NULL, s, l, sub, n);
+        add_ways(&l->left, s);
+        s->n = 0;
+        return;
+    case OP_ANONCODE: case OP_REFGEN: case OP_SREFGEN:
+        through(aTHX_ r, k, NULL, s, l, sub, n);
+        for (i = 0; i < s->n; i++) {
+            const sub_t *in = o->type == OP_ANONCODE && o->callee ? find_sub(r, (CV *)o->callee) : NULL;
+            if (o->type != OP_ANONCODE) continue;
+            for (v = 0; in && v < in->nsees; v++) if (in->sees[v] == s->at[i].var) s->at[i].var = -1;
+            if (!in) s->at[i].var = -1;
+        }
+        return;
+    case OP_ENTERSUB:
+        if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
+        for (; k; k = k->sibling) if (k->type != OP_PADSV) go_on(aTHX_ r, k, s, l, sub, n);
+        call_asks(aTHX_ r, o, s, sub, n);
+        for (i = 0; i < s->n; i++) s->at[i].may_end = TRUE;
+        return;
+    case OP_MULTIPARAM:
+        for (i = 0; i < s->n; i++) {
+            way *w = &s->at[i];
+            w->var = o->sig && w->at >= 0 && (U32)w->at < o->sig->n ? o->sig->vars[w->at] : -1;
+            w->at = -1;
+        }
+        return;
+    case OP_PARAMTEST:
+        no = *s;
+        no.n = 0;
+        for (i = 0; i < s->n; i++) if (o->var >= 0 && o->var == s->at[i].var && o->private & (OPpARG_IF_UNDEF | OPpARG_IF_FALSE)) {
+            way w = s->at[i];
+            leave(&w, o->private & OPpARG_IF_UNDEF ? ~(type_t)UNDEFS : REFS | TRUE_);
+            w.var = -1;
+            leave(&s->at[i], o->private & OPpARG_IF_UNDEF ? UNDEFS : UNDEFS | FALSE_);
+            add_a_way(&no, &w);
+        }
+        add_ways(s, &no);
+        return;
+    case OP_AASSIGN: {                                  /* my (...) = @_ */
+        op_t *right = k, *left = k ? k->sibling : NULL;
+        const op_t *from = right && right->type == OP_NULL && right->was == OP_LIST ? right->first : right, *to = left && left->type == OP_NULL && left->was == OP_LIST ? left->first : left;
+        if (from && from->type == OP_PUSHMARK) from = from->sibling;
+        if (from && from->type == OP_RV2AV && from->var == r->args && !from->sibling && left) {
+            for (i = 0; i < s->n; i++) {
+                way *w = &s->at[i];
+                const op_t *t = to;
+                int at = 0;
+                if (w->at < 0) continue;
+                for (; t; t = t->sibling) {
+                    if (t->type == OP_PUSHMARK) continue;
+                    if (t->type != OP_PADSV && t->type != OP_UNDEF) { t = NULL; break; }
+                    if (at++ == w->at) break;
+                }
+                w->var = t && t->type == OP_PADSV && t->private & OPpLVAL_INTRO ? t->var : -1;
+                w->at = -1;
+            }
+            return;
+        }
+        break;
+    }
+    case OP_SASSIGN: {                                  /* my $x = shift */
+        const op_t *to = k ? k->sibling : NULL;
+        if (to && to->type == OP_PADSV && to->private & OPpLVAL_INTRO && (k->type == OP_SHIFT || k->type == OP_AELEM)) {
+            for (i = 0; i < s->n; i++) if (s->at[i].at >= 0 && is_param(r, k, &s->at[i])) {
+                s->at[i].var = to->var;
+                s->at[i].at = -2;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    through(aTHX_ r, k, NULL, s, l, sub, n);
+    for (i = 0; i < s->n; i++) {
+        way *w = &s->at[i];
+        if (o->taker && is_param(r, o, w)) {
+            const bool is_write = o->flags & OPf_MOD && !(o->private & OPpDEREF);
+            if (!is_write && !(o->type == OP_NULL)) {
+                const type_t bad = o->bad & ~(type_t)(makes_ref(o) ? UNDEFS : NONE);
+                ask_of(w, o, NULL, bad, o->may, bad);
+                o->param_of = sub;
+                o->param = n;
+            }
+        }
+        if (o->type == OP_PADSV && o->var >= 0 && o->var == w->var && o->flags & OPf_MOD && !(o->private & (OPpDEREF | OPpLVAL_INTRO))) w->var = -1;       /* it is written, or something else leads to it */
+        if (w->at == -2) { if (o->type == OP_SASSIGN) w->at = -1; }
+        else if (w->at >= 0 && o->type == OP_SHIFT && (o->first ? o->first->var == r->args : o->var < 0 || o->var == r->args)) w->at--;
+        else if (w->at >= 0 && o->var == r->args && !(o->type == OP_AELEM || o->type == OP_SHIFT || o->type == OP_RV2AV || o->type == OP_GV)) w->at = -1;
+        switch (o->type) {
+        case OP_NULL: case OP_LINESEQ: case OP_SCOPE: case OP_LEAVE: case OP_ENTER: case OP_NEXTSTATE: case OP_DBSTATE: case OP_PUSHMARK: case OP_CONST: case OP_PADSV: case OP_PADAV: case OP_PADHV:
+        case OP_SASSIGN: case OP_AASSIGN: case OP_LIST: case OP_GV: case OP_RV2AV: case OP_RV2SV: case OP_RV2HV: case OP_SHIFT: case OP_AELEM: case OP_HELEM: case OP_ADD: case OP_SUBTRACT: case OP_MULTIPLY:
+        case OP_CONCAT: case OP_MULTICONCAT: case OP_STRINGIFY: case OP_EQ: case OP_NE: case OP_LT: case OP_GT: case OP_LE: case OP_GE: case OP_SEQ: case OP_SNE: case OP_LENGTH: case OP_UNDEF: case OP_ARGCHECK:
+        case OP_DEFINED: case OP_REF: case OP_NOT: case OP_JOIN:
+            break;
+        default:
+            w->may_end = TRUE;
+        }
+    }
+}
+
+/* What the sub asks of its argument number n, or FALSE if that is nothing. A value of all->sure is wrong whenever the sub runs. */
+static bool
+wants(pTHX_ rhei *r, sub_t *sub, U32 n, way *all)
+{
+    ways s;
+    leaving l;
+    int i;
+    bool is_first = TRUE;
+    Zero(all, 1, way);
+    if (sub->is_asked || sub->is_c || sub->is_method || sub->cannot || !sub->tree) return FALSE;
+    Zero(&s, 1, ways);
+    Zero(&l, 1, leaving);
+    s.n = 1;
+    s.at[0].var = -1;
+    s.at[0].at = (int)n;
+    sub->is_asked = TRUE;
+    through(aTHX_ r, sub->tree->first, NULL, &s, &l, sub, n);
+    sub->is_asked = FALSE;
+    add_ways(&s, &l.out);
+    if (s.lost || l.left.lost) return FALSE;
+    all->sure = ~(type_t)0;
+    for (i = 0; i < s.n; i++) {
+        const way *w = &s.at[i];
+        unsigned j;
+        all->sure &= w->sure;
+        if (!w->used && !w->bad) continue;
+        if (!(ANY & ~w->bad)) return FALSE;             /* nothing fits */
+        for (j = 0; j < 3; j++) if (!all->why[j]) all->why[j] = w->why[j];
+        if (!all->doubt) all->doubt = w->doubt;
+        if (is_first) { all->bad = w->bad; all->may = w->may; }
+        else {
+            const type_t fits = ~(all->bad | all->may) | ~(w->bad | w->may);
+            all->bad &= w->bad;
+            all->may = ~(fits | all->bad);
+        }
+        is_first = FALSE;
+        all->used |= w->used;
+    }
+    all->sure &= all->bad;
+    return all->used;
+}
+
 /* ---- the answer */
 
 static const char *
@@ -12354,7 +12904,7 @@ name_of(pTHX_ const rhei *r, const op_t *k)
         while (in->sibling && (IS_STATEMENT(in) || (in->type == OP_NULL && !in->first))) in = in->sibling;
         return in->sibling ? "" : name_of(aTHX_ r, in);
     }
-    if (k->var >= 0 && (k->type == OP_PADSV || k->type == OP_RV2SV)) return r->vars[k->var].name;
+    if (k->var >= 0 && (k->type == OP_PADSV || k->type == OP_RV2SV || (k->type == OP_NULL && k->was == OP_PADSV))) return r->vars[k->var].name;
     if ((k->type == OP_HELEM || k->type == OP_AELEM) && in->var >= 0 && at && at->type == OP_CONST && r->sets[at->constant.set].n == 1) {
         const char *text = SvPVX(r->atoms[r->sets[at->constant.set].at[0]].text), *name = r->vars[in->var].name + 1;
         return SvPVX(sv_2mortal(k->type == OP_HELEM ? Perl_newSVpvf(aTHX_ "$%s{\"%s\"}", name, text) : Perl_newSVpvf(aTHX_ "$%s[%s]", name, text)));
@@ -12363,7 +12913,7 @@ name_of(pTHX_ const rhei *r, const op_t *k)
 }
 
 static void
-say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
+say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain, const op_t *call, U32 n, const sub_t *sub)
 {
     const char *name = k->taker->is_c ? "" : name_of(aTHX_ r, k);
     const char *how = is_certain ? "certain" : "possible", *space = *name ? " " : "";
@@ -12391,9 +12941,69 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
         else sv_setpvf(what, "Can't use a string as %s ref", kind);
     }
     else if (t & UNDEFS) sv_setpvf(what, "Use of uninitialized value%s%s in %s", space, name, desc);
+    else if (t & STR) sv_setpvf(what, "Argument%s%s may be no number in %s", space, name, desc);
     else if (t & WORD) sv_setpvf(what, "Argument%s%s isn't numeric in %s", space, name, desc);
     else sv_setpvf(what, "Reference%s%s used as a %s in %s", space, name, k->may & STR ? "number" : "string", desc);
-    PerlIO_printf(Perl_error_log, "%s: %" SVf " at %s line %" LINE_Tf ".\n", how, SVfARG(what), k->taker->file, k->taker->line);
+    if (call) PerlIO_printf(Perl_error_log, "%s: argument %d of %s: %" SVf " at %s line %" LINE_Tf ", called at %s line %" LINE_Tf ".\n", how, (int)n + 1, SvPV_nolen(sub->name),
+                            SVfARG(what), k->taker->file, k->taker->line, call->file, call->line);
+    else PerlIO_printf(Perl_error_log, "%s: %" SVf " at %s line %" LINE_Tf ".\n", how, SVfARG(what), k->taker->file, k->taker->line);
+}
+
+/* Was it said at the call that gave the parameter which this reads? */
+static bool
+was_told(const op_t *k, type_t why)
+{
+    return k->param_of && !(k->param_of->unheld >> k->param & 1) && k->param_of->told[k->param] & why;
+}
+
+/* What the call o gives, and does not fit what its subs ask. Without `aloud` it is only found out which of it there is. */
+static int
+say_arguments(pTHX_ rhei *r, op_t *o, bool aloud)
+{
+    op_t *k = o->first;
+    U32 n = 0, c;
+    int said = 0;
+    if (k && k->type == OP_NULL && k->was == OP_LIST) k = k->first;
+    for (; k; k = k->sibling) {
+        if (k->type == OP_PUSHMARK) continue;
+        if (n > 31 || !(o->held >> n & 1)) break;
+        for (c = 0; k->has && c < o->ncallees; c++) {
+            sub_t *sub = o->callees[c];
+            way asked;
+            type_t bad, written, why;
+            bool is_certain;
+            unsigned i;
+            if (!wants(aTHX_ r, sub, n, &asked)) continue;
+            bad = k->has & asked.bad;
+            written = bad & (UNSET | WORD | KNOWN | NUMBER);
+            is_certain = bad && o->ncallees == 1 && !(k->has & ~asked.sure) && (!(bad & ~UNDEFS) || !(bad & ~TEXTS) || !(bad & ~KNOWN));
+            for (i = 0; i < 3; i++) {
+                const op_t *by;
+                const bool is_said = cBOOL((is_certain ? bad : written) & WHYS[i]);
+                /* any string, where a number is asked for. Not of a value that may come from a caller out of sight */
+                const bool is_doubt = !is_said && i == 1 && asked.may & k->has & STR && k->is_doubtful && !(k->has & ~(type_t)(TEXTS | UNDEFS | LISTED | CLEAN));
+                if (!is_said && !is_doubt) continue;
+                why = is_doubt ? STR : WHYS[i] & ~(type_t)STR;
+                by = is_doubt ? asked.doubt : asked.why[i];
+                if (!by || !by->taker) continue;
+                if (!aloud) sub->told[n] |= why;
+                else if (!was_told(k, why)) {
+                    say_what(aTHX_ r, by, why, is_certain && !is_doubt, o, n, sub);
+                    said++;
+                }
+            }
+        }
+        n++;
+    }
+    return said;
+}
+
+static void
+find_told(pTHX_ rhei *r, op_t *o)
+{
+    op_t *k;
+    for (k = o->first; k; k = k->sibling) find_told(aTHX_ r, k);
+    if (o->ncallees) (void)say_arguments(aTHX_ r, o, FALSE);
 }
 
 /* The findings under o, in the order of the program. Certain: no value that can be there fits. Possible: one of
@@ -12407,13 +13017,13 @@ answer_for(pTHX_ rhei *r, op_t *o, bool is_module)
         n += answer_for(aTHX_ r, k, is_module);
         if (k->taker && k->has && !is_module) {
             const type_t bad = k->has & k->bad, written = bad & (UNSET | WORD | KNOWN | NUMBER);
-            static const type_t WHYS[] = { UNDEFS, TEXTS, KNOWN };
             const bool is_certain = bad && bad == k->has && (!(bad & ~UNDEFS) || !(bad & ~TEXTS) || !(bad & ~KNOWN));
             unsigned i;
             for (i = 0; i < C_ARRAY_LENGTH(WHYS); i++)
-                if ((is_certain ? bad : written) & WHYS[i]) { say_what(aTHX_ r, k, WHYS[i], is_certain); n++; }
+                if ((is_certain ? bad : written) & WHYS[i] && !was_told(k, WHYS[i] & ~(type_t)STR)) { say_what(aTHX_ r, k, WHYS[i] & ~(type_t)STR, is_certain, NULL, 0, NULL); n++; }
         }
     }
+    if (o->ncallees && !is_module) n += say_arguments(aTHX_ r, o, TRUE);
     if (o->says && !o->fine && !o->differs && !is_module) {
         PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->says_line ? o->says_line : o->line);
         n++;
@@ -12511,6 +13121,7 @@ answer(pTHX_ rhei *r)
     }
     else {
         sub_t *sub;
+        for (sub = r->subs; sub; sub = sub->next) if (sub->was_read && sub->tree) find_told(aTHX_ r, sub->tree);
         for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module || sub->was_read) n += answer_for(aTHX_ r, sub->tree, sub->is_module);
         if (!n) PerlIO_printf(Perl_error_log, "%s types OK\n", PL_origfilename);
     }
