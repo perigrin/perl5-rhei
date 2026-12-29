@@ -125,4 +125,8 @@ is_types <<~'P', { 4 => 'Int' }, 'nothing runs after a call with too few';
     PROBE($x);
     P
 
+# What cannot be followed.
+gives_up q{no strict "refs"; sub g { } sub f { $_[0]->(1) } f("main::g");}, "a name that is made at run time at FILE line 2", "an argument that names a sub";
+gives_up q{our $v; sub g { PROBE($_[0]) } sub f { local $v = 1; goto &g } f(1);}, "goto &sub after local at FILE line 2", "@_ that goto hands on after local";
+
 done_testing;
