@@ -44,7 +44,6 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
   `DESTROY` can be called at any time, and that the order in the global destruction at the end is unpredictable. It promises no order for
   several objects that go together. So no answer depends on an order.
 - A program with a handler is read at least twice.
-- Without `-c`, a program that loads files when it runs costs one more process.
 - An argument that does not fit moves from a line in the sub to a line at the call, so some answers of version 2 change. The report
   lists them.
 
@@ -55,6 +54,9 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
   each time that it finds a name for which perl must make a variable or a sub.
 - Point 6: only a call by the name of the sub is held to what the sub needs. The arguments of the others are held to it in the sub, as before.
   So no test of version 2 had to change for this.
+- What a sub needs is not worked out from its ops alone. The first build did that beside the reading of the program, and gave lines that were wrong:
+  it did not know what the reading knows of writes and tests. Now each operator keeps what it got for each call, and a line at a call only moves
+  a finding that is there. The ops are asked just one thing: does the sub always come to that operator? If not, the line says "possible".
 
 ## Other ways that were weighed
 

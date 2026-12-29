@@ -5,6 +5,9 @@ use Test2::V0;
 use lib 't/lib';
 use Run;
 
+# The findings of a program, one in a line.
+sub said ($code) { return join "\n", ( run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei' ) )[1] =~ /^((?:certain|possible): .*)$/mg }
+
 my $wrong = 'certain: argument 1 of f: Reference $n used as a number in addition (+) at FILE line 3, called at FILE line 4.';
 finds "sub f { my (\$n) = \@_;\nreturn \$n + 1 }\nf([]);",                    $wrong, 'a reference for a number';
 finds "sub f (\$n) {\nreturn \$n + 1 }\nf([]);",                               $wrong, 'with a signature';
@@ -38,5 +41,46 @@ finds "sub f (\$n) {\nreturn \$n + 1 }\nmy \$g = \\&f; \$g->([]);",
     'certain: Reference $n used as a number in addition (+) at FILE line 3.', 'a call by a reference is said in the sub';
 finds "sub f (\$n) {\nreturn \$n + 1 } sub g (\$m) { return f(\$m) }", '', 'a sub that nothing calls gives what is asked';
 gives_up "sub f (\$n) { return \$n + 1 } f([]);\ntie my \$t, 'T';", 'no rule for tie at FILE line 3', 'a program with a cause gets no such line';
+
+# What the sub does with the argument first counts, however it does it.
+finds "$_\nf(my \$v = undef);", '', "nothing is wrong: $_" for
+    'sub f { $_[0] = 1; return $_[0] + 1 }', 'sub f { ($_[0]) = (1); return $_[0] + 1 }', 'sub f { $_[0] //= 1; return $_[0] + 1 }', 'sub f { local $_[0] = 1; return $_[0] + 1 }',
+    'sub f { my $i = 0; $_[$i] = 1; return $_[0] + 1 }', 'sub f { @_ = (1); return $_[0] + 1 }', 'sub f { @_ = (1); my ($n) = @_; return $n + 1 }', 'sub f { undef @_; @_ = 3; my $n = shift; return $n + 1 }',
+    'sub f { my $r = \@_; $r->[0] = 1; return $_[0] + 1 }', 'sub f { my $r = \$_[0]; $$r = 1; return $_[0] + 1 }', 'sub f { my @a = \(@_); ${$a[0]} = 1; return $_[0] + 1 }',
+    'sub f ($n, $m = ($n = 1)) { return $n + 1 }', 'sub f ($n, $m //= $n++) { return $n + 1 }', 'sub g { $_[0] = 1 } sub f ($n, $m = g($n)) { return $n + 1 }',
+    'sub f { $_ = 1 for @_; return $_[0] + 1 }', 'sub g { $_[0] = 1 } sub f { &g; return $_[0] + 1 }', 'sub g { $_[0] = 1 } sub f { g(@_); return $_[0] + 1 }', 'sub f { unshift @_, 2; return $_[0] + 1 }',
+    'sub f { @_[0, 1] = (1, 2); return $_[0] + 1 }', 'sub f ($n) { for $n (1, 2) { my $z = $n + 1 } return }', 'sub f ($n) { my sub in { $n = 1 } in(); return $n + 1 }', 'sub f { while (my $n = shift) { $n + 1 } return }';
+finds "my \$x; sub f { \$x = 1; return \$_[0] + 1 } f(\$x);", '', 'the argument is written by its own name';
+finds "my \$x; sub f { \$_[1] = 1; return \$_[0] + 1 } f(\$x, \$x);", '', 'and as another argument';
+finds "sub f (\$n) { $_ } f({}); f([1]);", '', "a test of the kind: $_" for
+    'if (ref($n) ne "ARRAY") { return $n } return $n->[0]', 'return ref $n eq "HASH" ? $n->{a} : ref $n eq "ARRAY" ? $n->[0] : $n', '$n = [$n] unless ref $n eq "ARRAY"; return $n->[0]',
+    'return 0 unless ref $n eq "ARRAY"; for my $k (@$n) { my $z = $k } return';
+
+# The line names the operator that perl complains of.
+finds "sub f (\$n) {\nmy \$z = \$n->{a}; return \$n->[0] }\neval { f({}) };", 'certain: argument 1 of f: Not an ARRAY reference at FILE line 3, called at FILE line 4.', 'a hash is good for the first';
+finds "sub f (\$n) {\nreturn ref \$n eq 'ARRAY' ? \$n->[0] : ref \$n eq 'HASH' ? \$n->{a} : \$n + 1 }\nf([1]); f({ a => 1 });\nf('x');",
+    'possible: argument 1 of f: Argument $n isn\'t numeric in addition (+) at FILE line 3, called at FILE line 5.', 'what gets to an operator, and no more';
+finds "sub f (\$n) {\nif (\@ARGV) { return \$n + 1 }\nreturn \$n * 2 }\nf(undef);",
+    "possible: argument 1 of f: Use of uninitialized value \$n in addition (+) at FILE line 3, called at FILE line 5.\npossible: argument 1 of f: Use of uninitialized value \$n in multiplication (*) at FILE line 4, called at FILE line 5.", 'two ways with an operator each';
+finds "sub f (\$n) {\nreturn \$n + 1 +\n\$n * 2 }\nf(undef);", 'certain: argument 1 of f: Use of uninitialized value $n in addition (+) at FILE line 3, called at FILE line 5.', 'one certain line is enough';
+like( said($_), qr/^possible: argument 1 of f/, "not certain: $_" ) for 'sub f ($n) { return $n + 1 } f(undef, @ARGV ? () : 1);', 'sub f ($n, $m) { return $n + 1 } f(undef, @ARGV);', 'sub f ($n, %h) { return $n + 1 } f(undef, 1, @ARGV);', 'sub f ($n, $m = @ARGV ? 1 : die("x")) { return $n + 1 } f(undef);';
+like( said($_), qr/^possible: argument 2 of f/m, "not certain: $_" ) for 'sub f ($h, $n) { my $z = $h->{a}; return $n + 1 } f(@ARGV ? {} : 1, undef);';
+
+# What cannot be said at a call is said in the sub.
+finds "use Mod::Calls; sub f (\$n) {\nreturn \$n + 1 } Mod::Calls::go();", 'certain: Use of uninitialized value $n in addition (+) at FILE line 3.', 'a module makes the call';
+finds "sub f (\$n) {\n\$n = undef if !\@ARGV;\nreturn \$n + 1 } f(1); f(undef);", 'possible: Use of uninitialized value $n in addition (+) at FILE line 4.', 'the sub itself makes it wrong';
+finds "sub f (\$n, \$d) { return f(\$n, \$d - 1) if \$d;\nreturn \$n + 1 }\nf(undef, 3);", 'possible: argument 1 of f: Use of uninitialized value $n in addition (+) at FILE line 3, called at FILE line 4.', 'a sub that calls itself: once';
+finds "sub f { my \$s = shift; unshift \@_, 5; my (\$a1, \$b1) = \@_;\nreturn \$b1 + \$a1 }\nf(1, undef);", 'certain: Use of uninitialized value $b1 in addition (+) at FILE line 3.', 'the places in @_ move';
+finds "sub f (\$n, \$d) {\nreturn \$d ? g(\$n, \$d - 1) : \$n + 1 }\nsub g (\$m, \$d) {\nreturn \$d ? f(\$m, \$d - 1) : \$m . 'a' }\ng(undef, 0);",
+    "possible: argument 1 of g: Use of uninitialized value \$n in addition (+) at FILE line 3, called at FILE line 6.\npossible: argument 1 of g: Use of uninitialized value \$m in concatenation (.) or string at FILE line 5, called at FILE line 6.", 'subs that call each other';
+finds "sub f (\$n) { return \$n + 1 } f($_);", '', "a number in a string: $_" for q{'1.50'}, q{'007'}, q{'1e3'}, q{' 12 '}, qq{"12\\n"}, q{'0 but true'}, q{sprintf('%d', $ARGV[0])}, q{'1' . @ARGV}, q{time . ''}, q{"$$"}, q{$ARGV[0]}, q{$ENV{X}};
+finds "sub f (\$n) { return \$n + 1 } if (\"\@ARGV\" =~ /(?<n>\\d+)/a) { f(\$1); f(\$+{n}) }", '', 'digits with a name';
+like said("use Mod::Calls; Mod::Calls::quiet(undef);\nMod::Calls::loud(undef);"), qr/^certain: argument 1 of loud: Use of uninitialized value \$_\[0\] in addition \(\+\) at \S+Calls.pm line 8, called at FILE line 3\.$/, 'warnings are off in a sub of a module';
+{
+    my $subs = join "\n", map { my $m = $_ + 1; "sub f$_ (\$n) { return \@ARGV ? f$m(\$n) : f$m(\$n) }" } 1 .. 30;
+    my $start = time;
+    like( said("$subs\nsub f31 (\$n) { return \$n + 1 } f1(undef);"), qr/argument 1 of f1: Use of/, 'a long row of subs' );
+    ok( time - $start < 20, 'does not take long' );
+}
 
 done_testing;

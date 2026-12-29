@@ -112,8 +112,9 @@ If a sub cannot use what it gets as an argument, the call is what is wrong. So t
     certain: argument 1 of half: Argument $n isn't numeric in division (/) at half.pl line 4, called at half.pl line 7.
 
 This is for calls by the name of the sub. For a call of a method, or by a reference, the line is that of the operator in the sub.
-One more thing is said here only, as I<possible>: C<Argument $n may be no number>, if the argument is a string that no test proved
-to be a number, such as one from a pattern. A test is C<looks_like_number>, or a group such as C<(\d+)> in a pattern with C</a>.
+It is I<certain> only if the sub comes to that operator whatever happens, and I<possible> if something before it may end the sub or go another way.
+One more thing is said here only, as I<possible>: C<Argument $n may be no number>, if the argument is what a group of a pattern
+matched, such as C<$1>, and no test proved that it is a number. A test is C<looks_like_number>, or a group such as C<(\d+)> in a pattern with C</a>.
 
 =item C<FILE types not checked: WHY at FILE line N.>, status 2
 
@@ -275,8 +276,8 @@ so the program is then not checked.
 
 =item *
 
-What a sub needs of an argument is not known if the sub changes the variable first, gives it to a sub that may, or has more than
-24 ways through it. The line is then that of the operator in the sub.
+An argument is no longer followed if the sub writes to the variable that holds it, changes the order of C<@_>, or was read for more than 40 calls.
+What is wrong is then said at the operator in the sub.
 
 =item *
 

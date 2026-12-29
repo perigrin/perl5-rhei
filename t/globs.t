@@ -238,4 +238,9 @@ is_types <<~'P', { 4 => 'Blessed[Ref[Hash]]' }, 'a parent that does not, with on
     PROBE($o);
     P
 
+# A substitution on a known text is made by the module itself, if that is safe.
+is_types 'my $s = "ab"; pos($s) = 1; $s =~ s/\G./x/; my %h = (ax => [], xb => 1); PROBE($h{$s});', { 2 => 'ArrayRef | Int | Undef' }, 'one that starts where the last match ended';
+finds 'if (@ARGV > 5) { my $t = "a" x 1 . "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; $t = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; $t =~ s/^(a|a?)+\1*$/x/; }', '', 'one that would take too long';
+is( ( run_perl( 'our $REGERROR; print defined $REGERROR ? 1 : 0; my $s = "ab"; $s =~ s/a(*FAIL:zz)|q/x/;', '-MDevel::Rhei' ) )[0], '0', 'one that sets a variable' );
+
 done_testing;

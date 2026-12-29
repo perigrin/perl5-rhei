@@ -18,6 +18,7 @@ t/findings.t
 t/functions.t
 t/globs.t
 t/hook.t
+t/lib/Mod/Calls.pm
 t/lib/Mod/Data.pm
 t/lib/Mod/Export.pm
 t/lib/Mod/Late.pm
