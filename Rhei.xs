@@ -10004,7 +10004,10 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         return;
     }
     if (code && !s->dead) {
+        const type_t texts = STR | CLEAN | DUAL | TRUE_ | FALSE_;
         bool grew;
+        if (!o->pat->keeps && was.type & ~(texts | LISTED) && is.last && is.last->kind == ONE && is.last->e.cells)
+            write_item(aTHX_ r, s, is.last, with_type(aTHX_ r, limit(aTHX_ r, was, texts), STR));       /* perl makes it a string first */
         do {
             state *before = copy_state(aTHX_ r, s);
             const items to = op(aTHX_ r, s, code->first);

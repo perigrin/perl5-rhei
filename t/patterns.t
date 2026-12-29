@@ -227,4 +227,15 @@ is_types <<~'P', { 4 => 'Str | Undef, Str' }, 's///r that finds nothing says not
     my $w = $u =~ s/b/c/r; PROBE($w, "$v");
     P
 
+is_types <<~'P', { 3 => 'Str', 5 => 'Str', 7 => 'Str', 9 => 'Int' }, 'what the replacement sees is a string already';
+    our $x;
+    sub seen { PROBE($x); return 'a' } $x =~ s/^/seen()/e;
+    $x = 5;
+    $x =~ s/5/PROBE($x); 'b'/ge;
+    $x = [];
+    $x =~ s/A/PROBE($x); 'b'/e;
+    $x = 5;
+    my $y = $x =~ s/5/PROBE($x); 'b'/er;
+    P
+
 done_testing;
