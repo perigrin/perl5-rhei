@@ -627,7 +627,7 @@ sub unsaid ($code) {
                 shift @turns;
                 pop @turns if @turns && $turns[-1] !~ m{\S};      # perl itself was stopped there
                 @turns = grep { /^on $line$/m } @turns if $lines[ $line - 1 ] =~ /"on "/;
-                push @unsaid, "line $line: certain, but perl does not say: $what" if grep { index( $_, "$what at FILE line $line" ) < 0 && index( $_, "$what (perhaps" ) < 0 } @turns;
+                push @unsaid, "line $line: certain, but perl does not say: $what" if grep { index( $_, "$what at FILE line $line" ) < 0 && index( $_, "$what (perhaps" ) < 0 && !/ during global destruction\.$/m } @turns;    # (perl has one place for all messages then)
             }
             next;
         }
