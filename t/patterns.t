@@ -149,5 +149,10 @@ finds 'my $re = qr/a/; my $m = "a$re" =~ /$re/; my $s = $re . "b";', '', 'a patt
 gives_up 'my $y; my $m = "a" =~ /a(?{ $y = 1 })/; PROBE($y);', 'code in a pattern at FILE line 2', 'code in a pattern';
 gives_up 'use re "eval"; my $y = 2; my $p = shift; my $m = "b" =~ /b$p/; PROBE($y);', 'code in a pattern at FILE line 2', 'a pattern that may have code when it runs';
 gives_up 'my $x = "1"; $x =~ s/1/2/ee; PROBE($x);', qr/no rule for .* at FILE line 2/, 'a substitution that compiles code';
+is_types <<~'P', { 3 => 'Str | Undef' }, 'an element of %+ as an argument may keep what it had when it was first read';
+    sub f ($x, $y = 1, @) { no warnings;
+        while ('ab' =~ /(?<a>\w)/) { PROBE($_[1]); last } }
+    f(1, $+{a});
+    P
 
 done_testing;

@@ -6010,8 +6010,12 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
         make(aTHX_ r, s, array);
         for (i = 0; i < held.first->list->n + 2; i++) {
             entry *e;
+            U32 k;
+            atom a;
             l = held.first->list;
             e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
+            /* perl looks for $+{name} when the sub first reads that argument, and may keep the undef from then */
+            if (sub->tree->has_match) EACH(r, e->cells, k, a) if (r->atoms[a].how == BY_MATCH && r->atoms[a].b >= ANY_GROUP) { *e = entry_of(of_type(STR | UNDEF)); break; }
             if (e->cells || e->v.type) {
                 const entry cell = entry_at(alias_of(aTHX_ r, s, e, o, 8 + i, i >= l->n));
                 l = held.first->list;

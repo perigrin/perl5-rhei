@@ -409,7 +409,7 @@ sub unsaid ($code) {
         next if $lines[ $line - 1 ] !~ /^PROBE\(\);/;
         next if $what =~ /^Reference/;    # perl has no warning for that
         $certain++;
-        if ( $what =~ /^C|^Too|^Req|^Unr/ ) {
+        if ( $what =~ /^C|^Too|^Req|^Unr|^Odd/ ) {
             for my $said (@Run::SAID) {
                 my @turns = split /^real $line: *$/m, $said;
                 shift @turns;
