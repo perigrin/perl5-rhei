@@ -179,8 +179,9 @@ C<require> of a file while the program runs, unless that file was loaded before.
 
 =item *
 
-A sub written in C that it has no rule for. It has rules for most of L<List::Util>, L<Scalar::Util>, L<POSIX>, L<Cwd>, L<Encode>,
-L<Storable>, L<Time::HiRes>, L<Data::Dumper>, L<MIME::Base64> and C<Digest::*>.
+A sub written in C that it has no rule for. It has rules for most of L<List::Util> and L<Scalar::Util>, and for the common functions of L<POSIX>
+(C<floor>, C<ceil>, C<fmod>, C<strftime>, C<mktime> and the like, not C<strtol> or C<access>), L<Cwd>, L<Encode>, L<Storable>, L<Time::HiRes>,
+L<Data::Dumper>, L<MIME::Base64> and C<Digest::*>.
 
 =item *
 

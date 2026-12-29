@@ -359,5 +359,12 @@ is_types <<~'P', { 3 => 'Str | Undef', 4 => 'Str' }, 'getopts into variables nam
     PROBE($opt_a);
     PROBE($opt_b);
     P
+is_types <<~'P', { 3 => 'ArrayRef | Int | Undef' }, 'reductions starts with the first one';
+    use List::Util 'reductions';
+    PROBE((reductions { [$a] } 1, 2)[0]);
+    P
+is_types <<~'P', { 2 => 'Str | Undef' }, 'substr of a constant, given to a sub';
+    my $i = @ARGV; PROBE(substr("abc", $i, 1));
+    P
 
 done_testing;

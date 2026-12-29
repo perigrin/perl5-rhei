@@ -16,6 +16,9 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 
 - [Decision 0001: infer types from the optree](docs/decisions/0001-infer-types-from-the-optree.md)
 - [Decision 0002: a type check like perl -c](docs/decisions/0002-a-type-check-like-perl-c.md)
+- [Decision 0003: follow values and calls](docs/decisions/0003-follow-values-and-calls.md)
 - [Report 0001: the trial](docs/reports/0001-trial.md)
+- [Report 0002: version 2](docs/reports/0002-version-2.md)
 - [Assessment of the trial](docs/assessments/trial.md)
 - [Postmortem of the trial](docs/postmortems/trial.md)
+- [Postmortem of version 2](docs/postmortems/version-2.md)

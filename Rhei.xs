@@ -4564,7 +4564,7 @@ part_of_string(pTHX_ rhei *r, state *s, op_t *o)
     is = each_of(aTHX_ r, s, k, NULL);
     if (s->dead) return NOTHING;
     for (; k; k = k->sibling) { if (n == 4) break; a[n++] = k; }
-    if (k || n < 2 || (n == 4 && !is_target(a[0])) || (n < 4 && o->flags & OPf_MOD && !is_target(a[0]))) { no_rule(aTHX_ r, o); return NOTHING; }
+    if (k || n < 2 || (n == 4 && !is_target(a[0])) || (n < 4 && o->flags & OPf_MOD && a[0]->type != OP_CONST && !is_target(a[0]))) { no_rule(aTHX_ r, o); return NOTHING; }
     for (i = 0; i < n; i++) {
         const bool is_number = i == 1 || i == 2;
         taken(aTHX_ r, s, a[i], o, is[i], is_number ? NOT_A_NUMBER : NOT_A_STRING, is_number ? MAYBE_NUMBER : MAYBE_STRING);
@@ -4574,7 +4574,7 @@ part_of_string(pTHX_ rhei *r, state *s, op_t *o)
         if (a[0]->var >= 0 && r->vars[a[0]->var].perls) { give_up(aTHX_ r, "a write to %s", r->vars[a[0]->var].name); return NOTHING; }
         write_item(aTHX_ r, s, is[0].last, of_type(STR));
     }
-    if (n < 4 && o->flags & OPf_MOD) {                          /* for a sub or a foreach, which may write there */
+    if (n < 4 && o->flags & OPf_MOD && a[0]->type != OP_CONST) {                          /* for a sub or a foreach, which may write there */
         set_t pieces = 0;
         U32 c;
         atom cell;
@@ -6555,8 +6555,7 @@ c_sub_of(pTHX_ const CV *cv, GV *gv)
         { "Carp::longmess", "a*", '=', STR }, { "Carp::shortmess", "a*", '=', STR },
         { "warnings::enabled", "a*", '=', BOOL_ | INT | UNDEF }, { "warnings::warnif", "a*", '=', UNDEF | BOOL_ | INT }, { "warnings::warn", "a*", '=', UNDEF | BOOL_ | INT },
         { "POSIX::floor", "n", '=', INT | INF_ | NAN_ }, { "POSIX::ceil", "n", '=', INT | INF_ | NAN_ }, { "POSIX::fmod", "nn", '=', INT | FLOAT },
-        { "POSIX::pow", "nn", '=', INT | FLOAT }, { "POSIX::strftime", "sn*", '=', STR }, { "POSIX::mktime", "n*", '=', INT | UNDEF },
-        { "POSIX::isatty", "a", '=', BOOL_ | INT }, { "POSIX::getpid", "", '=', INT },
+        { "POSIX::strftime", "sn*", '=', STR }, { "POSIX::mktime", "n*", '=', INT | UNDEF },
         { "builtin::trim", "s", '=', STR }, { "builtin::created_as_number", "a", '=', BOOL_ }, { "builtin::created_as_string", "a", '=', BOOL_ },
         { "builtin::is_inf", "n", '=', BOOL_ }, { "builtin::is_nan", "n", '=', BOOL_ }, { "builtin::inf", "", '=', INF_ }, { "builtin::nan", "", '=', NAN_ },
         { "builtin::true", "", '=', TRUE_ }, { "builtin::false", "", '=', FALSE_ }, { "builtin::indexed", "a*", 'i', NONE },
@@ -6614,7 +6613,7 @@ one_entry(pTHX_ rhei *r, entry e)
 
 /* reduce: $a is what came out so far, and $b the next one. */
 static value_t
-reduce_list(pTHX_ rhei *r, state *s, op_t *o, atom by, items over)
+reduce_list(pTHX_ rhei *r, state *s, op_t *o, atom by, items over, bool has_all)       /* has_all: what each round gives, and the first one */
 {
     const atom so_far = at_op(aTHX_ r, o, CELL, 4);
     const int depth = DEPTH(s);
@@ -6648,7 +6647,7 @@ reduce_list(pTHX_ rhei *r, state *s, op_t *o, atom by, items over)
         grew = meet_again(aTHX_ r, &top, turn);
     } while (grew && !r->gave_up);
     *s = *top;
-    first = l->always > 1 ? came : content(aTHX_ r, s, so_far);         /* the last round has seen all that the others gave */
+    first = l->always > 1 && !has_all ? came : content(aTHX_ r, s, so_far);         /* the last round has seen all that the others gave */
     if (l->always > 1 && !came.type) s->dead = TRUE;
     LET_GO(r, p);
     unwind(aTHX_ r, s, depth);
@@ -6747,7 +6746,7 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         }
         for (k = k->sibling, n++; k != last; k = k->sibling, n++) append(&over, is[n]);
         if (c->how == 'r' || c->how == 'R') {
-            const value_t v = reduce_list(aTHX_ r, s, o, r->sets[code].at[0], over);
+            const value_t v = reduce_list(aTHX_ r, s, o, r->sets[code].at[0], over, c->how == 'R');
             if (s->dead || r->gave_up) return NOTHING;
             return c->how == 'r' ? one_value(aTHX_ r, v) : want == G_LIST ? any_number(aTHX_ r, entry_of(v)) : one_value(aTHX_ r, with_type(aTHX_ r, v, INT | UNDEF));
         }
