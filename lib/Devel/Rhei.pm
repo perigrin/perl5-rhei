@@ -188,16 +188,23 @@ The answer is C<types not checked> if the program, or a sub of a module that it 
 =item *
 
 String C<eval>, C<tie>, overloaded operators, formats, threads, C<goto LABEL>, code in a pattern,
-a handler in C<%SIG> whose name is not known, and names that are made at run time (C<*{$name}>, C<< $class->can($name) >> with a
-name that is not known, symbolic references).
+a handler in C<%SIG> whose name is not known, and a name that is made at run time (C<*{$name}>, C<@{"${class}::ISA"}>,
+C<< $class->can($name) >>) if this module does not know each text that it can be. It knows one that is made of constants, also
+if a loop goes through a list of them.
 
 =item *
 
-C<require> or C<do> of a file while the program runs, if the name of the file is not known, or if C<@INC> may have changed by then.
+C<require> or C<do> of a file while the program runs, without C<-c>, or if the name of the file is not known, or if C<@INC> or the
+directory may have changed by then.
 
 =item *
 
-A file that is read when the program runs, and that defines a sub of the program again, or sets a handler in a C<BEGIN> block.
+A file that is read when the program runs, if its C<BEGIN> blocks or C<use> lines use what the program may have changed before,
+or use another file that the program reads when it runs, or set a handler.
+
+=item *
+
+An assignment to a glob that this module does not know, to C<*SIG> or C<*ENV>, or of a sub to a name that perl calls itself, such as C<*A::DESTROY>.
 
 =item *
 
@@ -222,8 +229,12 @@ Other limits:
 =item *
 
 Files that the program reads with C<require> or C<do> when it runs are compiled for the check, and not run. But perl runs their
-C<use> lines and C<BEGIN> blocks when it compiles them, also for a file that the program would not have read this time. Without C<-c>
-a child process does that, so that the program itself is not changed.
+C<use> lines and C<BEGIN> blocks when it compiles them, also for a file that the program would not have read this time. The check
+takes the files as they are now. Without C<-c> it reads no such file, as the program itself is still to run.
+
+=item *
+
+It does not see that such a C<BEGIN> block reads C<%INC>, C<$_> or C<$@>.
 
 =item *
 

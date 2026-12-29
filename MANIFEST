@@ -15,6 +15,7 @@ t/examples.t
 t/files.t
 t/findings.t
 t/functions.t
+t/globs.t
 t/hook.t
 t/lib/Mod/Data.pm
 t/lib/Mod/Export.pm

@@ -22,7 +22,7 @@ sub number      { return $number }
 sub renumber    { $number = [ $_[0] ]; return }
 sub set         { $_[0] = {}; return }
 sub twice       { state $n = 0; return $n++ ? 'more' : [] }
-sub odd         { return pack 'x' x 3 if @_ > 100; no strict 'refs'; return *{"x$_[0]"} }
+sub odd         { reset 'q' if $_[0]; return 1 }
 
 package Mod::Data::Thing;
 sub size ($self) { return $self->{size} }

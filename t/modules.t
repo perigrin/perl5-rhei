@@ -49,7 +49,7 @@ is_types <<~'P', { 3 => 'Int', 4 => 'ArrayRef | Int', 5 => 'Int', 6 => 'ArrayRef
     PROBE(scalar Mod::Data::twice());
     PROBE(scalar Mod::Data::twice());
     P
-gives_up "use Mod::Data;\nmy \$x = Mod::Data::odd(1); PROBE(\$x);", 'no rule for rv2gv at \S+Data.pm line \d+', 'a sub of a module that cannot be read, when it is called';
+gives_up "use Mod::Data;\nmy \$x = Mod::Data::odd(1); PROBE(\$x);", 'no rule for reset at \S+Data.pm line \d+', 'a sub of a module that cannot be read, when it is called';
 is_types "use Mod::Data;\nmy \$x = 1; PROBE(\$x);", { 3 => 'Int' }, 'and when it is not';
 is_types <<~'P', { 3 => 'Str, ArrayRef, Str', 4 => 'Int, Str, Int', 6 => 'Int' }, 'what a module gives to the package';
     use Mod::Export qw(name $shared made ARRAY LIST);

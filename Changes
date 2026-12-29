@@ -4,7 +4,9 @@ Revision history for Devel-Rhei
         - Says nothing about a value that comes from outside, also if the program gave it away before
         - A sub that calls itself no longer writes over the variables of the call that it is in
         - Reads INIT, CHECK and UNITCHECK blocks, handlers in %SIG, DESTROY, and an AUTOLOAD that perl calls in its place
-        - Reads the files that a program loads with require and do when it runs, if their names are known
+        - Reads the files that a program loads with require and do when it runs, if their names are known (with -c)
+        - Follows *x = ..., *x{THING}, local *x, lvalue subs, and names that are made at run time, if each text is known
+        - Has rules for |=, <<= and the like
         - The option -causes prints all that a program has that cannot be read
 
 0.002   not released

@@ -138,6 +138,6 @@ is_types <<~'P', { 3 => 'Scalar, Scalar', 5 => 'ArrayRef | Int' }, 'a reference 
         PROBE($x); }
     P
 is_types 'sub never { my $f = shift; my $x = 1; my $y = 1; $f->(\$x); PROBE($x, $y) }', { 2 => 'Scalar, Int' }, 'a sub from outside may write what it is given';
-gives_up 'no strict "refs"; my $n = "x"; my @l = @$n;', 'a name that is made at run time at FILE line 2', 'a name in a string';
+is_types 'no strict "refs"; our @x = ([]); my $n = "x"; my @l = @$n; PROBE($l[0]);', { 2 => 'ArrayRef' }, 'a name in a string';
 
 done_testing;

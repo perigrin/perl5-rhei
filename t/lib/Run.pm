@@ -23,7 +23,7 @@ sub run_perl ( $code, @options ) {
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
     local $ENV{PERL_USE_UNSAFE_INC} = 0;    # prove puts a dot into @INC
-    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
+    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@" </dev/null}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
     my $printed = do { local $/; <$out> } // '';
     close $out;
     my $status = $?;
@@ -58,7 +58,7 @@ sub missing ( $code, $types, $run = $code ) {
             $line++ while !$types->{$line} && grep { $_ > $line } keys %$types;
             my @types = grep { $_ ne 'None' } split /, /, $types->{$line} // '';     # (None: it gave an empty list there)
             @types = 'None' if !@types;
-            @types = join ' ', @types if ( split /\n/, $code )[ $line - 1 ] =~ /PROBE\(.*[\@%]\w+,/;    # a list before the last may have any length
+            @types = join ' ', @types if ( ( split /\n/, $code )[ $line - 1 ] // q{} ) =~ /PROBE\(.*[\@%]\w+,/;    # a list before the last may have any length
             for my $kind ( split /, /, $kinds ) {
                 my $type = ( @types > 1 ? shift @types : $types[0] ) // 'None';    # (the last may be a list)
                 push @missing, "line $line has $kind and not $type" if !grep { " $type " =~ / \Q$_\E / } split( /\|/, $kind ), 'Scalar';

@@ -215,7 +215,7 @@ is_types <<~'P', { 3 => 'ArrayRef | Undef', 5 => 'ArrayRef | Undef' }, 'a refere
     P
 is_types "PROBE(__SUB__);", { 2 => 'Undef' }, 'the program is no sub to __SUB__';
 
-gives_up 'sub foo { 5 } my $n = "foo"; my $r = \&$n; PROBE($r);', 'a name that is made at run time at FILE line 2', 'strict refs lets \&$name by';
+is_types 'sub foo { 5 } my $n = "foo"; my $r = \&$n; PROBE($r, $r->());', { 2 => 'CodeRef, Int' }, 'strict refs lets \&$name by';
 gives_up 'our $linux = 1; no strict "refs"; my $n = $^O; $$n = []; PROBE($linux);', 'a name that is made at run time at FILE line 2', 'any value may be a name without strict refs';
 gives_up 'use feature "refaliasing"; no warnings; my $y = 1; foreach \my $g (\$y) { $g = [] } PROBE($y);', 'a foreach that aliases by reference at FILE line 2', 'a foreach that aliases by reference';
 gives_up 'my $x;' . '$x=[$x];' x 20_000, 'it takes too much memory to read at FILE line 2', 'a chain of references without end';
@@ -359,7 +359,7 @@ is_types <<~'P', { 3 => 'Blessed[Ref[Hash]]' }, 'a test with can of a sub that i
     package Dog { sub run; } my $d = bless {}, "Dog";
     if ($d->can("run")) { PROBE($d) }
     P
-is_types <<~'P', { 3 => 'Str | Undef' }, '$AUTOLOAD when the class is unknown';
+is_types <<~'P', { 3 => 'Str' }, '$AUTOLOAD when the class is unknown';
     package a { our $AUTOLOAD; sub DESTROY { } sub AUTOLOAD { return $AUTOLOAD } } package main; my $r = @ARGV ? $ARGV[0]->foo : 1;
     PROBE($r);
     P

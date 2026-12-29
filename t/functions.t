@@ -97,7 +97,8 @@ is_types <<~'P', { 3 => 'False | True', 4 => 'Int' }, 'any and all as keywords';
 finds 'use List::Util "sum"; my $u; my $s = sum(1, $u);', 'certain: Use of uninitialized value in subroutine entry at FILE line 2.', 'an undef in sum';
 finds 'use List::Util "sum"; my $s = sum("a", 1);', q(certain: Argument isn't numeric in subroutine entry at FILE line 2.), 'a word in sum';
 gives_up 'my $x; open my $fh, ">", \$x; print $fh "a"; PROBE($x);', 'open on a reference at FILE line 2', 'a file in a variable';
-gives_up 'our $x = 1; my $g = \*x; $$g = []; PROBE($x);', '\*x, which leads to a variable at FILE line 2', 'a glob that leads to a variable';
+gives_up 'our $x = 1; my $g = \*x; $$g = []; PROBE($x);', 'a glob as a scalar at FILE line 2', 'a glob that leads to a variable';
+is_types 'our $x = 1; my $g = \*x; ${*$g} = []; PROBE($x);', { 2 => 'ArrayRef' }, 'and the variable that it leads to';
 gives_up "use Sys::Hostname ();\nmy \$x = Sys::Hostname::ghname();", 'a call of Sys::Hostname::ghname, which is no sub of this program at FILE line 3', 'a sub in C without a rule';
 
 is_types 'PROBE($0, $$, $^O, $!, $.);', { 2 => 'Str, Int, Str, DualVar | Str, Str | Undef' }, 'variables of perl';
@@ -162,8 +163,8 @@ is_types <<~'P', { 4 => 'Str | Undef', 7 => 'Int' }, 'local of a handle';
     my $x = 1; { local *STDOUT; print "a"; }
     PROBE($x);
     P
-gives_up 'our $X = 1; { local *X; } PROBE($X)', '\*X, which leads to a variable at FILE line 2', 'local of a glob with a variable';
-gives_up 'sub f { return 1 } { local *f; } PROBE(1)', 'no rule for rv2gv at FILE line 2', 'local of a glob with a sub';
+is_types 'our $X = 1; { local *X; } PROBE($X)', { 2 => 'Int' }, 'local of a glob with a variable';
+is_types 'sub f { return 1 } { local *f; } PROBE(f())', { 2 => 'Int' }, 'local of a glob with a sub';
 finds 'my $u; { local *STDOUT; print $u }', "possible: Use of uninitialized value \$u in print at FILE line 2.", 'print to a handle that a local has closed';
 
 

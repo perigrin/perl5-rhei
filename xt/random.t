@@ -15,6 +15,8 @@ our ( $depth, $in_loop, $in_sub, $in_defer );
 our $main = '';             # the package of f1, f2 and f3, if it is not this one
 our $signals = 0;
 our $files         = 0;       # the program reads files when it runs
+our $small = 0;               # the program is a small one
+our $globs = 0;               # the program gives names other things
 our $calls_by_perl;            # the program has code that perl calls
 our $nest = 0;               # how many expressions this one is in
 
@@ -72,7 +74,7 @@ my @CLASSES = qw(C1 C1 C2 C2 C3 Pt Kid);
 my @METHODS = qw(m1 m1 m2 m2 m3 set get x size new);
 
 # $o and $p are objects of packages, and $q of a class with fields
-sub object () { return pick( qw($o $o $p $p $q $q), place() ) }
+sub an_object () { return pick( qw($o $o $p $p $q $q), place() ) }
 
 sub arguments_of () {
     my $way = int rand 4;
@@ -81,7 +83,7 @@ sub arguments_of () {
 
 sub object_expr ($l) {
     my $way = int rand 19;    # (a pick would write each of them, and what is in them)
-    return 'eval { ' . object() . '->' . pick(@METHODS) . arguments_of() . ' }' if $way < 5;
+    return 'eval { ' . an_object() . '->' . pick(@METHODS) . arguments_of() . ' }' if $way < 5;
     return 'eval { ' . pick(@CLASSES) . '->' . pick(@METHODS) . arguments_of() . ' }' if $way == 5;
     return 'eval { ' . pick(@CLASSES) . '->new(' . pick( '', 'x => ' . expr(0), 'a => 1', '@ARGV' ) . ') }' if $way == 6;
     return pick( '$o->m1', '$p->m1' ) . arguments_of() if $way == 7;
@@ -90,10 +92,10 @@ sub object_expr ($l) {
     return '($o->{n} = ' . expr($l) . ')' if $way == 11;
     return '(bless ' . pick( '{}', '[]', '[' . expr(0) . ']', '$ra', '$rh', '$rs', '$o', '$p', '\\my $new' ) . ', ' . pick( map { qq("$_") } qw(C1 C2 C3 0 ARRAY) ) . ')' if $way == 12;
     return 'eval { bless ' . place() . ', ' . pick( '"C1"', '"C2"', place() ) . ' }' if $way == 13;
-    return pick(qw(ref blessed reftype)) . '(' . object() . ')' if $way == 14;
-    return '(' . object() . ' isa ' . pick(@CLASSES) . ')' if $way == 15;
-    return 'eval { ' . object() . '->' . pick(qw(can isa)) . '(' . pick( map { qq("$_") } @METHODS, @CLASSES ) . ') }' if $way == 16;
-    return 'eval { my $name = ' . pick( '"m1"', '"m2"', '$rf', '@ARGV ? "m1" : "m2"' ) . '; ' . object() . '->$name' . arguments_of() . ' }';
+    return pick(qw(ref blessed reftype)) . '(' . an_object() . ')' if $way == 14;
+    return '(' . an_object() . ' isa ' . pick(@CLASSES) . ')' if $way == 15;
+    return 'eval { ' . an_object() . '->' . pick(qw(can isa)) . '(' . pick( map { qq("$_") } @METHODS, @CLASSES ) . ') }' if $way == 16;
+    return 'eval { my $name = ' . pick( '"m1"', '"m2"', '$rf', '@ARGV ? "m1" : "m2"' ) . '; ' . an_object() . '->$name' . arguments_of() . ' }';
 }
 
 sub object_statement () {
@@ -107,7 +109,7 @@ sub object_statement () {
     my $test = pick( "ref $it", "blessed $it", "defined blessed $it", "$it isa C1", "$it isa Pt", "ref($it) eq 'C1'", "reftype($it) eq 'ARRAY'", "blessed $it && $it->can('m2')", "blessed $it && $it->isa('C1')", "ref $it ne 'C2'" );
     return "if ($test) { PROBE($it, ref $it);\n" . statement() . "} else { PROBE($it);\n" . statement() . "}\n" if $way < 7;
     return pick( '$q->set', '$o->m1', '$p->m1' ) . '(' . items() . ");\n"          if $way == 7;
-    return 'PROBE(); $z1 = eval { ' . pick( object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . ") }; warn \$@ if \$@;\n" if $way == 8;
+    return 'PROBE(); $z1 = eval { ' . pick( an_object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . ") }; warn \$@ if \$@;\n" if $way == 8;
     return 'PROBE($o, $p, $q, scalar($q->x), scalar($q->get), scalar($q->all), $o->{n}, $p->[0], ref $o, blessed $p, reftype $q);' . "\n";
 }
 
@@ -116,6 +118,16 @@ sub destroyer ($word) {
     return '' if !$calls_by_perl || rand() < .4;
     local $main = 'main::';
     return "$word DESTROY " . called_block( $word eq 'sub' ? 'my $self = shift;' : '', '$self', $word eq 'sub' ? () : '$y' ) . "\n";
+}
+
+# Classes with the same names, and little in them. A program with these is read in no time
+sub SMALL_CLASSES () {
+    my $one = sub ($word) { local $main = 'main::'; return $calls_by_perl && rand() < .5 ? destroyer($word) : '' };
+    return 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]' ) . '}, ref($c) || $c } sub m1 { my $self = shift; ' . pick( 'return $self->{n}', '$self->{n} = shift; return', 'return [$self]' ) . ' } sub m2 { return $_[1] } ' . $one->('sub') . "}\n"
+        . "package C2 { our \@ISA; sub m1 { my \$self = shift; return " . pick( '$self->SUPER::m1(@_)', '$self', '1' ) . " } }\n"
+        . 'package C3 { sub m3 { return 3 } ' . pick( '', 'our $AUTOLOAD; sub DESTROY {} sub AUTOLOAD { PROBE($AUTOLOAD); return $_[1] }' ) . " }\n"
+        . 'class Pt { field $x :param = 1; field $y = []; field @fl; field %fh; method x { return $x } method get { return $y } method all { return @fl } method size { return scalar(%fh) } method set ($v = undef, @) { $y = $v; return $self } method m1 { return $y } method m2 { return $x } ' . "}\n"
+        . "class Kid :isa(Pt) { field \$z = 2; method m3 { return \$z } }\n";
 }
 
 sub method ( $word, $name, @more ) {
@@ -129,6 +141,7 @@ sub method ( $word, $name, @more ) {
 }
 
 sub classes () {
+    return SMALL_CLASSES() if $small;
     local $main = 'main::';
     my $super = pick( '$self->SUPER::m1(1)', '$self->SUPER::m1(@_)', 'eval { $self->SUPER::m2 }' );
     my $code  = 'package C1 { sub new { my $c = shift; return bless {n => ' . pick( '1', '[]', '$_[0]', 'scalar(@_)' ) . '}, ref($c) || $c }' . "\n" . method( 'sub', 'm1' ) . method( 'sub', 'm2' ) . destroyer('sub') . "}\n";
@@ -373,12 +386,13 @@ sub block ( $new = '' ) {
 
 sub statement () {
     return checked()        if rand() < .1;
-    return util_statement() if rand() < ( $depth > 3 ? 0 : .12 );
-    return data_statement() if rand() < ( $depth > 3 ? 0 : .4 );
-    return pattern_statement() if rand() < ( $depth > 3 ? 0 : .2 );
-    my $way = int rand( $depth > 3 ? 8 : 25 );
+    return util_statement() if rand() < ( $depth > ( $small ? 1 : 3 ) ? 0 : .12 );
+    return data_statement() if rand() < ( $depth > ( $small ? 1 : 3 ) ? 0 : .4 );
+    return pattern_statement() if rand() < ( $depth > ( $small ? 1 : 3 ) ? 0 : .2 );
+    my $way = int rand( $depth > ( $small ? 1 : 3 ) ? 8 : 25 );
     my $guard = sub { 'last if $turns++ > 60;' };
-    return file_statement() if $files && rand() < .12;
+    return file_statement() if $files && rand() < ( $small ? .3 : .12 );
+    return glob_statement() if $globs && rand() < .2;
     return handler_statement() if $calls_by_perl && $depth < 3 && rand() < .08;
     return 'kill ' . pick(qw(USR1 USR2)) . " => \$\$;\n" if $calls_by_perl && $signals && rand() < .2;
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
@@ -440,6 +454,44 @@ my $uses = 'use Scalar::Util qw(weaken dualvar looks_like_number); use Carp; use
 my $features = qq(use v5.44; use feature 'defer'; no warnings "experimental"; use experimental 'class';\nuse feature 'try'; );
 my $own      = q(our $g1; our $h1; my $c1; our $d1; my $z1; my @l1; our @k1; my %m1; our %n1;) . "\n" . q(my $ra = [1, "a"]; our $rh = {a => 1}; my $rs = \$b1; my $rf = sub { $_[0] }; my $re = qr{(\w)}; my $o; our $p; my $q;);
 
+# Names that get other things, names that are made at run time, and subs whose result is a place
+sub name_of ($name) { return rand() < .5 ? "*$name" : pick( qq(*{"$name"}), qq(*{"main::$name"}), qq(*{\\*$name}) ) }
+
+sub glob_expr () {
+    my $expr = pick(
+        '${"g1"}', '${"main::h1"}', '${*d1}', '@{"k1"}', '${"k1"}[0]', '${"main::n1"}{a}', '${*g1{SCALAR}}', '${$name}', '"$name"', '*g1', '\*k1',
+        '*STDOUT{IO}', '*k1{ARRAY}', '*n1{HASH}', '*f1{CODE}', '*g1{PACKAGE}', '*d1{NAME}', '*g2{ARRAY}', 'scalar(@{*k1})', '${*$glob}',
+        "\\&{\"${main}f1\"}", "&{\"${main}f2\"}(" . list() . ')', '&{\&{"main::f1"}}(1)', 'lv()', 'lv(1)', 'le("a")', 'main->can("f3")',
+    ) =~ s/\blv\(|\ble\(/$main$&/r;
+    return $expr =~ /[\$\@&*]\{"|\$name|\$glob/ ? "do { no strict 'refs'; $expr }" : $expr;
+}
+
+# (strict refs is on elsewhere, or most programs would have undef as a reference)
+sub glob_statement () {
+    my $code = glob_change();
+    return $code if $code !~ /\{"|\$\$n\b/ || $code =~ /^do|= do|PROBE/ && $code !~ /^\*/;
+    return $code =~ /^local/ ? "no strict 'refs'; ${code}use strict 'refs';\n" : "{ no strict 'refs'; $code}\n";
+}
+
+sub glob_change () {
+    my $way   = int rand 16;
+    my $local = $depth && rand() < .4 ? 'local ' : '';
+    my $if    = $local || rand() < .7 ? '' : ' if ' . expr(1);
+    my $sub   = sub { "sub " . called_block( 'my ($s1) = @_;', '$s1' ) };
+    return pick(@VARS) . ' = ' . glob_expr() . ";\n" if $way < 4;
+    return $local . name_of( pick(qw(g1 h1 d1)) ) . ' = \\' . pick( qw($g1 $h1 $d1 $a1 $c1 $k1[0] $n1{a}), 'my $new', constant() =~ /^(?:\(undef\)|\[\]|\+\{\})$/ ? '3' : constant() ) . "$if;\n" if $way < 6;
+    return $local . name_of('k1') . ' = ' . pick( '\@l1', '[' . list() . ']', '$ra' ) . "$if;\n" if $way == 6;
+    return $local . name_of('n1') . ' = ' . pick( '\%m1', '{ a => ' . expr(1) . ' }', '$rh' ) . "$if;\n" if $way == 7;
+    return $local . name_of( pick(qw(f1 f3 g1)) ) . ' = ' . pick( $sub->(), '\&f2', '$rf' ) . "$if;\n" if $way == 8;
+    return "$local*C1::m" . pick( 1, 2 ) . ' = ' . $sub->() . "$if;\n" if $way == 9;
+    return $local . name_of( pick(qw(g1 h1)) ) . ' = ' . pick(qw(*d1 *k1 *h1 *g2 "d1")) . "$if;\n" if $way == 10;
+    return 'local ' . name_of( pick(qw(g1 k1 n1 d1)) ) . ";\n" if $way == 11 && $depth;
+    return "for my \$n ('g1', 'h1') { no strict 'refs'; " . pick( '*{"main::$n"} = \$c1', '$$n = ' . expr(1), 'PROBE($$n)', '*{"C1::$n"} = sub { return $n }' ) . "; }\n" if $way == 12;
+    return "${main}lv(" . pick( '', 1 ) . ')' . pick( ' = ', ' .= ', ' //= ', ' += ' ) . expr(1) . ";\n" if $way == 13;
+    return "${main}le(" . pick( '"a"', '"b"', pick(@VARS) ) . ') = ' . expr(1) . ";\n" if $way == 14;
+    return pick( '$name = ' . pick(qw("h1" "main::d1")), '$glob = ' . pick( '\*h1', '\*d1' ) ) . ";\nPROBE(" . glob_expr() . ");\n";
+}
+
 # Files that the program reads when it runs. RA.pm and RB.pm are for require, rc.pl and rd.pl for do; RX.pm is no
 # good, and there is no RY.pm.
 sub file_statement () {
@@ -459,7 +511,7 @@ sub files () {
     my %text;
     for my $name (qw(RA.pm RB.pm rc.pl rd.pl)) {
         my $code = "return 1 if \$main::files++ > 12;\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
-        $code .= 'BEGIN { ' . pick(qw($g1 $h1 $d1)) . ' = ' . constant() . " }\n" if rand() < .3;
+        $code .= 'BEGIN { our $at' . substr( $name, 1, 1 ) . ' = ' . constant() . " }\nPROBE(\$at" . substr( $name, 1, 1 ) . ");\n" if rand() < .3;
         $code .= statement() for 1 .. pick( 1, 2 );
         $code .= "PROBE(\$g1, \$h1, \$d1);\n";
         $code .= pick( '1', '1', $name =~ /^R/ ? '"yes"' : expr(1), $name =~ /^R/ ? 'package main' : '+{ a => 1, b => ' . expr(1) . ' }' ) . ";\n";
@@ -471,15 +523,18 @@ sub files () {
 
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
+    $small         = rand() < .8;                    # most programs are, as the others take much more time
     $calls_by_perl = rand() < .5;
     $signals       = 0;
-    $files         = rand() < .35;
+    $files         = rand() < .5;
+    $globs         = rand() < .5;
     my $code = $features . "BEGIN { unshift \@INC, 't/lib', '$Run::dir' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
+    $code .= qq(our (\$g2, \$name, \$glob); BEGIN { \$name = 'g1'; \$glob = \\*g1 }\nsub lv :lvalue { \$_[0] ? \$l1[0] : \$g1 }\nsub le :lvalue { \$n1{ \$_[0] // 'b' } }\n) if $globs;
     $code .= classes() =~ s/^((?:package|class) [^{]*\{)/$1 $uses/gmr;
     $code .= handler_statement() . phase_block() if $calls_by_perl;
     $code .= '$SIG{USR1} = sub {}; $SIG{USR2} = sub {};' . "\n" if $calls_by_perl;
     $code .= "\@C2::ISA = 'C1'; \$o = C1->new; \$p = bless [1], 'C2'; \$q = Pt->new(x => 1);\n";
-    $code .= statement() for 1 .. pick( 1 .. 4 );
+    $code .= statement() for 1 .. pick( 1 .. ( $small ? 2 : 4 ) );
     for my $n ( 1 .. 3 ) {
         local $in_sub = 1;
         local $depth  = 1;
@@ -488,7 +543,7 @@ sub program () {
         local @ARRAYS = rand() < .5 ? ( @ARRAYS, '@_' ) : @ARRAYS;
         $code .= "sub f$n $signature { ${start}my \$own = " . constant() . ";\n" . ( rand() < .2 ? "state \$st = " . expr(0) . ";\nPROBE(\$st); \$st = " . expr(0) . ";\n" : '' );
         local @VARS = ( @VARS, '$own' );
-        $code .= statement() for 1 .. pick( 1 .. 3 );
+        $code .= statement() for 1 .. pick( 1 .. ( $small ? 1 : 3 ) );
         $code .= "}\n";
     }
     $code .= statement() for 1 .. pick( 1 .. 4 );
@@ -529,7 +584,7 @@ sub unsaid ($code) {
 
 # (A call goes only 8 deep: perl 5.44.0 uses freed memory when a defer block that runs for a die needs a larger stack.)
 my ( $read, $wrong, %why ) = ( 0, 0 );
-my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, qr/\brequire \$?["\w]|\bdo (?:'|\$file)/ );    # what each stage of version 3 reads
+my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, qr/\brequire \$?["\w]|\bdo (?:'|\$file)/, qr/\*\{?["\\\\]|^\W*(?:local )?\*|\*[a-z]\w*\b|\bl[ve]\(.*\) \S*= |\$\{"/m );    # what each stage of version 3 reads
 my @used   = (0) x @STAGES;
 for my $seed ( $first .. $first + $programs - 1 ) {
     note "seed $seed" if $ENV{RHEI_SHOW};

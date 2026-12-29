@@ -174,7 +174,7 @@ causes "/a(?{ 1 })/;\nreset 'z';", [ 'code in a pattern at FILE line 2', 'no rul
     is $err, "PROBE(Int) at FILE line 2.\nFILE types OK\nFILE syntax OK\n", 'and without a cause the answer is as always';
 }
 
-causes "sub f :lvalue { my \$x }\nsub g { reset 'z' }\neval '1';", [ 'no rule for leavesublv at FILE line 2', 'no rule for entereval at FILE line 4', 'no rule for reset at FILE line 3' ], 'a sub that cannot be read at all, and what follows';
+causes "sub f :lvalue { my \$x }\nsub g { reset 'z' }\neval '1';", [ 'no rule for entereval at FILE line 4', 'no rule for reset at FILE line 3' ], 'a sub that cannot be read at all, and what follows';
 causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is made at run time at FILE line 4'], 'a call has one cause';
 
 finds "open my \$f, '<', 'x';\nread \$f, my \$b, 10;\nprint 1 if \$b =~ /a/;", '', 'read makes a string of its variable, also where it fails';

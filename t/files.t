@@ -11,7 +11,7 @@ use Run;
 
 # Writes a file that the programs can find
 sub file ( $name, $code ) {
-    mkdir "$dir/A" if !-d "$dir/A";
+    -d "$dir/$_" or mkdir "$dir/$_" for qw(A B);
     open my $fh, '>', "$dir/$name" or die "$name: $!";
     print $fh $code;
     close $fh or die "$name: $!";
@@ -165,7 +165,18 @@ is_types <<~'P', { 3 => 'Scalar', 4 => 'Scalar' }, 'a file that died is not read
     PROBE($@);
     P
 file 'A/Again.pm', "package A::Again; sub main::old { return 'new' } 1;\n";
-gives_up "sub old { return 1 }\nrequire A::Again; old();", 'main::old, which a file defines again at \S+ line \d+', 'a file that defines a sub of the program again';
+is_types <<~'P', { 3 => 'Int, Int', 5 => 'Int, Str' }, 'a file that defines a sub of the program again';
+    sub old { return 1 } sub calls { return old() } my $first = old(); my $r = \&old;
+    PROBE($first, calls());
+    if (@ARGV) { require A::Again }
+    PROBE($r->(), do { require A::Again; old() });
+    P
+file 'A/Meth.pm', "package A::Meth; no warnings; sub A::Early::name { return [] } sub late { return A::Early->name } 1;\n";
+is_types <<~'P', { 3 => 'Int', 4 => 'ArrayRef, ArrayRef' }, 'and a method';
+    package A::Early { sub name { return 1 } sub other { return $_[0]->name } } my $first = A::Early->other;
+    PROBE($first); require A::Meth;
+    PROBE(scalar A::Early->other, scalar A::Meth::late());
+    P
 file 'A/Exit.pm', "package A::Exit; BEGIN { exit 3 } 1;\n";
 gives_up 'require A::Exit;', 'A/Exit.pm, which ends the program when it is compiled at FILE line 2', 'a file that calls exit';
 file 'A/Tie.pm', "package A::Tie; tie my \@x, 'A::One'; 1;\n";
@@ -173,7 +184,65 @@ gives_up 'require A::Tie;', '.*no rule for tie at \S+Tie.pm line 1', 'a file tha
 file 'A/subs.pl', "my \$x = shift; sub x_of { return \$x } 1;\n";
 gives_up "do 'A/subs.pl', x_of() for 1, 2;", 'A/subs.pl, which makes its subs again at FILE line 2', 'subs of a file that runs again';
 
-# Without -c, the program must not see that its files were read.
+# What the BEGIN blocks of a file use must be what it was when the file was compiled for the check.
+file 'B/Base.pm', "package B::Base; use Exporter 'import'; our \@EXPORT_OK = qw(foo); our \$VERSION = 3; our \$x = []; sub foo { return [] } 1;\n";
+file 'B/Kid.pm',  "package B::Kid; use B::Base qw(foo); our \$v = foo(); 1;\n";
+file 'B/Kid2.pm', "package B::Kid2; use B::Base 2; our \$v = 1; 1;\n";
+file 'B/Kid3.pm', "package B::Kid3; our \$v; BEGIN { \$v = \$B::Base::x ? 'a' : 5 } 1;\n";
+gives_up 'require B::Base; my $r = eval { require B::Kid; 5 };', 'B/Kid.pm, which uses B/Base.pm, a file .* at FILE line 2', 'a file that uses one that was compiled only';
+gives_up 'require B::Base; my $r = eval { require B::Kid2; 5 };', 'B/Kid2.pm, which uses B/Base.pm, a file .* at FILE line 2', 'and its version';
+gives_up 'require B::Base; require B::Kid3;', 'B/Kid3.pm, whose BEGIN blocks use .* at FILE line 2', 'and its variable';
+file 'B/Debug.pm', "package B::Debug; use constant DEBUG => \$main::DEBUG; our \$v; if (DEBUG) { \$v = [] } else { \$v = 1 } 1;\n";
+gives_up 'our $DEBUG = 1; require B::Debug;', 'B/Debug.pm, whose BEGIN blocks use \$DEBUG, which the program may have changed at FILE line 2', 'a variable of the program';
+gives_up 'our $DEBUG; BEGIN { $DEBUG = 0 } $DEBUG++; require B::Debug;', 'B/Debug.pm, whose BEGIN blocks use \$DEBUG, .* at FILE line 2', 'one that has another number';
+is_types <<~'P', { 3 => 'ArrayRef' }, 'one that stays as it was';
+    our $DEBUG; BEGIN { $DEBUG = 1 } my $n = $DEBUG; require B::Debug;
+    PROBE($B::Debug::v);
+    P
+file 'B/Env.pm', "package B::Env; our \$v; BEGIN { \$v = \$ENV{RHEI_T} ? [] : 1 } 1;\n";
+gives_up '$ENV{RHEI_T} = 1; require B::Env;', 'B/Env.pm, whose BEGIN blocks use %ENV, .* at FILE line 2', 'the environment';
+file "B/Lists.pm", "package B::Lists; use List::Util qw(sum); 1;\n";
+is_types q{$SIG{USR1} = sub { }; require B::Lists; PROBE(1);}, { 2 => "Int" }, "Exporter asks for a handler";
+is_types <<~'P', { 3 => 'Int' }, 'and one that stays';
+    require B::Env;
+    PROBE($B::Env::v);
+    P
+file 'B/Ready.pm', "package B::Ready; BEGIN { die if !\$main::ready } our \$v = 1; 1;\n";
+gives_up 'our $ready = 1; require B::Ready;', 'B/Ready.pm, whose BEGIN blocks use \$ready, .* at FILE line 2', 'a BEGIN block that dies';
+file 'B/Undef.pm', "package B::Undef; BEGIN { undef \$main::g; \@main::l = (); delete \$main::h{k} } 1;\n";
+gives_up 'our $g = 1; our @l = (1); our %h = (k => 1); require B::Undef;', 'B/Undef.pm, whose BEGIN blocks use .* at FILE line 2', 'writes that leave what was there';
+file 'B/Push.pm', "package B::Push; BEGIN { push \@main::l, [] } 1;\n";
+gives_up "our \@l = ('a'); require B::Push;", 'B/Push.pm, whose BEGIN blocks use @l, .* at FILE line 2', 'an array of the program';
+file 'B/Call.pm', "package B::Call; BEGIN { main::cb([]) } 1;\n";
+gives_up 'my $my = 1; sub cb { $my = $_[0] } require B::Call;', 'B/Call.pm, whose BEGIN blocks use \$my, .* at FILE line 2', 'a sub of the program, and its variable';
+file 'B/A.pm', "package B::A; sub f { 1 } BEGIN { \$X::v = [] } 1;\n";
+file 'B/B.pm', "package B::B; our \$b; BEGIN { \$b = defined &B::A::f ? [] : 1 } 1;\n";
+file 'B/C.pm', "package B::C; our \$c = \$X::v; 1;\n";
+gives_up "if (\@ARGV) { require B::A }\nrequire B::B;", 'B/B.pm, whose BEGIN blocks use B::A::f at FILE line 3', 'a sub of a file that may not be there';
+gives_up "if (\@ARGV) { require B::A }\nrequire B::C;", 'B/C.pm, which uses \$X::v as the BEGIN blocks of B/A.pm left it at FILE line 3', 'a variable that another file may not have made yet';
+file 'B/twice.pl', "BEGIN { \$main::n = defined \$main::n ? [] : 1 } 1;\n";
+gives_up "do 'B/twice.pl';\ndo 'B/twice.pl'; PROBE(\$main::n);", 'B/twice.pl, whose BEGIN blocks use \$n, .* at FILE line 3', 'BEGIN blocks that run again';
+file 'B/Inc.pm', "package B::Inc; our \$n; \$n = 5; our \$has = \$INC{'threads.pm'} ? 1 : 0; 1;\n";
+is_types <<~'P', { 3 => 'Int' }, '%INC in the file only';
+    require B::Inc;
+    PROBE($B::Inc::n);
+    P
+file 'B/Loc.pm', "package B::Loc; BEGIN { \$main::g = [] } 1;\n";
+gives_up 'our $g = 1; { local $g = 2; require B::Loc; PROBE($g) }', 'B/Loc.pm, whose BEGIN blocks use \$g, .* at FILE line 2', 'a variable that is local';
+
+# A method that a file makes hides one that was there.
+file 'B/Hides.pm', "package B::Hides; sub Kd::hi { return [] } 1;\n";
+is_types <<~'P', { 3 => 'ArrayRef | Int', 4 => 'ArrayRef' }, 'a method that comes with a file';
+    sub P1::hi { 1 } BEGIN { @Kd::ISA = 'P1' } my $q = Kd->hi; if (@ARGV) { require B::Hides }
+    PROBE($q); require B::Hides;
+    PROBE(scalar Kd->hi);
+    P
+
+# Files whose place or text the program decides
+gives_up 'open my $f, ">", "/tmp/none"; my $r = do "./none.pl";', '\./none.pl, which is not there yet at FILE line 2', 'a file that the program may write';
+gives_up 'chdir "/"; my $r = do "./none.pl";', '\./none.pl, which depends on the directory at FILE line 2', 'a file in another directory';
+
+# Without -c, no file is read: the program must not see any of it.
 file 'A/Seen.pm', "package A::Seen; BEGIN { print qq(compiled\\n); warn qq(warned\\n); \$main::n++ } print qq(ran\\n); 1;\n";
 my $code = <<~'P';
     use v5.44;
@@ -188,7 +257,7 @@ my $code = <<~'P';
 my @alone = run_perl($code);
 my @with  = run_perl( $code, '-MDevel::Rhei' );
 is $with[0], $alone[0], 'without -c the program prints the same';
-is $with[1], "FILE types OK\n$alone[1]", 'and says the same after the answer';
+is $with[1], "FILE types not checked: a file that is read when the program runs, which only a check with -c reads at FILE line 5.\n$alone[1]", 'and says the same after the answer';
 is $with[2], $alone[2], 'and ends the same way';
 
 done_testing;
