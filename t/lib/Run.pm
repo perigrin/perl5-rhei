@@ -22,7 +22,8 @@ sub run_perl ( $code, @options ) {
     my $said = "$dir/said";
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
-    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} @INC ), @options, $file, @ARGS or die $!;
+    local $ENV{PERL_USE_UNSAFE_INC} = 0;    # prove puts a dot into @INC
+    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@"}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
     my $printed = do { local $/; <$out> } // '';
     close $out;
     my $status = $?;
@@ -41,13 +42,14 @@ sub types_in ($code) {
     return { reverse $err =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg };
 }
 
+# ($code: with the text of the files that it reads.)
 # The values that perl has at a PROBE and the types leave out, in a run with no argument and in one with an argument.
-sub missing ( $code, $types ) {
+sub missing ( $code, $types, $run = $code ) {
     my @missing;
     @SAID = ();
     for my $args ( [], ['a'] ) {
         local @ARGS = @$args;
-        my ( $out, $err ) = run_perl( $code, '-It/lib', '-MReal' );
+        my ( $out, $err ) = run_perl( $run, '-It/lib', '-MReal' );
         next if $err =~ /Out of memory/;    # perl then ends the program at any place, and runs its defer blocks
         push @SAID, $err;
         for ( $err =~ /^(real \d+: .*)$/mg ) {

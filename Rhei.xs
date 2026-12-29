@@ -4,6 +4,8 @@
 #include "EXTERN.h"
 #include "perl.h"
 #include "XSUB.h"
+#define PERL_EXT                        /* for the names of the features */
+#include "feature.h"
 #ifndef OPpSELF_IN_PAD
 #define OPpSELF_IN_PAD 0x40            /* perl.h takes the name away again */
 #endif
@@ -154,8 +156,9 @@ enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_
 /* touched: when it was last written, in any state. fixed: it may be a constant, and then a write to it dies. */
 /* many: it stands for any number of things, so a write to it adds. taken: something else than its own name or container
  * leads to it, on some way. of_sig: a value of %SIG. matches_late: a pattern that code runs which perl calls.
+ * made_late: such code made one of them.
  * passed: @_ or a value in it, and nothing that lasts leads there. */
-typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash, shown, of_sig, matches_late, passed, leaked; UV touched; UV a; U32 b; SV *text; } atom_t;
+typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash, shown, of_sig, matches_late, passed, leaked, made_late; UV touched; UV a; U32 b; SV *text; } atom_t;
 typedef struct { U32 n, texts; const atom *at; bool shown; } members;        /* texts: how many of them are. shown: see show_to_all */
 
 typedef struct { type_t type; set_t set; } value_t;
@@ -214,6 +217,7 @@ typedef struct op_t {
     bool is_join;                   /* a stringify that was a join of one scalar */
     bool fine;                      /* on some way */
     bool is_unread;                 /* it was a cause, and all of them are wanted */
+    const void *calls;              /* a gv: what its sub does, while a file is compiled */
     bool body_first;                /* do { } while: the null around the test and the body */
     bool asked;                     /* it is a call that is asked about */
 } op_t;
@@ -243,6 +247,8 @@ typedef struct sub_t {
     bool is_module;                 /* it is no part of the program, but what a module or a BEGIN block made */
     bool reached;
     SV *cannot;                     /* why it cannot be read, or NULL */
+    bool is_file, is_once, is_true;         /* is_once: for a require. the code of a file outside its subs. is_true: require always gives true for it */
+    bool is_there;                  /* its name leads to it, while a file is compiled */
 } sub_t;
 
 typedef struct {
@@ -263,6 +269,20 @@ typedef struct {
     bool in_one;                    /* one sub has it, and each call of that makes it anew */
     bool seen;                      /* a sub in its own sees it */
 } var_t;
+
+/* A file that the program reads when it runs */
+typedef struct file {
+    struct file *next;
+    SV *name;
+    int want;                       /* the context of a `do`, which perl compiles it for, or 0 for a require */
+    enum { WANTED, IS_READ, IS_USED, IS_LOST } how;     /* IS_USED: a file before it uses it. IS_LOST: perl does not find it, or it does not compile */
+    sub_t *sub;
+    const struct node *before, *after;      /* what perl had in its memory before it was compiled, and after it */
+    AV *paths;                      /* @INC when it was compiled */
+    op_t flag;                      /* its cell says whether the program has read it */
+    struct file *first;             /* of those with this name, and `loaded` is only for that one: */
+    op_t loaded;                    /* its cell says what %INC has for it. TRUE: a path. FALSE: nothing. UNDEF: it died */
+} file;
 
 /* perl calls this sub to destroy one of these things. as: the name that AUTOLOAD gets for it, or NULL if it is no AUTOLOAD */
 typedef struct call_by_perl { struct call_by_perl *next; sub_t *sub; set_t things; bool any; SV *as; } call_by_perl;
@@ -290,6 +310,15 @@ typedef struct {
     bool in_module;                 /* what is copied is no part of the program */
     bool following;                 /* the reading of the program has started */
     bool over;                      /* a limit was reached, so it cannot go on */
+    file *files, **last_file;       /* those that the program reads when it runs */
+    HV *had;                        /* and what %INC had before they were read */
+    sub_t *compiled;                /* the code of the file that was compiled last */
+    I32 compiles;                   /* where the contexts of that begin, or -1 */
+    PERL_SI *compiles_in;
+    bool asks;                      /* a file has a name that only the reading of the program can tell */
+    AV *wanted;                     /* and those names, or NULL if there is no other turn */
+    int wants;                      /* the file they go to */
+    bool is_child, is_silent;       /* a process of its own reads the program, or did that */
     /* atoms and sets */
     atom_t *atoms;
     U32 natoms, cap_atoms, *atom_index, size_atom_index;
@@ -315,7 +344,9 @@ typedef struct {
     const struct leaf **late;       /* the same for what code leaves that perl calls at any time: see read_late */
     U32 cap_late, nlate;
     bool quiet;                     /* see has_value_now */
+    const value_t *raw;             /* what is written now, without what may stay there */
     bool is_loose;                  /* the state is that of any time: a thing may seem to have no class yet that had one before anything led to it */
+    set_t dying;                    /* the objects of the DESTROY that is read now */
     bool is_late, late_grew;        /* such code is read now. It left more than before */
     bool may_end;                   /* and may die, at any time */
     struct call_by_perl *calls;     /* each DESTROY that perl may call */
@@ -621,12 +652,13 @@ without(pTHX_ rhei *r, set_t s, atom a)
     return s;
 }
 
+/* (set: no call, as one that makes a set may move them all) */
 #define EACH(r, set, i, a) for (i = 0; i < (r)->sets[set].n && (a = (r)->sets[set].at[i], TRUE); i++)
 
 /* ---- values */
 
 #define MOST_TEXTS 16
-#define MOST_LIST 8
+#define MOST_LIST 16
 
 static value_t
 of_type(type_t t)
@@ -1328,10 +1360,10 @@ add_sub(rhei *r, sub_t *sub)
 /* The program is what perl reads from its file, but for the subs without a name in a BEGIN block, which has run by now.
  * A sub of a module waits in others, and says why if it cannot be read. */
 static void
-capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module)
+capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module, bool is_file)
 {
     static const char *const BLOCKS[] = { "UNITCHECK", "CHECK", "INIT" };
-    const char *name = is_main ? "" : GvNAME(CvGV(cv));
+    const char *name = is_main || is_file ? "" : GvNAME(CvGV(cv));
     sub_t *sub;
     op_t *tree;
     const CV *in;
@@ -1365,7 +1397,8 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module)
     sub->name = newSVpv(name, 0);
     av_push(r->keep, sub->name);
     sub->full = newSV(0);
-    if (!is_main) gv_efullname4(sub->full, CvGV(cv), NULL, TRUE);
+    if (is_file) sv_setpv(sub->full, r->file ? r->file : "an empty file");
+    else if (!is_main) gv_efullname4(sub->full, CvGV(cv), NULL, TRUE);
     av_push(r->keep, sub->full);
     sub->tree = tree;
     sub->line = r->first_line;
@@ -1373,10 +1406,26 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module)
     sub->is_main = is_main;
     sub->is_module = is_module;
     for (i = 0; i < C_ARRAY_LENGTH(BLOCKS); i++) if (strEQ(name, BLOCKS[i])) sub->is_phase = TRUE;
-    if (is_main) sub->cv = cv;
+    if (is_main || is_file) sub->cv = cv;
+    if (is_file) {
+        COP *last = NULL;
+        const OP *o = cUNOPx(root)->op_first;
+        if (tree->type == OP_LEAVEEVAL) tree->type = OP_LEAVESUB;
+        av_push(r->keep, SvREFCNT_inc_simple_NN((SV *)cv));
+        for (o = o && o->op_flags & OPf_KIDS ? cUNOPx(o)->op_first : NULL; o; o = OpSIBLING(o)) if (OP_TYPE_IS_OR_WAS(o, OP_NEXTSTATE) || OP_TYPE_IS_OR_WAS(o, OP_DBSTATE)) last = (COP *)o;
+        if (last) {
+            COP *was = PL_curcop;
+            PL_curcop = last;
+            sub->is_true = FEATURE_MODULE_TRUE_IS_ENABLED;
+            PL_curcop = was;
+        }
+        sub->is_file = TRUE;
+        sub->root = NULL;           /* perl frees it, and may use that place again */
+    }
     if (!sub->cannot) names_of(aTHX_ r, sub, cv);
     if (r->gave_up) return;
-    if (is_module) (void)hv_store(r->others, (const char *)&root, sizeof(root), newSVuv(PTR2UV(sub)), 0);
+    if (is_file) r->compiled = sub;
+    else if (is_module) (void)hv_store(r->others, (const char *)&root, sizeof(root), newSVuv(PTR2UV(sub)), 0);
     else add_sub(r, sub);
 }
 
@@ -1857,7 +1906,16 @@ with_late(pTHX_ rhei *r, const leaf *l)
     const bool grew = r->grew, widen = r->widen;
     if (!late) return l;
     r->widen = FALSE;
-    l = meet_leaves(aTHX_ r, l, late);
+    {
+        const set_t had = l->classes;
+        l = meet_leaves(aTHX_ r, l, late);
+        if (had && !has_atom(r, had, ABSENT) && has_atom(r, l->classes, ABSENT)) {      /* what is blessed stays so */
+            leaf *it = TAKE(&r->scratch, 1, leaf);
+            *it = *l;
+            it->classes = without(aTHX_ r, l->classes, ABSENT);
+            l = it;
+        }
+    }
     r->grew = grew;
     r->widen = widen;
     return l;
@@ -1867,6 +1925,7 @@ static void
 leaks(rhei *r, set_t s)
 {
     U32 i;
+    if (!s) return;
     for (i = 0; i < r->sets[s].n; i++) {
         atom_t *a = &r->atoms[r->sets[s].at[i]];
         if (a->passed) { a->passed = FALSE; a->leaked = r->late_grew = TRUE; }
@@ -1880,6 +1939,12 @@ note_late(pTHX_ rhei *r, const leaf *l)
     const atom key = l->node.key;
     U32 i;
     if (is_private(r, key)) return;
+    if (l->v.type & UNSET && r->dying && r->atoms[key].how == BY_PART && has_atom(r, r->dying, (atom)r->atoms[key].a)) {   /* no finding elsewhere */
+        leaf *it = TAKE(&r->scratch, 1, leaf);
+        *it = *l;
+        it->v.type = (it->v.type & ~UNSET) | UNDEF;
+        l = it;
+    }
     leaks(r, l->v.set);
     leaks(r, l->bound);
     if (l->shape) for (i = 0; i <= l->shape->n; i++) leaks(r, i < l->shape->n ? l->shape->at[i].cells : l->shape->rest);
@@ -1913,13 +1978,15 @@ static const leaf *
 sig_leaf(pTHX_ rhei *r, const leaf *l)
 {
     leaf *new = TAKE(&r->scratch, 1, leaf);
+    set_t texts;
     U32 i;
     atom a;
     *new = *l;
     new->v = join(aTHX_ r, l->v, of_type(UNDEF));
     new->v = join(aTHX_ r, new->v, of_text(aTHX_ r, newSVpvs_flags("DEFAULT", SVs_TEMP)));
     new->v = join(aTHX_ r, new->v, of_text(aTHX_ r, newSVpvs_flags("IGNORE", SVs_TEMP)));
-    EACH(r, texts_only(aTHX_ r, l->v.set, TRUE), i, a) {
+    texts = texts_only(aTHX_ r, l->v.set, TRUE);
+    EACH(r, texts, i, a) {
         const char *at = SvPV_nolen(r->atoms[a].text);
         if (*at && strNE(at, "DEFAULT") && strNE(at, "IGNORE") && !strstr(at, "::") && !strchr(at, '\''))
             new->v = join(aTHX_ r, new->v, of_text(aTHX_ r, sv_2mortal(Perl_newSVpvf(aTHX_ "main::%" SVf, SVfARG(r->atoms[a].text)))));
@@ -1941,13 +2008,27 @@ put(pTHX_ rhei *r, state *s, const leaf *l)
             show_to_all(r, l->shape->rest, key);
         }
     }
+    if (!a->passed && a->kind != NAME) {
+        U32 i;
+        leaks(r, l->v.set);
+        if (l->shape) for (i = 0; i <= l->shape->n; i++) leaks(r, i < l->shape->n ? l->shape->at[i].cells : l->shape->rest);
+    }
     if (r->sig && key == r->sig && l->shape) {
         U32 i, k;
         atom c;
         for (i = 0; i <= l->shape->n; i++) EACH(r, i < l->shape->n ? l->shape->at[i].cells : l->shape->rest, k, c) if (c != ABSENT) r->atoms[c].of_sig = TRUE;
     }
     if (r->atoms[key].of_sig) l = sig_leaf(aTHX_ r, l);
-    if (r->is_late && !r->quiet) note_late(aTHX_ r, l);
+    if (r->is_late && !r->quiet) {
+        const leaf *it = l;
+        if (r->raw) {               /* what was there is no news */
+            leaf *to = TAKE(&r->scratch, 1, leaf);
+            *to = *l;
+            to->v = *r->raw;
+            it = to;
+        }
+        note_late(aTHX_ r, it);
+    }
     if (r->nlate) l = with_late(aTHX_ r, l);
     s->map = with_leaf(aTHX_ r, s->map, l);
     if (!r->quiet) note(aTHX_ r, l);
@@ -1996,7 +2077,7 @@ put_value(pTHX_ rhei *r, state *s, atom cell, value_t v)
     leaf *l;
     const leaf *old = find(s->map, cell);
     if (r->atoms[cell].how == BY_MATCH) return;
-    if (old && old->v.type == v.type && old->v.set == v.set) return;
+    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set) return;
     if (cell != WORLD) v = tight(aTHX_ r, s, v);
     else {
         U32 i;
@@ -2004,7 +2085,7 @@ put_value(pTHX_ rhei *r, state *s, atom cell, value_t v)
         EACH(r, v.set, i, a) if (r->atoms[a].is_stash) give_up(aTHX_ r, "a use of the names of a package");
         v = from_outside(aTHX_ r, v);
     }
-    if (old && old->v.type == v.type && old->v.set == v.set) return;
+    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set) return;
     l = new_leaf(aTHX_ r, s, cell);
     l->v = v;
     put(aTHX_ r, s, l);
@@ -2108,7 +2189,7 @@ static void
 put_shape(pTHX_ rhei *r, state *s, atom container, const shape *to)
 {
     leaf *l;
-    if (parts(s, container) == to) {            /* it may still be another of them that changed */
+    if (parts(s, container) == to && !r->is_late) {            /* it may still be another of them that changed */
         if (s->facts) forget(aTHX_ r, s, just(aTHX_ r, container));
         r->atoms[container].touched = ++r->now;
         return;
@@ -2429,6 +2510,7 @@ static atom
 make(pTHX_ rhei *r, state *s, atom a)
 {
     leaf *l;
+    if (r->is_late) r->atoms[a].made_late = TRUE;
     if (s->dead) return a;
     if (r->atoms[a].many) {             /* one more of them */
         leaf *new = new_leaf(aTHX_ r, NULL, a);
@@ -3259,7 +3341,9 @@ write_these(pTHX_ rhei *r, state *s, set_t cells, value_t v)
     for (i = 0; i < m.n; i++) {
         const value_t new = in_env(r, m.at[i]) ? as_env(v) : v;
         r->atoms[m.at[i]].touched = ++r->now;
+        r->raw = m.at[i] == WORLD ? NULL : &new;
         put_value(aTHX_ r, s, m.at[i], sure ? new : join(aTHX_ r, content(aTHX_ r, s, m.at[i]), new));
+        r->raw = NULL;
         for (p = r->pins; p; p = p->up) {       /* what was read from it, but not yet used */
             int k;
             for (k = 0; k < p->n; k++) {
@@ -3319,9 +3403,8 @@ forget_path(pTHX_ rhei *r, state *s, atom path)
     s->facts = keep;
 }
 
-/* What is read there is this, as a test or a write tells. That is no write. */
 static void
-know(pTHX_ rhei *r, state *s, const item *i, value_t v)
+know_that(pTHX_ rhei *r, state *s, const item *i, value_t v)
 {
     const members m = r->sets[i->e.cells];
     fact *f;
@@ -3366,6 +3449,16 @@ know(pTHX_ rhei *r, state *s, const item *i, value_t v)
     f->v = v;
     f->next = (fact *)s->facts;
     s->facts = f;
+}
+
+/* What is read there is this, as a test or a write tells. That is no write. */
+static void
+know(pTHX_ rhei *r, state *s, const item *i, value_t v)
+{
+    const bool is_late = r->is_late;
+    r->is_late = FALSE;
+    know_that(aTHX_ r, s, i, v);
+    r->is_late = is_late;
 }
 
 /* A write to where an item was read. */
@@ -6071,8 +6164,13 @@ given_by(pTHX_ rhei *r, const frame *f, int want)
     return one_value(aTHX_ r, f->scalar);
 }
 
+static file *file_of(pTHX_ rhei *r, SV *name, int want, bool is_new);
+static items read_file(pTHX_ rhei *r, state *s, op_t *o, op_t *k);
+static items run_file(pTHX_ rhei *r, state *s, op_t *o, file *f, int want);
+
+/* of: the file that a `do` reads, or NULL */
 static items
-eval_block(pTHX_ rhei *r, state *s, op_t *o)
+eval_block(pTHX_ rhei *r, state *s, op_t *o, file *of)
 {
     const int was = r->want, want = want_of(r, o), depth = DEPTH(s);
     items is;
@@ -6086,7 +6184,7 @@ eval_block(pTHX_ rhei *r, state *s, op_t *o)
     r->frame = &f;
     r->want = want;
     r->catching++;
-    is = statements(aTHX_ r, s, o->first);
+    is = of ? run_file(aTHX_ r, s, o, of, want) : statements(aTHX_ r, s, o->first);
     leave_with(aTHX_ r, &f, s, is);
     r->catching--;
     r->want = was;
@@ -6165,6 +6263,7 @@ struct run {
     pin *pins;
     bool again;
     bool is_read;                   /* a shared one, now */
+    bool by_late;                   /* code that perl calls at any time calls it too */
     U8 *enters;                     /* by the index of each sub: it calls that, or what it calls does */
     struct run *up;                 /* one of the same sub, for another context */
 };
@@ -6448,10 +6547,12 @@ static void
 read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
 {
     const int catching = r->catching;
+    const bool is_late = r->is_late;
     pin *pins = r->pins;
     U8 *enters = r->enters, *had;
     if (of->is_read || r->gave_up) return;
     of->is_read = TRUE;
+    r->is_late = of->by_late;
     had = TAKE(&r->scratch, r->nsubs, U8);
     Copy(of->enters, had, r->nsubs, U8);
     r->enters = of->enters;
@@ -6462,6 +6563,7 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     r->catching = catching;
     r->pins = pins;
     of->is_read = FALSE;
+    r->is_late = is_late;
 }
 
 static items
@@ -6481,6 +6583,7 @@ call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want)
         of->enters[sub->index] = TRUE;
         sub->shared = of;
     }
+    if (r->is_late && !of->by_late) of->by_late = r->late_grew = TRUE;
     of->again = FALSE;
     gives = call_again(aTHX_ r, s, sub, of);
     if (of->again) r->shared_grew = TRUE;
@@ -9180,7 +9283,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_LEAVELOOP:
         return loop(aTHX_ r, s, o);
     case OP_LEAVETRY:
-        return eval_block(aTHX_ r, s, o);
+        return eval_block(aTHX_ r, s, o, NULL);
     case OP_PUSHDEFER:
         if (!k) break;                               /* (a `finally` block is one too) */
         open_undo(aTHX_ r, s)->block = k;
@@ -9300,15 +9403,8 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_PARAMTEST:
         default_value(aTHX_ r, s, o);
         return NOTHING;
-    case OP_REQUIRE:                                 /* a file that perl has read already, or a version */
-        if (k && k->type == OP_CONST && r->sets[k->constant.set].n == 1) {
-            SV *file = r->atoms[r->sets[k->constant.set].at[0]].text;
-            HE *he = hv_fetch_ent(GvHVn(PL_incgv), file, 0, 0);
-            if (looks_like_number(file) || (he && SvOK(HeVAL(he))) ) return value(aTHX_ r, TRUE_);
-            if (strEQ(SvPV_nolen(file), "Carp.pm")) return value(aTHX_ r, TRUE_ | INT);
-        }
-        give_up(aTHX_ r, "a file that is read when the program runs");
-        return NOTHING;
+    case OP_REQUIRE: case OP_DOFILE:
+        return read_file(aTHX_ r, s, o, k);
     case OP_ONCE: {                                  /* a state variable gets its value */
         const atom flag = at_op(aTHX_ r, o, CELL, 0);
         const type_t was = content(aTHX_ r, s, flag).type;
@@ -9713,6 +9809,236 @@ try_rule(pTHX_ rhei *r, state *s, op_t *o)
     return unread(aTHX_ r, s, o);
 }
 
+/* ---- require and do FILE */
+
+/* What perl did when it compiled a file comes to the state. is_first: a place that still has what it had before now has that. */
+static void
+bring(pTHX_ rhei *r, state *s, const node *before, const node *after, bool is_first)
+{
+    const leaf *was, *now, *to;
+    if (!after || before == after) return;
+    if (after->bit) {
+        bring(aTHX_ r, s, before, after->kid[0], is_first);
+        bring(aTHX_ r, s, before, after->kid[1], is_first);
+        return;
+    }
+    was = find(before, after->key);
+    to = (const leaf *)after;
+    if (!was || (meet_leaves(aTHX_ r, was, to) == was && meet_leaves(aTHX_ r, to, was) == to)) return;
+    now = find(s->map, after->key);
+    if (now && !(is_first && !r->atoms[after->key].many && meet_leaves(aTHX_ r, now, was) == now && meet_leaves(aTHX_ r, was, now) == was)) to = meet_leaves(aTHX_ r, now, to);
+    put(aTHX_ r, s, to);
+}
+
+static bool
+sees_file(const rhei *r, const sub_t *of)
+{
+    const sub_t *sub;
+    int i, k;
+    for (sub = r->subs; sub; sub = sub->next)
+        for (i = 0; i < sub->nsees; i++) for (k = 0; k < of->nowns; k++) if (sub->sees[i] == of->owns[k]) return TRUE;
+    return FALSE;
+}
+
+/* What compiling the file left. */
+static void
+bring_all(pTHX_ rhei *r, state *s, const file *f)
+{
+    const bool grew = r->grew;
+    const file *other;
+    for (other = r->files; other && other != f; other = other->next) bring(aTHX_ r, s, other->before, other->after, FALSE);
+    bring(aTHX_ r, s, f->before, f->after, TRUE);
+    r->grew = grew;
+}
+
+static items
+run_file(pTHX_ rhei *r, state *s, op_t *o, file *f, int want)
+{
+    if (f->how == IS_USED) return anything(aTHX_ r);
+    if (f->how != IS_LOST && !f->sub) { give_up(aTHX_ r, "a file that is read when the program runs"); return NOTHING; }       /* (another cause was in its way) */
+    if (f->how == IS_LOST) {
+        write_cells(aTHX_ r, s, just(aTHX_ r, WORLD), of_type(STR));
+        may_die(aTHX_ r, s);
+        s->dead = TRUE;
+        return NOTHING;
+    }
+    return call_sub(aTHX_ r, s, code_of(aTHX_ r, f->sub), NULL, o, want);
+}
+
+/* What @INC or %INC leads to, or 0 if no code of the program has it. */
+static set_t
+inc_now(pTHX_ const rhei *r, const state *s, char sigil)
+{
+    int i;
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv == PL_incgv && r->vars[i].name[0] == sigil && r->vars[i].reached) return name_now(s, r->vars[i].key);
+    return 0;
+}
+
+/* @INC has what it had when perl looked for the file. */
+static bool
+inc_is(pTHX_ rhei *r, const state *s, AV *paths)
+{
+    const set_t now = inc_now(aTHX_ r, s, '@');
+    U32 i, k;
+    atom a;
+    EACH(r, now, i, a) {
+        const shape *h = a == WORLD ? NULL : parts(s, a);
+        if (!h || h->rest || h->n != av_count(paths)) return FALSE;
+        for (k = 0; k < h->n; k++) {
+            const value_t v = has_atom(r, h->at[k].cells, ABSENT) ? NOTHING_YET : contents(aTHX_ r, s, h->at[k].cells);
+            if (!(v.type & LISTED) || v.type & ~(TEXTS | LISTED) || r->sets[v.set].n != 1 || !sv_eq(r->atoms[r->sets[v.set].at[0]].text, *av_fetch(paths, k, 1))) return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* What %INC says of that file: TRUE_, FALSE_ or UNDEF, or some of them. */
+static type_t
+is_loaded(pTHX_ rhei *r, const state *s, const file *f, SV *name)
+{
+    const set_t in = inc_now(aTHX_ r, s, '%');
+    type_t is = NONE;
+    U32 i;
+    atom h;
+    if (!in) return f ? content(aTHX_ r, s, at_op(aTHX_ r, &f->first->loaded, CELL, 0)).type : TRUE_;
+    EACH(r, in, i, h) {
+        const set_t cells = cells_of_part(aTHX_ r, s, h, atom_of_text(aTHX_ r, name));
+        const type_t t = contents(aTHX_ r, s, without(aTHX_ r, cells, ABSENT)).type;
+        if (has_atom(r, cells, ABSENT)) is |= FALSE_;
+        if (t & UNDEFS) is |= UNDEF;
+        if (t & ~UNDEFS) is |= TRUE_;
+    }
+    return is;
+}
+
+static void
+now_loaded(pTHX_ rhei *r, state *s, const file *f, type_t is)
+{
+    const set_t in = inc_now(aTHX_ r, s, '%');
+    const atom part = atom_of_text(aTHX_ r, f->name);
+    U32 i;
+    atom h;
+    put_value(aTHX_ r, s, at_op(aTHX_ r, &f->first->loaded, CELL, 0), of_type(is));
+    EACH(r, in, i, h) {
+        const bool sure = r->sets[in].n == 1 && !r->atoms[h].many;
+        set_t cells;
+        if (is & ~FALSE_) {
+            value_t v = of_type((is & TRUE_ ? STR : NONE) | (is & UNDEF));
+            if (sure) {                 /* perl puts a new one there */
+                cells = just(aTHX_ r, make(aTHX_ r, s, atom_by(aTHX_ r, BY_PART, CELL, h, part)));
+                put_part(aTHX_ r, s, h, part, cells);
+            }
+            else cells = vivify_part(aTHX_ r, s, h, part, FALSE);
+            write_cells(aTHX_ r, s, cells, v);
+        }
+        cells = is == FALSE_ && sure ? just(aTHX_ r, ABSENT) : cells_of_part(aTHX_ r, s, h, part);
+        if (is & FALSE_) put_part(aTHX_ r, s, h, part, maybe_not(aTHX_ r, cells));
+    }
+}
+
+static items
+read_one(pTHX_ rhei *r, state *s, op_t *o, SV *name)
+{
+    const bool is_do = o->type == OP_DOFILE;
+    const int want = is_do ? want_of(r, o) : 0;
+    file *f = file_of(aTHX_ r, name, want == G_VOID ? G_SCALAR : want, FALSE);
+    atom flag;
+    type_t was;
+    state *other;
+    items is;
+    if (!f) {
+        if (!is_do && looks_like_number(name)) return value(aTHX_ r, TRUE_);
+        if (!is_do && (strEQ(SvPV_nolen(name), "Carp.pm") || hv_exists_ent(r->had, name, 0)) && is_loaded(aTHX_ r, s, NULL, name) == TRUE_)
+            return value(aTHX_ r, strEQ(SvPV_nolen(name), "Carp.pm") ? TRUE_ | INT : TRUE_);
+        if (r->wanted) av_push(r->wanted, newSVpvf("%c%" SVf, !is_do ? 'r' : want == G_LIST ? 'l' : 's', SVfARG(name)));
+        give_up(aTHX_ r, "a file that is read when the program runs");
+        return NOTHING;
+    }
+    if (!inc_is(aTHX_ r, s, f->paths) && *SvPV_nolen(name) != '/' && strnNE(SvPV_nolen(name), "./", 2) && strnNE(SvPV_nolen(name), "../", 3)) {
+        give_up(aTHX_ r, "a file that is read when the program runs, which @INC may change");
+        return NOTHING;
+    }
+    flag = at_op(aTHX_ r, &f->flag, CELL, 0);
+    if (is_do) {
+
+        bring_all(aTHX_ r, s, f);
+        now_loaded(aTHX_ r, s, f, f->how == IS_LOST ? TRUE_ | FALSE_ | UNDEF : TRUE_);
+        if (f->how == IS_LOST) return want == G_LIST ? any_number(aTHX_ r, entry_of(of_type(UNDEF))) : value(aTHX_ r, UNDEF);
+        if (content(aTHX_ r, s, flag).type & TRUE_ && f->sub && sees_file(r, f->sub)) { give_up(aTHX_ r, "%s, which makes its subs again", SvPV_nolen(name)); return NOTHING; }
+        put_value(aTHX_ r, s, flag, of_type(TRUE_));
+        return eval_block(aTHX_ r, s, o, f);
+    }
+    was = is_loaded(aTHX_ r, s, f, name);
+    if (was & UNDEF) may_die(aTHX_ r, s);
+    if (content(aTHX_ r, s, flag).type & TRUE_ && was & FALSE_ && f->sub && sees_file(r, f->sub)) { give_up(aTHX_ r, "%s, which makes its subs again", SvPV_nolen(name)); return NOTHING; }
+    other = was & TRUE_ ? copy_state(aTHX_ r, s) : dead_state(aTHX_ r);
+    is = NOTHING;
+    if (!(was & FALSE_)) s->dead = TRUE;
+    else {
+        frame in;
+        value_t v;
+        put_value(aTHX_ r, s, flag, of_type(TRUE_));
+        bring_all(aTHX_ r, s, f);
+        now_loaded(aTHX_ r, s, f, f->how == IS_LOST ? FALSE_ | UNDEF : TRUE_);
+        Zero(&in, 1, frame);
+        in.kind = EVAL;
+        in.up = r->frame;
+        in.depth = DEPTH(s);
+        r->frame = &in;
+        is = run_file(aTHX_ r, s, o, f, G_SCALAR);
+        r->frame = in.up;
+        if (in.dies) {
+            if (f->how != IS_LOST) now_loaded(aTHX_ r, in.dies, f, UNDEF);
+            may_die(aTHX_ r, in.dies);
+        }
+        if (f->how == IS_READ && f->sub->is_true && !s->dead) is = value(aTHX_ r, TRUE_);
+        else if (!s->dead) {
+            state no = *s;
+            v = scalar_of(aTHX_ r, s, is);
+            now_loaded(aTHX_ r, &no, f, FALSE_);
+            may_die(aTHX_ r, &no);
+            v = limit(aTHX_ r, v, IF_TRUE);
+
+            if (!v.type) s->dead = TRUE;
+            is = one_value(aTHX_ r, v);
+        }
+    }
+    return ways_meet(aTHX_ r, s, other, is, value(aTHX_ r, TRUE_));
+}
+
+static items
+read_file(pTHX_ rhei *r, state *s, op_t *o, op_t *k)
+{
+    value_t v;
+    state now;
+    items gives = NOTHING;
+    bool some = FALSE;
+    U32 i;
+    set_t names;
+    if (!k) { no_rule(aTHX_ r, o); return NOTHING; }
+    v = scalar_of(aTHX_ r, s, op(aTHX_ r, s, k));
+    if (s->dead || r->gave_up) return NOTHING;
+    if (v.type & UNDEFS) may_die(aTHX_ r, s);
+    v.type &= ~UNDEFS;
+    if (k->type == OP_CONST && r->sets[k->constant.set].n != 1) return value(aTHX_ r, TRUE_);       /* a version */
+    if (v.type & ~(TEXTS | LISTED) || (v.type && !(v.type & LISTED))) { give_up(aTHX_ r, "a file that is read when the program runs"); return NOTHING; }
+    now = *s;
+    names = v.set;
+    s->dead = TRUE;
+    for (i = 0; i < r->sets[names].n && !r->gave_up; i++) {
+        const atom a = r->sets[names].at[i];
+        state its = now;
+        items is;
+        if (r->atoms[a].kind != TEXT) continue;
+        is = read_one(aTHX_ r, &its, o, r->atoms[a].text);
+        if (some) gives = ways_meet(aTHX_ r, s, &its, gives, is);
+        else { *s = its; gives = is; }
+        some = TRUE;
+    }
+    return s->dead ? NOTHING : gives;
+}
+
+
 static items
 op(pTHX_ rhei *r, state *s, op_t *o)
 {
@@ -9920,6 +10246,25 @@ reach_destroy(pTHX_ rhei *r, HV *stash)
     }
 }
 
+/* The file of that name, or NULL if the program had it when it started. is_new: it is wanted if nobody knew it. */
+static file *
+file_of(pTHX_ rhei *r, SV *name, int want, bool is_new)
+{
+    file *f;
+    if (!want && (hv_exists_ent(r->had, name, 0) || looks_like_number(name) || strEQ(SvPV_nolen(name), "Carp.pm"))) return NULL;
+    for (f = r->files; f; f = f->next) if (f->want == want && sv_eq(f->name, name)) return f;
+    if (!is_new) return NULL;
+    f = TAKE(&r->memory, 1, file);
+    f->name = keep_text(aTHX_ r, newSVsv(name));
+    f->want = want;
+    f->flag.var = f->loaded.var = -1;
+    for (f->first = r->files; f->first && !sv_eq(f->first->name, name); f->first = f->first->next) NOOP;
+    if (!f->first) f->first = f;
+    *r->last_file = f;
+    r->last_file = &f->next;
+    return f;
+}
+
 /* What an op and those in it use. */
 static void
 reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
@@ -9931,6 +10276,12 @@ reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
         if (in_loop && o->private & OPpLVAL_INTRO) r->vars[o->var].in_loop = TRUE;
     }
     if (o->type == OP_SORT || o->type == OP_ENTERSUB) for (i = 0; i < o->nmore; i++) reach_var(aTHX_ r, o->more[i]);
+    if ((o->type == OP_REQUIRE || o->type == OP_DOFILE) && !o->is_unread) {
+        const int want = o->type == OP_REQUIRE ? 0 : o->flags & OPf_WANT;
+        if (o->first && o->first->type == OP_CONST && r->sets[o->first->constant.set].n == 1 && (o->type == OP_REQUIRE || want))
+            (void)file_of(aTHX_ r, r->atoms[r->sets[o->first->constant.set].at[0]].text, want == G_VOID ? G_SCALAR : want, TRUE);
+        else r->asks = TRUE;
+    }
     if (o->data) reach(aTHX_ r, SvRV(o->data));
     if (o->constant.set && r->sets[o->constant.set].n == 1 && r->atoms[r->sets[o->constant.set].at[0]].kind == TEXT) {       /* the name of a class, or of a handler */
         SV *name = r->atoms[r->sets[o->constant.set].at[0]].text;
@@ -9973,13 +10324,13 @@ reach_slots(pTHX_ rhei *r, const sub_t *sub, const CV *cv)
         SV *in = pad[sub->slots[2 * i]];
         var_t *v = &r->vars[sub->slots[2 * i + 1]];
         if (!in) continue;
-        if (!sub->is_main && !v->is_state && !PadnameOUTER(PadnamelistARRAY(PadlistNAMES(CvPADLIST(cv)))[sub->slots[2 * i]])) {
+        if (!sub->is_main && !sub->is_file && !v->is_state && !PadnameOUTER(PadnamelistARRAY(PadlistNAMES(CvPADLIST(cv)))[sub->slots[2 * i]])) {
             if (has_value(in) && !sub->is_module) give_up(aTHX_ r, "%s, a variable of a sub that a BEGIN block wrote", v->name);
             continue;
         }
         if (CvCLONED(cv)) { reach(aTHX_ r, in); continue; }      /* a closure has its own */
         if (!v->sv) v->sv = in;
-        if (sub->is_module || has_value(in)) reach(aTHX_ r, in);
+        if ((sub->is_module && !sub->is_file) || has_value(in)) reach(aTHX_ r, in);
     }
 }
 
@@ -10066,6 +10417,246 @@ reach_through(pTHX_ rhei *r, SV *sv)
     }
 }
 
+/* -- files that the program reads when it runs */
+
+#define MY_CXT_KEY "Devel::Rhei::_guts" XS_VERSION
+typedef struct {
+    rhei *program;                  /* NULL before `use` and after the answer */
+    peep_t original;
+    CV *at_check;
+} my_cxt_t;
+START_MY_CXT
+
+static void rhei_peep(pTHX_ OP *start);
+static void look_at_vars(pTHX_ rhei *r, state *s);
+
+#define MOST_TURNS 20
+#define GO_ON 100                   /* the status of a process that wants to read more files first */
+
+#if defined(HAS_FORK) && defined(HAS_SIGACTION)
+/* A process like this one goes on, and this one waits for it: 0 in the new one, else 1, with the status. */
+static int
+other_process(pTHX_ int *status)
+{
+    struct sigaction none, old;     /* the program must not hear of it */
+    Pid_t pid;
+    Zero(&none, 1, struct sigaction);
+    none.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &none, &old);
+    pid = PerlProc_fork();
+    if (pid > 0) while (PerlProc_waitpid(pid, status, 0) < 0 && errno == EINTR) NOOP;
+    if (pid < 0) *status = SIGKILL;
+    sigaction(SIGCHLD, &old, NULL);
+    return pid != 0;
+}
+#endif
+
+/* Without -c the program goes on as if nothing had been read, so another process does that. */
+static bool
+goes_on(pTHX_ rhei *r)
+{
+#if defined(HAS_FORK) && defined(HAS_SIGACTION)
+    int status = 0;
+    if (PL_minus_c || r->is_child) return TRUE;
+    if (!other_process(aTHX_ &status)) {
+        const int null = PerlLIO_open("/dev/null", O_RDWR);
+        if (null >= 0) { PerlLIO_dup2(null, 0); PerlLIO_dup2(null, 1); }
+        return r->is_child = TRUE;
+    }
+    if (WIFSIGNALED(status)) PerlIO_printf(Perl_error_log, "%s types not checked: the process that reads its files ended.\n", PL_origfilename);
+    r->is_silent = r->over = TRUE;
+    r->gave_up = newSVpvs("");
+    return FALSE;
+#else
+    if (PL_minus_c) return TRUE;
+    give_up(aTHX_ r, "a file that is read when the program runs");
+    return FALSE;
+#endif
+}
+
+static void
+my_end(int status)
+{
+    PerlProc__exit(status);
+}
+
+/* Is it the code of the file that is compiled now, and not that of one which it uses? */
+static bool
+compiles_file(pTHX_ const rhei *r)
+{
+    I32 i;
+    int n = 0;
+    if (r->compiles < 0 || PL_curstackinfo != r->compiles_in) return FALSE;
+    for (i = r->compiles; i <= cxstack_ix; i++) if (CxTYPE(&cxstack[i]) == CXt_EVAL && (CxOLD_OP_TYPE(&cxstack[i]) == OP_REQUIRE || CxOLD_OP_TYPE(&cxstack[i]) == OP_DOFILE)) n++;
+    return n == 1;
+}
+
+/* What perl does in place of the first op of that code. */
+static OP *
+pp_not_run(pTHX)
+{
+    dSP;
+    XPUSHs(&PL_sv_yes);
+    PUTBACK;
+    return PL_eval_root;
+}
+
+static const void *
+what_it_does(const SV *callee)
+{
+    const CV *cv = isGV_with_GP(callee) ? GvCV((const GV *)callee) : NULL;
+    return !cv ? NULL : CvISXSUB(cv) ? (const void *)CvXSUB(cv) : (const void *)CvROOT(cv);
+}
+
+/* The subs that a program calls must stay what they are when a file is compiled. before: remember them. */
+static void
+same_subs(pTHX_ rhei *r, op_t *o, bool before)
+{
+    if (o->callee) {
+        const void *now = what_it_does(o->callee);
+        if (before) o->calls = now;
+        else if (o->calls && o->calls != now) {
+            r->line = o->line;
+            r->file = o->file;
+            give_up(aTHX_ r, "%s::%s, which a file defines again", HvNAME(GvSTASH((GV *)o->callee)), GvNAME((GV *)o->callee));
+        }
+    }
+    for (o = o->first; o; o = o->sibling) same_subs(aTHX_ r, o, before);
+}
+
+static void
+all_same_subs(pTHX_ rhei *r, bool before)
+{
+    sub_t *sub;
+    for (sub = r->subs; sub && !r->gave_up; sub = sub->next) {
+        same_subs(aTHX_ r, sub->tree, before);
+        if (sub->root && SvCUR(sub->name) && strNE(SvPVX(sub->name), "__ANON__")) {       /* a method */
+            const CV *cv = get_cvn_flags(SvPV_nolen(sub->full), SvCUR(sub->full), SvUTF8(sub->full));
+            const bool is_there = cv && !CvISXSUB(cv) && CvROOT(cv) == sub->root;
+            r->line = sub->line;
+            r->file = sub->file;
+            if (before) sub->is_there = is_there;
+            else if (sub->is_there && !is_there) give_up(aTHX_ r, "%s, which a file defines again", SvPV_nolen(sub->full));
+        }
+    }
+}
+
+/* All that perl has in its memory now. */
+static const node *
+memory_now(pTHX_ rhei *r)
+{
+    state s;
+    leaf *world;
+    Zero(&s, 1, state);
+    world = new_leaf(aTHX_ r, NULL, WORLD);
+    world->v = of_type(ANY);
+    put(aTHX_ r, &s, world);
+    put_name(aTHX_ r, &s, MATCHED, just(aTHX_ r, ABSENT));
+    look_at_vars(aTHX_ r, &s);
+    return s.map;
+}
+
+/* `had`, and what only `n` has. */
+static const node *
+with_more(pTHX_ rhei *r, const node *had, const node *n)
+{
+    if (!n) return had;
+    if (n->bit) return with_more(aTHX_ r, with_more(aTHX_ r, had, n->kid[0]), n->kid[1]);
+    return find(had, n->key) ? had : with_leaf(aTHX_ r, had, (const leaf *)n);
+}
+
+/* perl compiles the file and all that it uses, and does not run it. */
+static void
+compile(pTHX_ rhei *r, file *f)
+{
+    dMY_CXT;
+    dJMPENV;
+    int ret;
+    U32 i;
+    SV *code = newSVpvf("%s q%c%" SVf "%c", f->want ? "do" : "require", 0, SVfARG(f->name), 0);
+    CV *const ignore = get_cv("Devel::Rhei::_ignore", 0);
+    const char *const was_file = r->file;
+    const line_t was_line = r->line;
+    AV *const paths = GvAVn(PL_incgv);
+    for (i = 0; i < av_count(paths); i++) if (SvROK(*av_fetch(paths, i, 1))) { give_up(aTHX_ r, "a file that a hook in @INC may give"); return; }
+    for (i = 0; i < r->ndata; i++) SvREFCNT_inc_simple_void_NN(r->data[i]);     /* the address of each must stay its own */
+    r->compiled = NULL;
+    JMPENV_PUSH(ret);
+    if (!ret) {
+        ENTER;
+        SAVETMPS;
+        save_scalar(PL_errgv);
+        SAVEGENERICSV(PL_diehook);
+        PL_diehook = NULL;
+        SAVEGENERICSV(PL_warnhook);
+        PL_warnhook = SvREFCNT_inc_simple_NN((SV *)ignore);
+        SAVESPTR(PL_peepp);
+        PL_peepp = rhei_peep;
+        SAVEGENERICPV(PL_inplace);
+        PL_inplace = NULL;
+        MY_CXT.program = r;
+        r->compiles = cxstack_ix + 1;
+        r->compiles_in = PL_curstackinfo;
+        eval_sv(code, G_EVAL | G_DISCARD | (f->want ? f->want : G_SCALAR));
+        r->line = was_line;
+        r->file = was_file;
+        if (SvTRUE(ERRSV) || (f->want && !r->compiled)) f->how = IS_LOST;
+        else if ((PL_warnhook && PL_warnhook != (SV *)ignore && !(SvROK(PL_warnhook) && SvRV(PL_warnhook) == (SV *)ignore)) || (PL_diehook && SvOK(PL_diehook))) give_up(aTHX_ r, "%s, which sets a handler when it is compiled", SvPV_nolen(f->name));
+        else f->how = IS_READ;
+        FREETMPS;
+        LEAVE;
+    }
+    JMPENV_POP;
+    MY_CXT.program = NULL;
+    r->compiles = -1;
+    if (ret) {                      /* nothing is left of what perl was doing */
+        r->line = was_line;
+        r->file = was_file;
+        r->causes = NULL;
+        give_up(aTHX_ r, "%s, which ends the program when it is compiled", SvPV_nolen(f->name));
+        PerlIO_printf(Perl_error_log, "%s types not checked: %" SVf ".\n", PL_origfilename, SVfARG(r->gave_up));
+        if (r->is_child) my_end(2);
+        my_exit(2);
+    }
+    SvREFCNT_dec(code);
+    if (r->gave_up || f->how == IS_LOST) return;
+    f->sub = r->compiled;
+    if (!f->sub) { give_up(aTHX_ r, "%s, which perl did not compile", SvPV_nolen(f->name)); return; }
+    f->sub->is_once = !f->want;
+    add_sub(r, f->sub);
+    f->sub->reached = TRUE;
+    reach_slots(aTHX_ r, f->sub, f->sub->cv);
+}
+
+/* Reads one more file. TRUE: what the program can reach is more than before, or may be. */
+static bool
+read_files(pTHX_ rhei *r)
+{
+    file *f, *before = NULL;
+    const node *now;
+    int i;
+    for (f = r->files; f && f->how != WANTED; f = f->next) if (!f->after) before = f;
+    if (!f && !before) return FALSE;
+    if (!goes_on(aTHX_ r)) return FALSE;
+    now = memory_now(aTHX_ r);
+    if (before) before->after = now;
+    if (!f || r->gave_up) return FALSE;
+    f->before = now;
+    f->paths = newAVav(GvAVn(PL_incgv));
+    av_push(r->keep, (SV *)f->paths);
+    if (!f->want && hv_exists_ent(GvHVn(PL_incgv), f->name, 0)) {
+        f->how = IS_USED;
+        f->after = now;
+        return TRUE;
+    }
+    all_same_subs(aTHX_ r, TRUE);
+    compile(aTHX_ r, f);
+    if (!r->gave_up) all_same_subs(aTHX_ r, FALSE);
+    hv_clear(r->methods);
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv) r->vars[i].reached = FALSE;
+    return !r->gave_up;
+}
+
 /* From the subs of the program: all other subs and data that it can reach. */
 static void
 gather(pTHX_ rhei *r)
@@ -10073,11 +10664,13 @@ gather(pTHX_ rhei *r)
     sub_t *sub;
     U32 done = 0;
     int i;
+    r->sig_var = -1;
+    if (!r->had) r->had = newHVhv(GvHVn(PL_incgv));
+  again:
     r->args = glob_var(aTHX_ r, PL_defgv, '@');
     r->topic = glob_var(aTHX_ r, PL_defgv, '$');
     r->argv = glob_var(aTHX_ r, PL_argvgv ? PL_argvgv : gv_fetchpvs("ARGV", GV_ADD, SVt_PVAV), '@');
-    r->sig_var = -1;
-    {
+    if (r->sig_var < 0) {
         GV *gv = gv_fetchpvs("SIG", GV_ADD, SVt_PVHV);
         bool some = PL_warnhook || PL_diehook;
         for (i = 0; PL_psig_ptr && i < SIG_SIZE; i++) if (PL_psig_ptr[i]) some = TRUE;
@@ -10100,11 +10693,12 @@ gather(pTHX_ rhei *r)
         if (sub->is_main) reach_slots(aTHX_ r, sub, sub->cv);
         r->line = sub->line;
         r->file = sub->file;
-        reach_from(aTHX_ r, sub->tree, !sub->is_main);
+        reach_from(aTHX_ r, sub->tree, !sub->is_main && !sub->is_once);
         reach_destroy(aTHX_ r, sub->stash);
         for (i = 0; i < sub->nslots; i++) r->vars[sub->slots[2 * i + 1]].reached = TRUE;
         while (done < r->ndata && !r->gave_up) reach_through(aTHX_ r, r->data[done++]);
     }
+    if (!r->gave_up && read_files(aTHX_ r)) { done = 0; goto again; }
 }
 
 /* What stands for a thing in memory. */
@@ -10482,7 +11076,7 @@ all_many(rhei *r)
     atom a;
     for (a = KEPT + 1; a < r->cap_late && a < r->natoms; a++) {
         atom_t *it = &r->atoms[a];
-        if (!r->late[a] || it->kind == NAME || it->many) continue;
+        if (!r->late[a] || it->kind == NAME || it->many || (it->how == BY_OP && !it->made_late)) continue;
         if (it->how == BY_OP || (it->how == BY_PART && r->atoms[it->a].many) || (it->how == BY_VAR && r->vars[it->a].of_sub)) it->many = r->late_grew = TRUE;
     }
 }
@@ -10514,6 +11108,7 @@ last_of(pTHX_ rhei *r, state *s, const call_by_perl *c, atom a)
                     leaf *cell = new_leaf(aTHX_ r, NULL, part);
                     cell->v = had ? had->v : of_type(UNDEF);
                     s->map = with_leaf(aTHX_ r, s->map, has ? meet_leaves(aTHX_ r, has, cell) : cell);
+                    note_late(aTHX_ r, find(s->map, part));
                 }
                 cells = both(aTHX_ r, cells, just(aTHX_ r, part));
             }
@@ -10523,6 +11118,7 @@ last_of(pTHX_ rhei *r, state *s, const call_by_perl *c, atom a)
         l->shape = to;
     }
     s->map = with_leaf(aTHX_ r, s->map, old ? meet_leaves(aTHX_ r, old, l) : l);
+    note_late(aTHX_ r, find(s->map, object));       /* the sub may keep it */
     return object;
 }
 
@@ -10533,11 +11129,13 @@ read_late(pTHX_ rhei *r, sub_t *sub, value_t arg, const call_by_perl *c)
     items args;
     frame f;
     if (c) {
+        const set_t things = blur(aTHX_ r, c->things);
         set_t objects = 0;
         U32 i;
         atom a;
-        EACH(r, blur(aTHX_ r, c->things), i, a) objects = both(aTHX_ r, objects, just(aTHX_ r, last_of(aTHX_ r, &s, c, a)));
+        EACH(r, things, i, a) objects = both(aTHX_ r, objects, just(aTHX_ r, last_of(aTHX_ r, &s, c, a)));
         arg = refs_to(aTHX_ r, objects);
+        r->dying = both(aTHX_ r, objects, c->things);
         if (c->any) arg = with_type(aTHX_ r, arg, WILD);
     }
     args = one_value(aTHX_ r, arg);
@@ -10555,6 +11153,7 @@ read_late(pTHX_ rhei *r, sub_t *sub, value_t arg, const call_by_perl *c)
     r->catching--;
     r->frame = NULL;
     r->is_late = r->is_loose = FALSE;
+    r->dying = 0;
     if (f.dies && !c && !r->may_end) r->may_end = r->late_grew = TRUE;
     all_many(r);
     (void)keep_cause(aTHX_ r);
@@ -10566,12 +11165,13 @@ read_handlers(pTHX_ rhei *r, value_t v, value_t arg)
 {
     U32 i;
     atom a;
-    set_t texts;
+    set_t texts, subs;
     const value_t refs = limit(aTHX_ r, v, REFS);
     r->line = r->vars[r->sig_var].line;
     r->file = NULL;
     if (refs.type & WILD || v.type & (GLOB | DUAL)) { give_up(aTHX_ r, "a handler in %%SIG that is not known"); return; }
-    EACH(r, texts_only(aTHX_ r, v.set, FALSE), i, a) {
+    subs = texts_only(aTHX_ r, v.set, FALSE);
+    EACH(r, subs, i, a) {
         if (r->atoms[a].kind != CODE) { give_up(aTHX_ r, "a handler in %%SIG that is no sub"); return; }
         read_late(aTHX_ r, r->sub_at[r->atoms[a].b], arg, NULL);
         if (r->gave_up) return;
@@ -10643,16 +11243,19 @@ follow(pTHX_ rhei *r)
     state s;
     sub_t *sub;
     int i, pass;
-    leaf *world;
+    file *f;
     Zero(&s, 1, state);
     r->sub_at = TAKE(&r->memory, r->nsubs + 1, sub_t *);
     for (sub = r->subs; sub; sub = sub->next) r->sub_at[sub->index] = sub;
     for (sub = r->subs; sub; sub = sub->next) for (i = 0; i < sub->nsees; i++) r->vars[sub->sees[i]].seen = TRUE;
-    world = new_leaf(aTHX_ r, NULL, WORLD);
-    world->v = of_type(ANY);
-    put(aTHX_ r, &s, world);
-    put_name(aTHX_ r, &s, MATCHED, just(aTHX_ r, ABSENT));
-    look_at_vars(aTHX_ r, &s);
+    for (f = r->files; f; f = f->next) s.map = with_more(aTHX_ r, s.map, f->before);     /* (the first of them has the most to say) */
+    s.map = with_more(aTHX_ r, s.map, memory_now(aTHX_ r));
+    for (f = r->files; f; f = f->next) {
+        make(aTHX_ r, &s, at_op(aTHX_ r, &f->flag, CELL, 0));
+        put_value(aTHX_ r, &s, at_op(aTHX_ r, &f->flag, CELL, 0), of_type(FALSE_));
+        make(aTHX_ r, &s, at_op(aTHX_ r, &f->loaded, CELL, 0));
+        put_value(aTHX_ r, &s, at_op(aTHX_ r, &f->loaded, CELL, 0), of_type(FALSE_));
+    }
     if (r->gave_up) return;
     r->following = TRUE;
     for (sub = r->subs; sub; sub = sub->next) if (!sub->is_main) for (i = 0; i < sub->nowns; i++) r->vars[sub->owns[i]].in_one = r->vars[sub->owns[i]].of_sub = TRUE;
@@ -10780,15 +11383,15 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
 }
 
 /* The findings under o, in the order of the program. Certain: no value that can be there fits. Possible: one of
- * those that the program itself writes does not. */
+ * those that the program itself writes does not. Of a module only what it asks is answered. */
 static int
-answer_for(pTHX_ rhei *r, op_t *o)
+answer_for(pTHX_ rhei *r, op_t *o, bool is_module)
 {
     int n = 0;
     op_t *k;
     for (k = o->first; k; k = k->sibling) {
-        n += answer_for(aTHX_ r, k);
-        if (k->taker && k->has) {
+        n += answer_for(aTHX_ r, k, is_module);
+        if (k->taker && k->has && !is_module) {
             const type_t bad = k->has & k->bad, written = bad & (UNSET | WORD | KNOWN | NUMBER);
             static const type_t WHYS[] = { UNDEFS, TEXTS, KNOWN };
             const bool is_certain = bad && bad == k->has && (!(bad & ~UNDEFS) || !(bad & ~TEXTS) || !(bad & ~KNOWN));
@@ -10797,11 +11400,11 @@ answer_for(pTHX_ rhei *r, op_t *o)
                 if ((is_certain ? bad : written) & WHYS[i]) { say_what(aTHX_ r, k, WHYS[i], is_certain); n++; }
         }
     }
-    if (o->says && !o->fine && !o->differs) {
+    if (o->says && !o->fine && !o->differs && !is_module) {
         PerlIO_printf(Perl_error_log, "certain: %s at %s line %" LINE_Tf ".\n", o->says, o->file, o->says_line ? o->says_line : o->line);
         n++;
     }
-    if (o->lost) {
+    if (o->lost && !is_module) {
         PerlIO_printf(Perl_error_log, "%s: %s at %s line %" LINE_Tf ".\n", o->found ? "possible" : "certain", o->lost, o->file, o->line);
         n++;
     }
@@ -10819,6 +11422,45 @@ answer_for(pTHX_ rhei *r, op_t *o)
     return n;
 }
 
+/* The names of some files are known only when the program is read. So another process reads it, and says which files it wants;
+ * then these are compiled, and yet another one reads it. TRUE: this is that process, or none is needed. */
+static bool
+can_read(pTHX_ rhei *r, int *status)
+{
+#if defined(HAS_FORK) && defined(HAS_SIGACTION)
+    int turn;
+    for (turn = 0; r->asks && !r->gave_up && turn < MOST_TURNS; turn++) {
+        SV *said;
+        char part[512];
+        const char *at, *end;
+        SSize_t n;
+        int ended = 0, fd;
+        FILE *in;
+        if (!goes_on(aTHX_ r)) return TRUE;
+        in = tmpfile();
+        if (!in) break;
+        fd = fileno(in);
+        if (!other_process(aTHX_ &ended)) {
+            r->wanted = newAV();
+            r->wants = fd;
+            r->is_child = TRUE;
+            return TRUE;
+        }
+        said = newSVpvs_flags("", SVs_TEMP);
+        lseek(fd, 0, SEEK_SET);
+        while ((n = read(fd, part, sizeof(part))) > 0) sv_catpvn(said, part, n);
+        fclose(in);
+        if (WIFSIGNALED(ended)) { give_up(aTHX_ r, "the process that reads it ended"); return TRUE; }
+        *status = WEXITSTATUS(ended);
+        if (*status != GO_ON) return FALSE;
+        end = SvEND(said);
+        for (at = SvPVX(said); at < end; at += strlen(at) + 1) (void)file_of(aTHX_ r, newSVpvn_flags(at + 1, strlen(at + 1), SVs_TEMP), at[0] == 'r' ? 0 : at[0] == 'l' ? G_LIST : G_SCALAR, TRUE);
+        gather(aTHX_ r);
+    }
+#endif
+    return TRUE;
+}
+
 /* 0: types OK. 1: something was found. 2: not checked. */
 static int
 answer(pTHX_ rhei *r)
@@ -10827,8 +11469,24 @@ answer(pTHX_ rhei *r)
     ENTER;
     SAVETMPS;
     if (!r->gave_up) gather(aTHX_ r);
+    if (!r->gave_up && !can_read(aTHX_ r, &n)) {
+        FREETMPS;
+        LEAVE;
+        return n;
+    }
+    n = 0;
     if (!r->gave_up) follow(aTHX_ r);
-    if (r->gave_up || (r->causes && av_count(r->causes))) {
+    if (r->is_silent) NOOP;
+    else if (r->wanted && av_count(r->wanted)) {
+        for (n = 0; n < (int)av_count(r->wanted); n++) {
+            STRLEN len;
+            const char *name = SvPV(AvARRAY(r->wanted)[n], len);
+            if (write(r->wants, name, len + 1) < 0) break;
+        }
+        my_end(GO_ON);
+    }
+    if (r->is_silent) NOOP;
+    else if (r->gave_up || (r->causes && av_count(r->causes))) {
         SSize_t i;
         if (!r->causes) r->causes = newAV();
         if (r->gave_up) av_push(r->causes, SvREFCNT_inc(r->gave_up));
@@ -10838,7 +11496,7 @@ answer(pTHX_ rhei *r)
     }
     else {
         sub_t *sub;
-        for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module) n += answer_for(aTHX_ r, sub->tree);
+        for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module || sub->was_read) n += answer_for(aTHX_ r, sub->tree, sub->is_module);
         if (!n) PerlIO_printf(Perl_error_log, "%s types OK\n", PL_origfilename);
     }
     n = r->gave_up ? 2 : n ? 1 : 0;
@@ -10848,14 +11506,6 @@ answer(pTHX_ rhei *r)
 }
 
 /* ---- the hook */
-
-#define MY_CXT_KEY "Devel::Rhei::_guts" XS_VERSION
-typedef struct {
-    rhei *program;                  /* NULL before `use` and after the answer */
-    peep_t original;
-    CV *at_check;
-} my_cxt_t;
-START_MY_CXT
 
 /* What `use Devel::Rhei` is given: -causes, or the name of a function. */
 static void
@@ -10880,6 +11530,8 @@ finish(pTHX_ rhei *r)
     Safefree(r->seen_sets);
     SvREFCNT_dec(r->texts);
     SvREFCNT_dec(r->others);
+    SvREFCNT_dec(r->had);
+    SvREFCNT_dec(r->wanted);
     SvREFCNT_dec(r->data_at);
     SvREFCNT_dec(r->methods);
     Safefree(r->data);
@@ -10895,8 +11547,6 @@ finish(pTHX_ rhei *r)
     Safefree(r);
 }
 
-static void rhei_peep(pTHX_ OP *start);
-
 /* Once, when the program has compiled. With -c the answer is the status of perl too. */
 static void
 conclude(pTHX)
@@ -10909,6 +11559,8 @@ conclude(pTHX)
     MY_CXT.program = NULL;
     if (PL_peepp == rhei_peep) PL_peepp = MY_CXT.original;
     status = answer(aTHX_ r);
+    if (r->is_child) my_end(status);
+    if (r->is_silent) status = 0;
     finish(aTHX_ r);
     RESTORE_ERRNO;
     if (PL_minus_c && status) my_exit(status);
@@ -10922,13 +11574,20 @@ rhei_peep(pTHX_ OP *start)
     dMY_CXT;
     rhei *r = MY_CXT.program;
     if (r && PL_compcv && !(PL_parser && PL_parser->error_count)) {
-        if (CvROOT(PL_compcv)) capture(aTHX_ r, PL_compcv, CvROOT(PL_compcv), FALSE, cBOOL(PL_in_eval));
+        if (CvROOT(PL_compcv)) capture(aTHX_ r, PL_compcv, CvROOT(PL_compcv), FALSE, cBOOL(PL_in_eval), FALSE);
         else if (PL_main_root && !PL_in_eval) {
             if (PL_checkav && AvFILLp(PL_checkav) >= 0 && AvARRAY(PL_checkav)[AvFILLp(PL_checkav)] == (SV *)MY_CXT.at_check)
                 SvREFCNT_dec(av_pop(PL_checkav));       /* it would empty $@ */
-            capture(aTHX_ r, PL_compcv, PL_main_root, TRUE, FALSE);
+            capture(aTHX_ r, PL_compcv, PL_main_root, TRUE, FALSE, FALSE);
             conclude(aTHX);
         }
+    }
+    if (r && PL_in_eval && !CvROOT(PL_compcv) && PL_eval_root && compiles_file(aTHX_ r)) {
+        capture(aTHX_ r, PL_compcv, PL_eval_root, FALSE, TRUE, TRUE);
+        MY_CXT.original(aTHX_ start);
+        while (start->op_next && (start->op_type == OP_NULL || start->op_type == OP_SCOPE || start->op_type == OP_SCALAR || start->op_type == OP_LINESEQ)) start = start->op_next;
+        start->op_ppaddr = pp_not_run;
+        return;
     }
     MY_CXT.original(aTHX_ start);
 }
@@ -10966,6 +11625,8 @@ import(const char *class, ...)
     if (PL_phase != PERL_PHASE_START || MY_CXT.program) XSRETURN_EMPTY;
     Newxz(r, 1, rhei);
     r->last_sub = &r->subs;
+    r->last_file = &r->files;
+    r->compiles = -1;
     r->keep = newAV();
     r->asked = newAV();
     r->texts = newHV();
@@ -10987,6 +11648,11 @@ import(const char *class, ...)
     MY_CXT.at_check = get_cv("Devel::Rhei::_at_check", 0);
     if (!PL_checkav) PL_checkav = newAV();
     av_push(PL_checkav, SvREFCNT_inc((SV *)MY_CXT.at_check));
+
+void
+_ignore(...)
+  CODE:
+    PERL_UNUSED_VAR(items);         /* the warnings of a file come when the program reads it */
 
 void
 _at_check()

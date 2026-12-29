@@ -50,7 +50,7 @@ is_types 'my $x = 1; my $y = $x . do { $x = "s"; "" }; PROBE($y);', { 2 => 'Str'
 is_types 'our $g = 1; my ($a) = ($g, local $g = []); PROBE($a);', { 2 => 'Int' }, 'a value that local hides before it is read';
 is_types 'our $g = 1; my ($a) = ($g, $g = {}, local $g = []); PROBE($a);', { 2 => 'HashRef' }, 'and that is written before that';
 is_types 'my $n = (my ($x, $y) = (1, 2, 3)); PROBE($n);', { 2 => 'Int' }, 'the count of a list assignment';
-is_types 'my ($a, $b, $c, $d, $e, $f, $g, $h, $i, $j) = (1, 1, 1, 1, 1, 1, 1, 1, [], "s"); PROBE($h, $i, $j);', { 2 => 'Int, ArrayRef | Undef, Str | Undef' }, 'positions after the eighth';
+is_types 'my ($a, $b, $c, $d, $e, $f, $g, $h, $i, $j) = (1, 1, 1, 1, 1, 1, 1, 1, [], "s"); PROBE($h, $i, $j);', { 2 => 'Int, ArrayRef, Str' }, 'positions after the eighth';
 
 is_types 'sub f { my $x = shift; PROBE($x) } f(1);', { 2 => 'Int' }, 'a sub that reads its arguments';
 gives_up "use Sys::Hostname ();\nmy \$x = Sys::Hostname::ghname();", 'a call of Sys::Hostname::ghname, .* at FILE line 3', 'a sub of a module';

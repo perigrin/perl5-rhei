@@ -193,7 +193,11 @@ name that is not known, symbolic references).
 
 =item *
 
-C<require> of a file while the program runs, unless that file was loaded before.
+C<require> or C<do> of a file while the program runs, if the name of the file is not known, or if C<@INC> may have changed by then.
+
+=item *
+
+A file that is read when the program runs, and that defines a sub of the program again, or sets a handler in a C<BEGIN> block.
 
 =item *
 
@@ -214,6 +218,16 @@ More data than it can hold: modules that load large tables, or a program that wo
 Other limits:
 
 =over
+
+=item *
+
+Files that the program reads with C<require> or C<do> when it runs are compiled for the check, and not run. But perl runs their
+C<use> lines and C<BEGIN> blocks when it compiles them, also for a file that the program would not have read this time. Without C<-c>
+a child process does that, so that the program itself is not changed.
+
+=item *
+
+Findings are for the program itself. What is wrong in a module or in such a file is not shown.
 
 =item *
 

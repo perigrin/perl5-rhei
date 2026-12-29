@@ -69,7 +69,7 @@ is_types <<~'P', { 3 => 'True' }, 'a module that is there already';
     use Mod::Data; my $x = require Mod::Data;
     PROBE($x);
     P
-gives_up 'require Mod::Later;', 'a file that is read when the program runs at FILE line 2', 'and one that is not';
+is_types 'require Mod::Later; PROBE(1);', { 2 => 'None' }, 'and one that is not there';
 is_types <<~'P', { 3 => 'Str, Undef, Str', 5 => 'Int', 6 => 'False | True' }, 'Scalar::Util';
     use Scalar::Util qw(blessed reftype refaddr looks_like_number); my $o = bless [], 'A';
     PROBE(blessed($o), blessed(1), reftype($o));

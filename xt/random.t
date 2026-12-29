@@ -14,6 +14,7 @@ our @HASHES = qw(%m1 %n1);
 our ( $depth, $in_loop, $in_sub, $in_defer );
 our $main = '';             # the package of f1, f2 and f3, if it is not this one
 our $signals = 0;
+our $files         = 0;       # the program reads files when it runs
 our $calls_by_perl;            # the program has code that perl calls
 our $nest = 0;               # how many expressions this one is in
 
@@ -377,6 +378,7 @@ sub statement () {
     return pattern_statement() if rand() < ( $depth > 3 ? 0 : .2 );
     my $way = int rand( $depth > 3 ? 8 : 25 );
     my $guard = sub { 'last if $turns++ > 60;' };
+    return file_statement() if $files && rand() < .12;
     return handler_statement() if $calls_by_perl && $depth < 3 && rand() < .08;
     return 'kill ' . pick(qw(USR1 USR2)) . " => \$\$;\n" if $calls_by_perl && $signals && rand() < .2;
     return pick(@VARS) . ' = ' . expr() . ";\n" if $way < 3;
@@ -432,14 +434,47 @@ sub phase_block () {
     return pick(qw(INIT INIT CHECK UNITCHECK)) . ' { ' . statement() . "}\n";
 }
 
+
 my $uses = 'use Scalar::Util qw(weaken dualvar looks_like_number); use Carp; use List::Util qw(sum sum0 product max min maxstr minstr first any none notall reduce reductions uniq shuffle pairs pairkeys pairvalues head tail sample);';
+
+my $features = qq(use v5.44; use feature 'defer'; no warnings "experimental"; use experimental 'class';\nuse feature 'try'; );
+my $own      = q(our $g1; our $h1; my $c1; our $d1; my $z1; my @l1; our @k1; my %m1; our %n1;) . "\n" . q(my $ra = [1, "a"]; our $rh = {a => 1}; my $rs = \$b1; my $rf = sub { $_[0] }; my $re = qr{(\w)}; my $o; our $p; my $q;);
+
+# Files that the program reads when it runs. RA.pm and RB.pm are for require, rc.pl and rd.pl for do; RX.pm is no
+# good, and there is no RY.pm.
+sub file_statement () {
+    my $to   = pick( '', pick(@VARS) . ' = ', '(' . pick(@VARS) . ') = ' );
+    my $once = pick( qw(RA RB), qw("RA.pm" "RB.pm"), ("eval { require RX }") x ( rand() < .3 ), ("eval { require RY }") x ( rand() < .3 ) );
+    my $way  = int rand 10;
+    return $to . ( $once =~ /^eval/ ? $once : "require $once" ) . ";\n" if $way < 4;
+    return $to . 'do ' . pick( qw('rc.pl' 'rd.pl' 'rc.pl' 'rd.pl'), q('ry.pl') ) . ";\n" if $way < 7;
+    return "for my \$file ('RA.pm', 'RB.pm') { require \$file }\n" if $way == 7;
+    return 'if (' . expr(1) . ") { require RB }\nPROBE(\$g1, \$d1);\n" if $way == 8;
+    return "{ my \$file = \@ARGV ? 'rc.pl' : 'rd.pl'; ${to}do \$file; }\n";
+}
+
+# The text of each. The lines of the files follow those of the program, so that a PROBE there has a line of its own.
+sub files () {
+    local ( $in_sub, $in_loop, $in_defer, $depth ) = ( 1, 0, 0, 1 );
+    my %text;
+    for my $name (qw(RA.pm RB.pm rc.pl rd.pl)) {
+        my $code = "return 1 if \$main::files++ > 12;\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
+        $code .= 'BEGIN { ' . pick(qw($g1 $h1 $d1)) . ' = ' . constant() . " }\n" if rand() < .3;
+        $code .= statement() for 1 .. pick( 1, 2 );
+        $code .= "PROBE(\$g1, \$h1, \$d1);\n";
+        $code .= pick( '1', '1', $name =~ /^R/ ? '"yes"' : expr(1), $name =~ /^R/ ? 'package main' : '+{ a => 1, b => ' . expr(1) . ' }' ) . ";\n";
+        $text{$name} = $features . "$uses\n$code";
+    }
+    $text{'RX.pm'} = pick( "sub {{\n", "die 'no';\n" );
+    return \%text;
+}
 
 sub program () {
     ( $depth, $in_loop, $in_sub, $in_defer ) = ( 0, 0, 0, 0 );
     $calls_by_perl = rand() < .5;
     $signals       = 0;
-    my $code = "use v5.44; use feature 'defer'; no warnings \"experimental\"; use experimental 'class';\nuse feature 'try'; BEGIN { unshift \@INC, 't/lib' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\nour (\$g1, \$h1);\n";
-    $code =~ s{our \(\$g1, \$h1\);}{our \$g1; our \$h1; my \$c1; our \$d1; my \$z1; my \@l1; our \@k1; my %m1; our %n1;\nmy \$ra = [1, "a"]; our \$rh = {a => 1}; my \$rs = \\\$b1; my \$rf = sub { \$_[0] }; my \$re = qr{(\\w)}; my \$o; our \$p; my \$q;};
+    $files         = rand() < .35;
+    my $code = $features . "BEGIN { unshift \@INC, 't/lib', '$Run::dir' } use Mod::Data; $uses\nmy \$turns = 0; my \$calls = 0; my \$comes = 0;\nmy (\$a1, \$b1);\n$own\n";
     $code .= classes() =~ s/^((?:package|class) [^{]*\{)/$1 $uses/gmr;
     $code .= handler_statement() . phase_block() if $calls_by_perl;
     $code .= '$SIG{USR1} = sub {}; $SIG{USR2} = sub {};' . "\n" if $calls_by_perl;
@@ -494,13 +529,24 @@ sub unsaid ($code) {
 
 # (A call goes only 8 deep: perl 5.44.0 uses freed memory when a defer block that runs for a die needs a larger stack.)
 my ( $read, $wrong, %why ) = ( 0, 0 );
+my @STAGES = ( qr/AUTOLOAD/, qr/\$SIG\{|DESTROY|^(?:INIT|CHECK|UNITCHECK) \{/m, qr/\brequire \$?["\w]|\bdo (?:'|\$file)/ );    # what each stage of version 3 reads
+my @used   = (0) x @STAGES;
 for my $seed ( $first .. $first + $programs - 1 ) {
     note "seed $seed" if $ENV{RHEI_SHOW};
     srand $seed;
     my $code = program();
-    $code =~ s/^PROBE\(/PROBE(/mg;
+    my $whole = $code;    # with the files under it
+    if ($files) {
+        my $text = files();
+        for my $name ( sort keys %$text ) {
+            open my $fh, '>', "$Run::dir/$name" or die "$name: $!";
+            print $fh '# line ' . ( 1 + $whole =~ tr/\n// ) . qq( "$Run::dir/program.pl"\n$text->{$name});
+            close $fh or die "$name: $!";
+            $whole .= $text->{$name};
+        }
+    }
     my $types = types_in($code);
-    print $code if $ENV{RHEI_SHOW};
+    print $whole if $ENV{RHEI_SHOW};
     if ( !ref $types ) {
         if ( $types =~ /not checked: (.*?) at/ ) { $why{$1}{count}++; $why{$1}{seed} = $seed }
         elsif ( $types =~ /had compilation errors|^Can't "\w+" out of/m ) { $why{'no valid program'}{count}++; $why{'no valid program'}{seed} = $seed }    # (perl takes the `any` of sort((any { … for a sub)
@@ -508,15 +554,17 @@ for my $seed ( $first .. $first + $programs - 1 ) {
         next;
     }
     $read++;
-    my @missing = ( missing( $code, $types ), unsaid($code) );
+    $whole =~ $STAGES[$_] and $used[$_]++ for 0 .. $#STAGES;
+    my @missing = ( missing( $whole, $types, $code ), unsaid($whole) );
     next if !@missing;
     $wrong++;
     fail("seed $seed: $missing[0]");
-    diag $code if $wrong == 1;
+    diag $whole if $wrong == 1;
     last if $wrong > 5;
 }
 is $wrong, 0, "no type is too narrow in $read programs";
 diag "$read of $programs programs were read, and $certain certain lines";
+diag "$used[$_] of them use stage " . ( $_ + 1 ) for 0 .. $#STAGES;
 diag "$why{$_}{count} $_, as with seed $why{$_}{seed}" for sort { $why{$b}{count} <=> $why{$a}{count} } keys %why;
 
 done_testing;

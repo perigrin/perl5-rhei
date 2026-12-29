@@ -12,6 +12,7 @@ t/check.t
 t/control.t
 t/data.t
 t/examples.t
+t/files.t
 t/findings.t
 t/functions.t
 t/hook.t

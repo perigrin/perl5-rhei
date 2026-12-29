@@ -123,5 +123,45 @@ finds <<~'P', '', 'when the program ends, another object may be gone first';
     package Log { sub new { return bless [], shift } sub put { } } our $log = Log->new;
     package Dog { sub DESTROY { $log->put('x') if $log } } my $d = bless [], 'Dog';
     P
+is_types <<~'P', { 4 => 'Str | Undef', 7 => 'Int | Undef', 9 => 'ArrayRef | Int | Undef' }, 'a handler that writes what was there once';
+    our $x = 1; $SIG{USR1} = sub { $x = undef; return };
+    local $x = "l"; kill USR1 => $$;
+    PROBE($x);
+    my ( $p, $q ); my $ref = @ARGV ? \$p : \$q; $SIG{USR2} = sub { $$ref = undef; return };
+    $p = $q = 5; kill USR2 => $$;
+    PROBE($p);
+    our @l = (1); $SIG{HUP} = sub { $l[0] = [] if !@ARGV }; kill HUP => $$;
+    PROBE($l[0]);
+    P
+is_types <<~'P', { 4 => 'Int | Undef' }, 'a DESTROY that takes out of a list';
+    my $h = [ 1, 2 ]; sub It::DESTROY { pop @{ $_[0]{l} }; return }
+    { my $i = bless { l => $h }, 'It'; }
+    PROBE($h->[1]);
+    P
+is_types 'our $x = 1; sub w { $x = undef; return } ' . 'w(); ' x 45 . "\n" . <<~'P', { 4 => 'Int | Undef' }, 'a sub that is called often, by a handler too';
+    $SIG{USR1} = sub { w(); return }; $x = 2; kill USR1 => $$;
+    PROBE($x);
+    P
+is_types <<~'P', { 4 => 'Blessed[Ref[Hash]] | HashRef | Undef', 5 => 'Int | Undef' }, 'an object that DESTROY keeps';
+    my $x; sub H::hi { return 1 } { my $h = bless { a => 1 }, "H"; }
+    sub H::DESTROY { $x = $_[0]; return }
+    PROBE($x);
+    if ($x) { $x->hi; PROBE( $x->{a} ) }
+    P
+is_types <<~'P', { 4 => 'Inf | Int | Undef' }, 'a reference to an argument that the program keeps';
+    our $g; sub G::DESTROY { my $r = $g; $$r = undef; return }
+    sub h { my $o = bless [], "G"; return }
+    sub f { $g = \$_[0]; h(); PROBE($_[0]); return } my $n = 5; f( $n + 1 );
+    P
+finds <<~'P', '', 'a write into an object that lives on';
+    my $l = bless { x => 1 }, 'L'; sub L::hi { return $_[0]{x} } sub N::DESTROY { $_[0]{l}{x} = 1; return }
+    my $r = bless { l => $l }, 'N'; $l->hi; undef $r; $l->hi;
+    our %reg; sub T::new { my $s = bless { id => 1 }, shift; $reg{ $s->{id} } = $s; return $s } sub T::name { return 't' } sub T::DESTROY { my $s = shift; delete $reg{ $s->{id} }; return }
+    my $t = T->new; print $t->name;
+    P
+finds <<~'P', '', 'a DESTROY that takes a part of its own object away';
+    package M { sub new { return bless { p => bless( [], 'P' ) }, shift } sub P::hi { return 1 } sub hi { return $_[0]{p}->hi } sub DESTROY { my $s = shift; $s->{p} = undef; return } }
+    my $m = M->new; print $m->hi;
+    P
 
 done_testing;
