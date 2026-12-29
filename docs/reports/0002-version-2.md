@@ -158,7 +158,7 @@ Those of the two tables above, and:
 | run without `-c` | the same output and status | 50 |
 
 **Not all tests of version 1 pass as they were written.** 64 of their 446 assertions fail with version 2: they say that a program is not checked
-which is now read, or they want a wider type, or in one case a second line. To keep them would mean not to read arguments, aliases and modules. So they are changed, as listed below.
+which is now read, or they want a wider type, or in one case a second line. To keep them would mean not to read arguments, aliases and modules. So they are changed, as listed below, and the owner of the project accepted that.
 
 The types got narrower in some places, as decision 0003 says, because a sub is now read for each
 call. perl's values agree with each new type.
