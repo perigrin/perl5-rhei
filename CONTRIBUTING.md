@@ -20,6 +20,7 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
 - [Decision 0004: follow code that the program does not call](docs/decisions/0004-follow-code-that-the-program-does-not-call.md)
 - [Report 0001: the trial](docs/reports/0001-trial.md)
 - [Report 0002: version 2](docs/reports/0002-version-2.md)
+- [Report 0003: version 3](docs/reports/0003-version-3.md)
 - [Assessment of the trial](docs/assessments/trial.md)
 - [Postmortem of the trial](docs/postmortems/trial.md)
 - [Postmortem of version 2](docs/postmortems/version-2.md)

@@ -1,0 +1,182 @@
+---
+date: 2026-12-29
+covers:
+  - Rhei.xs
+  - xt/cases.t
+  - xt/core.t
+  - xt/random.t
+---
+
+# Report 0003: version 3
+
+**The five stages are done, and the design holds.** The module now follows code that perl calls by itself, files that a program loads when it
+runs, globs, and names that are made at run time. It also says which call gives a sub an argument that does not fit.
+
+**It reads more modules, and still almost no script.** It reads 182 of the 756 core modules that compile; version 2 read 150. Of the 29
+scripts it reads one, as before. Most of the others load large modules that use string `eval`, `tie`, C subs without a rule and names nobody can know before the run.
+One new rule will not make one of them readable.
+
+## The numbers
+
+| Check | Result |
+|---|---|
+| Shared cases | 472: 385 pass, 69 are not checked, 18 get a type that is right and wider than the case wants, or miss a "possible" |
+| Random programs, on the final code, one run | (this run is not finished yet) |
+| Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 168 "types OK", 14 with findings |
+| Scripts that come with perl | 1 of 29, as before |
+| Independent reviews: one for each of stages 1 to 4, two for stage 5 | 57 kinds of error found. All are fixed with a test, or listed below as a limit |
+| Run without `-c`, with and without the module | (this run is not finished yet) |
+| Tests of version 2 | pass, except those listed at the end, which had to change |
+| `make test`, `make distcheck`, `make disttest` on perl 5.44.0 with threads | pass |
+
+## Stage by stage
+
+"New" are shared cases that version 2 did not pass and that pass now. "Still not" are cases that need the features of the stage and do not pass.
+"Modules" and "Scripts" are those that the module reads when the stage is done: "types OK" and with findings.
+"Errors" are the kinds of error that the review of the stage found. "Code" is the size of `Rhei.xs`.
+
+| Stage | New | Still not | Errors | Modules | Scripts | Code (lines) |
+|---|---|---|---|---|---|---|
+| Version 2 | | | | 113 + 37 = 150 | 1 + 0 | 10,095 |
+| 1. Corrections, measurement | 0 | 0 | 3 | 144 + 9 = 153 | 0 + 1 | 10,515 |
+| 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
+| 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
+| 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,266 |
+
+The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
+The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
+
+- **Stage 1.** 37 modules had findings, and 9 have some after it. I looked at each of the 37. The findings that went were false, or about values that come from outside.
+- **Stage 3, wider:** the case wants "possible" for what `do` gives when there is no such file. The module knows that the file is there.
+- **Stage 4, wider:** a default for a name that is made at run time. The type has all that perl shows.
+- **Stage 4, not checked:** one name is made of a text that is not known.
+- **Stage 5 was built twice.** The first way looked only at the ops of a sub to say what it needs of an argument. The first review showed that this gives many
+  false "certain" lines. Now the reading of the sub notes what each operator really read in each call, and the finding at the call comes from that.
+  No answer about types changed with it.
+
+The tests are 3,661 lines in `t/`, and the random programs are 701 in `xt/random.t`.
+
+### Why a case is not checked
+
+| Cause | Cases | |
+|---|---|---|
+| Overloaded operators | 34 | not in this version |
+| `tie`, `tied` | 16 | not in this version |
+| Code in a pattern | 3 | not in this version |
+| String `eval`, `s///ee` | 2 | not in this version |
+| `goto LABEL` | 2 | not in this version |
+| A format | 1 | not in this version |
+| `\$x = \$y` (aliasing by reference) | 2 | limit |
+| `next::method` | 2 | a C sub without a rule |
+| One each: assignment to `vec`, assignment to `? :`, a write to `$1`, a reference to a sub that is not there, a reference to `weaken`, a C sub of `Hash::Util`, a name of unknown text | 7 | limit |
+
+## What the findings in core modules are
+
+I read each finding against the source. "True alone" means true for the file by itself, as it is checked here; the module that normally loads it sets the variable.
+
+| Module | Finding | |
+|---|---|---|
+| `Pod/Simple/LinkSection.pm` 39 | certain | a bug in the module |
+| `CPAN/Author.pm` 52, 57 | possible | a bug: a method that may give the false value of `exists` is used as a hash |
+| `CPAN/Author.pm` 130 | possible | does not happen: each call gives an array |
+| `CPAN/Author.pm`, `CPAN/Debug.pm`, `CPAN/FTP/netrc.pm`, `CPAN/Kwalify.pm`, `Carp/Heavy.pm`, 3 of `ExtUtils/CBuilder/Platform/Windows` | certain | true alone |
+| `I18N/LangTags.pm` 197 | possible | true |
+| `I18N/LangTags.pm` 696, 742, 800, 808 | possible | does not happen: long lists are joined, and two tests that belong together are not seen |
+| `ExtUtils/MM_NW5.pm` 169 | possible | does not happen: the pattern always matches, which the module does not know |
+| `File/Basename.pm` | possible | does not happen: `$type` has always a value |
+| `Unicode/Collate/CJK/Korean.pm` 35 | possible | depends on the data of the file |
+| `TAP/Base.pm` 105 | possible | does not happen: any class with an `AUTOLOAD` is taken for a class of an unknown object |
+
+**No "certain" line of a core module is known to be false.** `pl2pm`, the script that is read, has "possible" lines for `$1`, `$2` and `$oldpack` after a match
+in a chain with `|| next`; version 2 said "types OK". They do not happen.
+
+## All the causes, for each script
+
+From `perl -c -MDevel::Rhei=-causes`, joined by kind. "Too large" means that it went on after the causes before it and then
+met the limit for memory or work, so there may be more behind it.
+
+(this run is not finished yet)
+
+`perlivp` and `cpan` are the slowest. A cause is often in a module that the script loads, not in the script itself.
+
+## How it is tested
+
+- `xt/random.t` writes programs with the features of all stages, also of the new ones. It runs each one twice with perl, and compares each value at a probe with
+  the type, and each "certain" line with perl's own warning.
+- (this run is not finished yet)
+- `xt/core.t` checks each core module and each script, and counts the results and the causes. `RHEI_ALL=1` prints each finding and all causes of each script.
+- `t/examples.t` runs each example of the README and the POD.
+- A reviewer that had not written the code tried to break each stage. The two reviews of stage 5 ran about 930 programs. After the last corrections I ran
+  the 601 programs of the second one again: no answer is wrong, and what is left are warnings that version 2 does not find either.
+
+### Errors that version 2 has too
+
+The reviews and random programs also found errors in version 2. All are fixed:
+
+- a sub that calls itself, read for many calls at once, wrote over the `my` variables of the outer call;
+- a false `isn't numeric` for `"a" | "b"` in code without the feature `bitwise`;
+- a false "certain" for `open` on a reference to a text, and for an `AUTOLOAD` that nothing calls;
+- overloading that comes through an `@ISA` set at run time was not seen, nor that `can` gives undef before a file brings the method;
+- a crash from two parts of one C statement that perl's compiler may run in either order, and a hash key with bytes that were never set.
+
+## Known limits
+
+### It stops, and says the cause
+
+What the goal left out: `tie`, overloading, string `eval`, formats, threads, code in a pattern, `goto LABEL`. And:
+
+- names made of a counter or a range (`"n$i"`), or by `ucfirst` or `s/.*:://r` on `$AUTOLOAD`;
+- `local (*a, *b) = ...`, `(*x) = ...`, `local ${"x"}`, `Exporter->import` when the program runs, and a `sort` whose sub is replaced;
+- a list in an assignment that an lvalue sub gives, `undef &x`, and a method that is only declared;
+- a class that gets, when the program runs, a parent that overloads;
+- a file that uses, in a `BEGIN` block, what the program may have changed before; a file that the program itself writes;
+- more than 20,000 pieces of data at the start, more than 512 MB, or too much work.
+
+### It says less than it could
+
+- **Files that a program loads when it runs are read only with `-c`.** Without `-c` a program that has a `require` or `do` of a known file gets no answer about types.
+- `-causes` can take many minutes, and stops when a file calls `exit` while it compiles.
+- With `-c`, the `BEGIN` blocks of files that the program loads when it runs are run, also if the program would not come there.
+- Method calls and calls by reference are not held to their arguments at the call; the finding is in the sub, as before.
+- For a sub that calls itself, or that is reached through a branch, a finding at the call is only "possible". With more than 40 calls of a sub, a finding may be in the sub.
+- Some warnings are not looked for: undef in a range, in `die`, in `reverse`, as the key of a new hash, and what `length(undef)` gives. Neither did version 2.
+
+### It says a "possible" that does not happen
+
+- An object in `our $app` that a signal handler changes may be called no object. The same goes for a method that is made only on some ways.
+- `(\d+)` without `/a` as an argument "may be no number".
+- `$PI + 1` after an `eval` that fails to write a constant.
+- A sub that is called often is read for all calls at once, and types of one call are then seen in another.
+
+### Not looked at
+
+Threads, and the debugger (`-d`).
+
+## Tests of version 2 that changed
+
+Each one is of a kind that the goal allows. No test changed because a finding is now at the call.
+
+| Test | Why |
+|---|---|
+| `t/arguments.t` an argument that names a sub | now read |
+| `t/calls.t` a block that runs after the answer | `INIT` is now read |
+| `t/calls.t` positions after the eighth | narrower: `Int, ArrayRef, Str` |
+| `t/check.t` a warn handler, a signal handler, `INIT` of a module | now read |
+| `t/data.t` a handler | now read |
+| `t/functions.t` files | narrower: `Str` |
+| `t/functions.t` two with `local` of a glob; `DESTROY` in a module | now read |
+| `t/modules.t` a sub that cannot be read, and one that is not there | the example is now read, so another one is used |
+| `t/objects.t` `DESTROY` that does something; `AUTOLOAD` without `DESTROY` | now read |
+| `t/references.t` a name in a string | now read |
+| `t/reviewed.t` `\&$name`; `$AUTOLOAD` when the class is unknown | now read |
+| `t/straight.t` an `INIT` block | now read |
+
+`t/lib/Run.pm` and `t/lib/Real.pm`, which run the programs of the tests, changed too: a program gets no input and no `.` in `@INC`, may come with the text of the files that it
+reads, and `PROBE` also works inside the classes of `xt/random.t`.
+
+## What is possible next
+
+1. Overloading and `tie`: 50 of the 69 cases that are not checked, and a cause in several scripts. It is still the largest step.
+2. Rules for C subs that make constants (`Compress::Raw::Zlib::constant` and the like): a cause in most scripts, and small.
+3. Less memory for each state: "too large" is a cause in most scripts, so without this the other two do not make them readable.
