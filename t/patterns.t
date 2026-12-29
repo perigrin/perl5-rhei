@@ -163,5 +163,10 @@ is_types <<~'P', { 3 => 'Undef', 8 => 'Str' }, 'goto &sub forgets what the sub m
     sub PROBE_NOT { }
     sub first2 { "ab" =~ /b/ or die; goto &other } sub other { PROBE($&) }
     P
+is_types <<~'P', { 3 => 'DualVar | Str', 4 => 'DualVar | Str' }, 'tr and chop leave an empty string as it is, with its number';
+    use Scalar::Util 'dualvar'; no warnings;
+    my $d = dualvar(5, ''); $d =~ tr/a-z//d; PROBE($d);
+    my $e = dualvar(5, ''); chop $e; PROBE($e);
+    P
 
 done_testing;
