@@ -5710,6 +5710,7 @@ jump(pTHX_ rhei *r, state *s, op_t *o)
             for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].key == u->name && i != r->args) is_local = TRUE;
             if (is_local) { give_up(aTHX_ r, "goto &sub after local"); return NOTHING; }
         }
+        put_name(aTHX_ r, s, MATCHED, f->matched);          /* and forgets what the sub matched */
         f = r->frame;
     }
     if (o->type == OP_RETURN) {
@@ -5905,6 +5906,7 @@ read_once(pTHX_ rhei *r, sub_t *sub, run *now, frame *up)
     now->f.kind = SUB;
     now->f.up = up;
     now->f.depth = DEPTH(turn);
+    now->f.matched = name_now(turn, MATCHED);
     now->f.died_with = NULL;
     sub->was_read = TRUE;
     r->depth++;

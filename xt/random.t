@@ -229,7 +229,7 @@ sub util_expr ($l) {
 sub util_statement () {
     my $way = int rand 9;
     if ( $way < 4 ) {
-        my $code = 'try ' . block() . ' catch ($e) ' . do { local @VARS = ( @VARS, '$e' ); block() };
+        my $code = 'try ' . block() . ' catch ($e) ' . do { local @VARS = ( @VARS, '$e' ); block('1;') };
         if ( rand() < .3 ) { local ( $in_loop, $in_defer ) = ( 0, 1 ); $code .= ' finally ' . block('1;') }
         return "$code\n";
     }

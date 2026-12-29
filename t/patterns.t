@@ -154,5 +154,14 @@ is_types <<~'P', { 3 => 'Str | Undef' }, 'an element of %+ as an argument may ke
         while ('ab' =~ /(?<a>\w)/) { PROBE($_[1]); last } }
     f(1, $+{a});
     P
+is_types <<~'P', { 3 => 'Undef', 8 => 'Str' }, 'goto &sub forgets what the sub matched';
+    no warnings;
+    sub after { PROBE($&) }
+    sub first { "ab" =~ /b/ or die; goto &after }
+    first();
+    if ("c" =~ /c/) { sub again { PROBE_NOT($&) } first2() }
+    sub PROBE_NOT { }
+    sub first2 { "ab" =~ /b/ or die; goto &other } sub other { PROBE($&) }
+    P
 
 done_testing;
