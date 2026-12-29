@@ -154,8 +154,8 @@ enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_
 /* touched: when it was last written, in any state. fixed: it may be a constant, and then a write to it dies. */
 /* many: it stands for any number of things, so a write to it adds. taken: something else than its own name or container
  * leads to it, on some way. */
-typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash; UV touched; UV a; U32 b; SV *text; } atom_t;
-typedef struct { U32 n, texts; const atom *at; } members;        /* texts: how many of them are */
+typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash, shown; UV touched; UV a; U32 b; SV *text; } atom_t;
+typedef struct { U32 n, texts; const atom *at; bool shown; } members;        /* texts: how many of them are. shown: see show_to_all */
 
 typedef struct { type_t type; set_t set; } value_t;
 static const value_t NOTHING_YET;
@@ -195,6 +195,7 @@ typedef struct op_t {
     bool has_match;                 /* there is a match in it, but not in a sub that it makes or calls */
     bool is_ref;                    /* and that is a reference to it */
     U32 count;                      /* and to a list of so many */
+    value_t *each;                  /* what the first of these are */
     bool is_list;
     bool in_many;                   /* its sub is made more than once */
     type_t has;                     /* what its value may be when an operator takes it */
@@ -211,6 +212,8 @@ typedef struct op_t {
     bool is_c;                      /* a call of a sub that is written in C */
     bool is_join;                   /* a stringify that was a join of one scalar */
     bool fine;                      /* on some way */
+    bool is_unread;                 /* it was a cause, and all of them are wanted */
+    bool body_first;                /* do { } while: the null around the test and the body */
     bool asked;                     /* it is a call that is asked about */
 } op_t;
 
@@ -253,6 +256,8 @@ typedef struct {
     PADOFFSET slot;
     SV *sv;                         /* what it was when the program started */
     bool reached, in_loop, is_set;  /* in_loop: it is made more than once. is_set: it has a value before its `my` */
+    bool in_one;                    /* one sub has it, and each call of that makes it anew */
+    bool seen;                      /* a sub in its own sees it */
 } var_t;
 
 typedef struct frame frame;
@@ -274,6 +279,10 @@ typedef struct {
     int nvars, cap;
     HV *var_index;
     SV *gave_up;                    /* why, or NULL */
+    AV *causes;                     /* or, if all are wanted, each cause so far: the reading goes on after it */
+    bool in_module;                 /* what is copied is no part of the program */
+    bool following;                 /* the reading of the program has started */
+    bool over;                      /* a limit was reached, so it cannot go on */
     /* atoms and sets */
     atom_t *atoms;
     U32 natoms, cap_atoms, *atom_index, size_atom_index;
@@ -300,6 +309,10 @@ typedef struct {
     UV work;                        /* how many members the sets had that were joined */
     bool ever_grew, shared_grew;
     bool share;                     /* the next call is one of many whose arguments are not known: they are read as one */
+    U8 *enters;                     /* that of the shared sub that is read */
+    U32 joined, aged;               /* how many calls got what a sub gave to others too, and how many things got older */
+    UV matched_at;                  /* when a pattern last matched */
+    const op_t *written;        /* the target of an assignment: a `my` there is never seen without its value */
     int want;                       /* the context of the sub or eval that is read */
     bool grew;                      /* the last meet added something */
     bool widen;                     /* a meet at the top of a loop: an array has no more positions than before */
@@ -313,7 +326,21 @@ typedef struct {
     int args;                       /* the variable @_ */
     int topic, argv;                /* the variables $_ and @ARGV */
     U32 *seen, seen_size, epoch;    /* for a walk over the atoms */
+    U32 *seen_sets, seen_sets_size;
 } rhei;
+
+/* If all the causes are wanted, the one that was found joins the others, and the reading can go on. */
+static bool
+keep_cause(pTHX_ rhei *r)
+{
+    SSize_t i;
+    if (!r->gave_up || !r->causes || r->over) return FALSE;
+    for (i = 0; i <= av_top_index(r->causes) && !sv_eq(r->gave_up, *av_fetch(r->causes, i, 0)); i++) NOOP;
+    if (i > av_top_index(r->causes)) av_push(r->causes, r->gave_up);
+    else SvREFCNT_dec(r->gave_up);
+    r->gave_up = NULL;
+    return TRUE;
+}
 
 static void
 give_up(pTHX_ rhei *r, const char *why, ...)
@@ -325,6 +352,15 @@ give_up(pTHX_ rhei *r, const char *why, ...)
     sv_vcatpvf(r->gave_up, why, &args);
     va_end(args);
     Perl_sv_catpvf(aTHX_ r->gave_up, " at %s line %" LINE_Tf, r->file ? r->file : PL_origfilename, r->line);
+    if (!r->following && !r->in_module) (void)keep_cause(aTHX_ r);
+}
+
+/* A limit. */
+static void
+too_much(pTHX_ rhei *r, const char *why)
+{
+    r->over = TRUE;
+    give_up(aTHX_ r, "%s", why);
 }
 
 /* A text that is needed up to the end. */
@@ -451,6 +487,7 @@ set_of(pTHX_ rhei *r, const atom *at, U32 n)
         r->sets[r->nsets].at = own;
     }
     r->sets[r->nsets].texts = 0;
+    r->sets[r->nsets].shown = FALSE;
     for (n = r->sets[r->nsets].n; n--; ) r->sets[r->nsets].texts += r->atoms[at[n]].kind == TEXT;
     return r->set_index[i] = r->nsets++;
 }
@@ -572,6 +609,7 @@ without(pTHX_ rhei *r, set_t s, atom a)
 /* ---- values */
 
 #define MOST_TEXTS 16
+#define MOST_LIST 8
 
 static value_t
 of_type(type_t t)
@@ -811,7 +849,10 @@ sure_groups(const char *at, const char *end, bool spaced, U32 n)
         if (*c == ')') {
             const char *q = c + 1;
             if (!depth) return 0;
-            while (q < end && (spaced || flagged) && isSPACE_A(*q)) q++;
+            while (q < end && (spaced || flagged) && (isSPACE_A(*q) || (spaced && *q == '#'))) {
+                if (*q == '#') while (q < end && *q != '\n') q++;
+                else q++;
+            }
             if (q < end && (spaced || flagged) && (*q == '#' || !isASCII(*q))) return 0;
             if (q + 2 < end && q[0] == '(' && q[1] == '?' && q[2] == '#') return 0;
             if (q < end && *q == '{') {                 /* {0,3} and {,3} */
@@ -853,9 +894,9 @@ copy_pattern(pTHX_ rhei *r, CV *cv, OP *o, op_t *to, int depth)
     to->var = -1;
     if (is_trans) return;
     for (k = to->first; k; k = k->sibling)                      /* use re 'eval' */
-        if (k->type == OP_REGCOMP && k->flags & OPf_SPECIAL) { give_up(aTHX_ r, "code in a pattern"); return; }
+        if (k->type == OP_REGCOMP && k->flags & OPf_SPECIAL) { give_up(aTHX_ r, "code in a pattern"); if (r->gave_up) return; }
     if (o->op_type == OP_MATCH || o->op_type == OP_SUBST) to->has_match = TRUE;
-    if (pm->op_code_list || pm->op_pmflags & (PMf_HAS_CV | PMf_USE_RE_EVAL)) { give_up(aTHX_ r, "code in a pattern"); return; }
+    if (pm->op_code_list || pm->op_pmflags & (PMf_HAS_CV | PMf_USE_RE_EVAL)) { give_up(aTHX_ r, "code in a pattern"); if (r->gave_up) return; }
     {
         pattern *p = TAKE(&r->memory, 1, pattern);
         REGEXP *rx = PM_GETRE(pm);
@@ -917,6 +958,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     line_t cop_line = r->cop_line;
     bool sorts = FALSE;             /* it uses $a and $b */
     op_t *to = TAKE(&r->memory, 1, op_t), **kid = &to->first;
+    const OP *last = NULL;
     OP *from;
     to->type = o->op_type;
     to->flags = o->op_flags;
@@ -925,7 +967,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     to->var = -1;
     to->stash = r->stash;
     to->cop_line = r->cop_line;
-    if (depth > DEEPEST) { give_up(aTHX_ r, "it is nested too deeply"); return to; }
+    if (depth > DEEPEST) { too_much(aTHX_ r, "it is nested too deeply"); return to; }
 
     switch (o->op_type) {
     case OP_NULL:
@@ -1015,9 +1057,11 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             type_t all = NONE;
             to->is_list = TRUE;
             to->count = (U32)av_count(list);
+            to->each = TAKE(&r->memory, MOST_LIST, value_t);
             for (U32 i = 0; i < to->count; i++) {
                 SV **at = av_fetch(list, i, 0);
                 all |= at && !SvROK(*at) ? type_of(aTHX_ *at) : at ? KNOWN : UNSET;
+                if (i < MOST_LIST && at && SvOK(*at) && !SvROK(*at)) to->each[i] = of_text(aTHX_ r, sv_mortalcopy(*at));
             }
             to->constant = of_type(all);
             break;
@@ -1047,12 +1091,25 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
     if (o->op_flags & OPf_KIDS)
         for (from = cUNOPo->op_first; from; from = OpSIBLING(from)) {
             *kid = copy_op(aTHX_ r, cv, from, depth + 1);
+            /* the op that starts there is not in the tree, but the one before it leads to it */
+            if (last && last->op_type == OP_ENTER && from->op_type == OP_NULL && from->op_flags & OPf_KIDS) {
+                const OP *const test = cUNOPx(from)->op_first;
+                if (test->op_type == OP_AND || test->op_type == OP_OR) (*kid)->body_first = last->op_next == cLOGOPx(test)->op_other;
+            }
+            last = from;
             kid = &(*kid)->sibling;
             if ((PL_opargs[o->op_type] & OA_CLASS_MASK) == OA_LOGOP) {        /* each way starts after the test */
                 if (from == cUNOPo->op_first) cop_line = r->cop_line;
                 else r->cop_line = cop_line;
             }
         }
+    if (o->op_type == OP_REF && to->first && to->first->type == OP_NULL && to->first->first) {     /* ref($x || '') is ref($x) */
+        op_t *const either = to->first->first, *const or_else = either->type == OP_OR || either->type == OP_DOR ? either->first->sibling : NULL;
+        if (or_else && !either->sibling && or_else->type == OP_CONST && !or_else->is_ref && !or_else->is_list && !or_else->data && !or_else->callee) {
+            to->first = either->first;
+            to->first->sibling = NULL;
+        }
+    }
     if (o->op_type == OP_LEAVE || o->op_type == OP_LEAVETRY || o->op_type == OP_LEAVELOOP) r->cop_line = to->cop_line;
     if (o->op_type == OP_MATCH || o->op_type == OP_SUBST || o->op_type == OP_QR || o->op_type == OP_SPLIT || o->op_type == OP_TRANS || o->op_type == OP_TRANSR)
         copy_pattern(aTHX_ r, cv, o, to, depth);
@@ -1274,7 +1331,9 @@ capture(pTHX_ rhei *r, CV *cv, OP *root, bool is_main, bool is_module)
     r->is_method = FALSE;
     ENTER;
     SAVETMPS;
+    r->in_module = is_module;
     tree = copy_op(aTHX_ r, cv, root, 0);
+    r->in_module = FALSE;
     FREETMPS;
     LEAVE;
     if (r->gave_up && !is_module) return;
@@ -1358,7 +1417,6 @@ static const entry NO_ENTRY;
 
 /* A list: at[i] is what position i may have. The first `always` are always there. After the last may come any number
  * more, with rest[0] at n, n+2 and so on, and rest[1] between them. */
-#define MOST_LIST 8
 typedef struct { U32 n, always; bool more; U8 parity; entry rest[2]; entry at[MOST_LIST]; } list_t;   /* parity: 1 if it may be even, 2 odd */
 
 typedef struct item {
@@ -1472,7 +1530,7 @@ maybe_not(pTHX_ rhei *r, set_t cells)
 static const shape *
 meet_arrays(pTHX_ rhei *r, const shape *a, const shape *b)
 {
-    const U32 most = a->n > b->n ? a->n : b->n, least = a->n < b->n ? a->n : b->n, n = r->widen ? least : most;
+    const U32 most = a->n > b->n ? a->n : b->n, n = r->widen ? a->n : most;
     shape *to = new_shape(aTHX_ r, n);
     U32 i;
     bool same = n == a->n;
@@ -1747,9 +1805,35 @@ note(pTHX_ rhei *r, const leaf *l)
     }
 }
 
+/* From here on code that has no name for these things may get to them. */
+static void
+show_to_all(rhei *r, set_t s, atom holder)
+{
+    U32 i;
+    if (!s || r->sets[s].shown) return;
+    if (!holder) r->sets[s].shown = TRUE;
+    for (i = 0; i < r->sets[s].n; i++) {
+        atom_t *a = &r->atoms[r->sets[s].at[i]];
+        if (holder && a->how == BY_PART && a->a == holder) continue;
+        a->shown = TRUE;
+        if (a->how == BY_WRITE || a->how == BY_PIECE || a->how == BY_LAST) r->atoms[a->a].shown = TRUE;
+    }
+}
+
 static void
 put(pTHX_ rhei *r, state *s, const leaf *l)
 {
+    const atom key = l->node.key;
+    const atom_t *a = &r->atoms[key];
+    if (key != KEPT && !(a->kind == NAME && a->how == BY_VAR && !r->vars[a->a].seen && r->vars[a->a].pad)) {
+        show_to_all(r, l->v.set, 0);
+        show_to_all(r, l->bound, 0);
+        if (l->shape) {
+            U32 i;
+            for (i = 0; i < l->shape->n; i++) show_to_all(r, l->shape->at[i].cells, key);
+            show_to_all(r, l->shape->rest, key);
+        }
+    }
     s->map = with_leaf(aTHX_ r, s->map, l);
     note(aTHX_ r, l);
 }
@@ -1764,14 +1848,29 @@ new_leaf(pTHX_ rhei *r, const state *s, atom key)
     return l;
 }
 
+/* A value that code nobody can read gives, or one that may be: nobody knows who wrote it, so nothing is said of it. */
+static value_t
+from_outside(pTHX_ rhei *r, value_t v)
+{
+    v.set = texts_only(aTHX_ r, v.set, FALSE);
+    v.type = ANY | (v.set ? REF_ : NONE);
+    return v;
+}
+
 static void
 put_value(pTHX_ rhei *r, state *s, atom cell, value_t v)
 {
     leaf *l;
     const leaf *old = find(s->map, cell);
     if (r->atoms[cell].how == BY_MATCH) return;
+    if (old && old->v.type == v.type && old->v.set == v.set) return;
     if (cell != WORLD) v = tight(aTHX_ r, s, v);
-    else { U32 i; atom a; EACH(r, v.set, i, a) if (r->atoms[a].is_stash) give_up(aTHX_ r, "a use of the names of a package"); }
+    else {
+        U32 i;
+        atom a;
+        EACH(r, v.set, i, a) if (r->atoms[a].is_stash) give_up(aTHX_ r, "a use of the names of a package");
+        v = from_outside(aTHX_ r, v);
+    }
     if (old && old->v.type == v.type && old->v.set == v.set) return;
     l = new_leaf(aTHX_ r, s, cell);
     l->v = v;
@@ -1787,7 +1886,6 @@ parts(const state *s, atom container)
     return l && l->shape ? l->shape : &NO_PARTS;
 }
 
-/* Facts that need one of these are facts no more. */
 /* An element of %ENV: perl makes a string of what it gets. */
 static bool
 in_env(const rhei *r, atom a)
@@ -1810,6 +1908,7 @@ is_old(const rhei *r, const item *i)
     return FALSE;
 }
 
+/* Facts that need one of these are facts no more. */
 static void
 forget(pTHX_ rhei *r, state *s, set_t written)
 {
@@ -1831,6 +1930,45 @@ forget(pTHX_ rhei *r, state *s, set_t written)
         }
     }
     s->facts = keep;
+}
+
+/* What was known when a call or a block began. After it, all that needs nothing which was written meanwhile is known still. */
+typedef struct { const fact *facts; UV now; U32 joined, aged; set_t matched; } knowledge;
+
+static knowledge
+known_now(const rhei *r, const state *s)
+{
+    const leaf *l = find(s->map, MATCHED);
+    const knowledge k = { s->facts, r->now, r->joined, r->aged, l ? l->v.set : 0 };
+    return k;
+}
+
+static void
+known_still(pTHX_ rhei *r, state *s, const knowledge *k)
+{
+    const leaf *l = find(s->map, MATCHED);
+    const fact *f;
+    if (s->dead || r->joined != k->joined) return;      /* what such a sub writes was seen before that */
+    for (f = k->facts; f; f = f->next) {
+        const fact *there = s->facts;
+        bool holds = r->aged == k->aged || !texts_only(aTHX_ r, f->v.set, FALSE);
+        U32 i;
+        atom a;
+        EACH(r, f->needs, i, a) if (a != MATCHED) { if (r->atoms[a].touched > k->now) holds = FALSE; }
+            else if ((l ? l->v.set : 0) != k->matched) holds = FALSE;
+            else {                      /* a match keeps its groups in one place, so the same one writes over them */
+                U32 j;
+                atom p;
+                EACH(r, k->matched, j, p) if (r->atoms[p].touched > k->now || (p == WORLD && r->matched_at > k->now)) holds = FALSE;
+            }
+        while (there && there->path != f->path) there = there->next;
+        if (holds && !there) {
+            fact *copy = TAKE(&r->scratch, 1, fact);
+            *copy = *f;
+            copy->next = (fact *)s->facts;
+            s->facts = copy;
+        }
+    }
 }
 
 static void
@@ -2062,6 +2200,7 @@ age(pTHX_ rhei *r, state *s, atom a)
         if (aged_set(aTHX_ r, &g, f->v.set) != f->v.set || aged_set(aTHX_ r, &g, f->cells) != f->cells) { s->facts = NULL; break; }
     forget(aTHX_ r, s, all);
     r->grew = grew;
+    r->aged++;
 }
 
 /* Does anything lead to it? A walk from all names, from what is undone later and from what is held now. */
@@ -2104,13 +2243,9 @@ walk_names(pTHX_ rhei *r, const state *s, const node *n)
             && (r->atoms[r->atoms[n->key].a].how == BY_SUB || r->atoms[r->atoms[n->key].a].how == BY_SV || !find(s->map, (atom)r->atoms[n->key].a))))) || n->key == WORLD) walk_set(aTHX_ r, s, ((const leaf *)n)->v.set);
 }
 
-static bool
-in_use(pTHX_ rhei *r, const state *s, atom a)
+static void
+new_walk(rhei *r)
 {
-    const undo *u;
-    const pin *p;
-    int i;
-    U32 k;
     if (r->seen_size < r->natoms) {
         const U32 size = r->natoms * 2;
         Renew(r->seen, size, U32);
@@ -2118,6 +2253,16 @@ in_use(pTHX_ rhei *r, const state *s, atom a)
         r->seen_size = size;
     }
     r->epoch++;
+}
+
+static bool
+in_use(pTHX_ rhei *r, const state *s, atom a)
+{
+    const undo *u;
+    const pin *p;
+    int i;
+    U32 k;
+    new_walk(r);
     walk_names(aTHX_ r, s, s->map);
     for (u = s->undo; u; u = u->next) walk_set(aTHX_ r, s, u->was);
     for (p = r->pins; p; p = p->up)
@@ -2361,7 +2506,7 @@ leave_to(pTHX_ rhei *r, frame *f, state **way, const state *s)
     if (DEPTH(s) > f->depth) {
         frame *was = r->frame;
         copy = *s;
-        if (r->leaving == DEEPEST) { give_up(aTHX_ r, "it takes too much memory to read"); return; }
+        if (r->leaving == DEEPEST) { too_much(aTHX_ r, "it takes too much memory to read"); return; }
         r->leaving++;
         r->frame = f;
         unwind(aTHX_ r, &copy, f->depth);
@@ -2440,6 +2585,7 @@ contents(pTHX_ rhei *r, const state *s, set_t cells)
     U32 i;
     atom c;
     EACH(r, cells, i, c) v = join(aTHX_ r, v, content(aTHX_ r, s, c));
+    if (r->sets[cells].n > 1 && has_atom(r, cells, WORLD)) v = from_outside(aTHX_ r, v);
     return v;
 }
 
@@ -3512,6 +3658,7 @@ static items
 block_of(pTHX_ rhei *r, state *s, op_t *first, int has_scope)
 {
     const int depth = DEPTH(s);
+    const knowledge known = known_now(r, s);
     items is;
     const undo *u;
     const op_t *k;
@@ -3535,6 +3682,7 @@ block_of(pTHX_ rhei *r, state *s, op_t *first, int has_scope)
     HOLD(r, p, &is, 1);
     unwind(aTHX_ r, s, depth);
     LET_GO(r, p);
+    if (k) known_still(aTHX_ r, s, &known);
     return is;
 }
 
@@ -3607,7 +3755,7 @@ open_my(pTHX_ rhei *r, state *s, const op_t *o, int var)
     if (r->vars[var].is_state || (r->vars[var].is_set && !r->vars[var].in_loop)) return;       /* (what a BEGIN block put there stays) */
     now = name_now(s, r->vars[var].key);
     if (!now || has_atom(r, now, ABSENT)) now = lead(aTHX_ r, s, var);
-    EACH(r, now, i, a) if (r->atoms[a].kind == CELL) {      /* what was there before is still there */
+    EACH(r, now, i, a) if (r->atoms[a].kind == CELL && o != r->written) {     /* what was there before is still there */
         const value_t v = limit(aTHX_ r, content(aTHX_ r, s, a), ~(type_t)UNDEFS);
         put_value(aTHX_ r, s, a, with_type(aTHX_ r, v, UNSET));
     }
@@ -3826,39 +3974,59 @@ make_refs(pTHX_ rhei *r, state *s, op_t *o)
     return got;
 }
 
+/* The members that the walk has not met yet join the pile. Many cells have the same set. */
+static void
+walk_to(pTHX_ rhei *r, pile *all, set_t set)
+{
+    U32 i;
+    atom a;
+    if (set >= r->seen_sets_size) {
+        const U32 size = r->nsets * 2;
+        Renew(r->seen_sets, size, U32);
+        Zero(r->seen_sets + r->seen_sets_size, size - r->seen_sets_size, U32);
+        r->seen_sets_size = size;
+    }
+    if (!set || r->seen_sets[set] == r->epoch) return;
+    r->seen_sets[set] = r->epoch;
+    r->work += r->sets[set].n;
+    EACH(r, set, i, a) {
+        if (a == WORLD || a == ABSENT || r->atoms[a].kind == TEXT) continue;
+        if (a >= r->seen_size) {
+            const U32 size = r->natoms * 2;
+            Renew(r->seen, size, U32);
+            Zero(r->seen + r->seen_size, size - r->seen_size, U32);
+            r->seen_size = size;
+        }
+        if (r->seen[a] == r->epoch) continue;
+        r->seen[a] = r->epoch;
+        pile_on(aTHX_ all, &a, 1);
+    }
+}
+
 /* All that these lead to, and what that leads to, and so on. */
 static set_t
-reached(pTHX_ rhei *r, const state *s, set_t all)
+reached(pTHX_ rhei *r, const state *s, set_t from)
 {
-    set_t was;
-    do {
-        U32 i, k;
-        atom a;
-        pile more;
-        was = all;
-        pile_start(&more);
-        pile_on(aTHX_ &more, r->sets[was].at, r->sets[was].n);
-        EACH(r, was, i, a) {
-            const leaf *l = find(s->map, a);
-            set_t to;
-            if (a == WORLD || a == ABSENT || !l) continue;
-            to = texts_only(aTHX_ r, content(aTHX_ r, s, a).set, FALSE);
-            pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
-            if (l->shape) {
-                to = cells_in(aTHX_ r, s, a);
-                pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
-            }
-            if (r->atoms[a].kind == CODE) {
-                const sub_t *sub = r->sub_at[r->atoms[a].b];
-                for (k = 0; k < (U32)sub->nsees; k++) {
-                    to = name_now(s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->sees[k]));
-                    pile_on(aTHX_ &more, r->sets[to].at, r->sets[to].n);
-                }
-            }
+    U32 i, k;
+    pile all;
+    r->epoch++;
+    pile_start(&all);
+    walk_to(aTHX_ r, &all, from);
+    for (i = 0; i < all.n; i++) {
+        const atom a = all.at[i];
+        const leaf *l = find(s->map, a);
+        if (!l) continue;
+        walk_to(aTHX_ r, &all, content(aTHX_ r, s, a).set);
+        if (l->shape) {
+            for (k = 0; k < l->shape->n; k++) walk_to(aTHX_ r, &all, l->shape->at[k].cells);
+            walk_to(aTHX_ r, &all, l->shape->rest);
         }
-        all = pile_done(aTHX_ r, &more);
-    } while (all != was);
-    return without(aTHX_ r, without(aTHX_ r, all, ABSENT), WORLD);
+        if (r->atoms[a].kind == CODE) {
+            const sub_t *sub = r->sub_at[r->atoms[a].b];
+            for (k = 0; k < (U32)sub->nsees; k++) walk_to(aTHX_ r, &all, name_now(s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->sees[k])));
+        }
+    }
+    return pile_done(aTHX_ r, &all);
 }
 
 /* Code that nobody can read runs with these arguments. It may write all that they lead to, and all that it was given
@@ -3875,6 +4043,7 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     atom a;
     bool grew;
     set_t methods;
+    pile cells;
     for (i = 0; i < l->n + 2; i++) {
         const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
         all = both(aTHX_ r, all, both(aTHX_ r, e->cells, texts_only(aTHX_ r, read_entry(aTHX_ r, s, e).set, FALSE)));
@@ -3885,13 +4054,17 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     put_value(aTHX_ r, s, WORLD, join(aTHX_ r, content(aTHX_ r, s, WORLD), any));
     methods = methods_of_all(aTHX_ r, s, all);
     mark_taken(r, all);
+    pile_start(&cells);
+    a = WORLD;                              /* (so a write adds) */
+    pile_on(aTHX_ &cells, &a, 1);
     EACH(r, all, i, a) {
-        if (r->atoms[a].kind == CELL) write_cells(aTHX_ r, s, both(aTHX_ r, just(aTHX_ r, a), just(aTHX_ r, WORLD)), any);
+        if (r->atoms[a].kind == CELL) pile_on(aTHX_ &cells, &a, 1);
         else if (r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH) {
             lose_any(aTHX_ r, s, a);
             put_part(aTHX_ r, s, a, THE_REST, just(aTHX_ r, WORLD));
         }
     }
+    write_cells(aTHX_ r, s, pile_done(aTHX_ r, &cells), any);
     do {
         state *before = copy_state(aTHX_ r, s);
         grew = FALSE;
@@ -4476,6 +4649,7 @@ assign_to(pTHX_ rhei *r, state *s, op_t *target, items from)
         add_item(aTHX_ r, &from)->e = e;
     }
     HOLD(r, p, &from, 1);
+    r->written = target;
     is = target_of(aTHX_ r, s, target);
     LET_GO(r, p);
     if (s->dead || r->gave_up) return NOTHING;
@@ -4704,7 +4878,10 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
         if (is_holder(k)) is = holders(aTHX_ r, s, k);
         else if (k->type == OP_UNDEF && !k->first) is = one_value(aTHX_ r, of_type(UNDEF));
         else if (k->type == OP_ASLICE || k->type == OP_HSLICE) is = op(aTHX_ r, s, k);
-        else is = target_of(aTHX_ r, s, k);
+        else {
+            r->written = k;
+            is = target_of(aTHX_ r, s, k);
+        }
         if (is.first) {
             item *it;
             is.first->settled = is_holder(k) ? (value_t *)k : NULL;      /* it marks a container */
@@ -4862,7 +5039,33 @@ test_holder(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *
     }
 }
 
-/* @_ > 2: if the number of the elements is known, only one way is left. */
+/* The array has at least so many elements here, and at most so many. */
+static void
+has_so_many(pTHX_ rhei *r, state *s, atom array, NV least, NV most)
+{
+    const shape *h = parts(s, array);
+    shape *to;
+    U32 i, n = h->n;
+    if (s->dead) return;
+    if (most < 0) { s->dead = TRUE; return; }
+    if (least > MOST_AT) least = MOST_AT;
+    if (least > n) n = (U32)least;
+    if (most < n) n = (U32)most;
+    for (i = n; i < h->n; i++) if (!has_atom(r, h->at[i].cells, ABSENT)) { s->dead = TRUE; return; }
+    if (least > n) { s->dead = TRUE; return; }
+    to = new_shape(aTHX_ r, n);
+    for (i = 0; i < n; i++) {
+        to->at[i].part = i;
+        to->at[i].cells = i < h->n ? h->at[i].cells : maybe_not(aTHX_ r, h->rest);
+        if (i < least) to->at[i].cells = without(aTHX_ r, to->at[i].cells, ABSENT);
+        if (!to->at[i].cells) { s->dead = TRUE; return; }
+    }
+    to->rest = most <= n ? 0 : h->rest;
+    while (to->n && to->at[to->n - 1].cells == just(aTHX_ r, ABSENT) && !to->rest) to->n--;
+    put_shape(aTHX_ r, s, array, to);
+}
+
+/* @_ > 2: what each way tells of the number of the elements. */
 static bool
 test_count(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *if_no)
 {
@@ -4870,15 +5073,16 @@ test_count(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *i
     bool may_be = FALSE, may_not = FALSE;
     items is;
     value_t v;
-    set_t is_n, texts;
+    set_t in, is_n, texts;
     NV than;
     U32 i;
     atom t;
     if (!b || !is_holder(a) || is_hash(a) || b->type != OP_CONST || !known_texts(aTHX_ r, b->constant, &texts) || r->sets[texts].n != 1 || !(b->constant.type & INT)) return FALSE;
     than = SvNV(sv_mortalcopy(r->atoms[r->sets[texts].at[0]].text));
-    is = op(aTHX_ r, s, a);
-    v = s->dead ? NOTHING_YET : scalar_of(aTHX_ r, s, is);
-    if (s->dead || !known_texts(aTHX_ r, v, &is_n)) may_be = may_not = TRUE;
+    is = holders(aTHX_ r, s, a);
+    in = s->dead || r->gave_up ? 0 : is.first->e.cells;
+    v = count_of(aTHX_ r, s, in);
+    if (!in || !known_texts(aTHX_ r, v, &is_n)) may_be = may_not = TRUE;
     else EACH(r, is_n, i, t) {
         const NV n = SvNV(sv_mortalcopy(r->atoms[t].text));
         const bool so = o->type == OP_EQ ? n == than : o->type == OP_NE ? n != than : o->type == OP_LT ? n < than : o->type == OP_GT ? n > than : o->type == OP_LE ? n <= than : n >= than;
@@ -4887,6 +5091,20 @@ test_count(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *i
     *no = copy_state(aTHX_ r, s);
     if (!may_be) s->dead = TRUE;
     if (!may_not) (*no)->dead = TRUE;
+    if (in && r->sets[in].n == 1 && r->sets[in].at[0] != WORLD && !r->atoms[r->sets[in].at[0]].many) {
+        const NV all = NV_MAX;
+        state *yes = s, *not = *no;
+        int is_so = o->type;
+        t = r->sets[in].at[0];
+        if (is_so == OP_NE || is_so == OP_LT || is_so == OP_LE) {       /* the same as the other way of ==, >= and > */
+            yes = *no;
+            not = s;
+            is_so = is_so == OP_NE ? OP_EQ : is_so == OP_LT ? OP_GE : OP_GT;
+        }
+        has_so_many(aTHX_ r, yes, t, is_so == OP_GT ? than + 1 : than, is_so == OP_EQ ? than : all);
+        if (is_so != OP_EQ) has_so_many(aTHX_ r, not, t, 0, is_so == OP_GT ? than : than - 1);
+        else if (than == 0) has_so_many(aTHX_ r, not, t, 1, all);
+    }
     *if_yes = value(aTHX_ r, TRUE_);
     *if_no = value(aTHX_ r, FALSE_);
     return TRUE;
@@ -5402,6 +5620,7 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
     int depth;
     bool may_skip = FALSE;
     const bool is_foreach = enter && enter->type == OP_ENTERITER;
+    const knowledge known = known_now(r, s);
     rounds each;
     frame f;
     pin p, q;
@@ -5435,16 +5654,19 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
     r->frame = f.up;
     if (is_foreach) { LET_GO(r, q); LET_GO(r, p); }
     unwind(aTHX_ r, s, depth);
+    if (o->has_match) known_still(aTHX_ r, s, &known);
     return s->dead ? NOTHING : gave;
 }
 
 /* A statement with `while` or `until` after it is a loop, but `last` does not leave it. With a do block the body
- * comes first, and the op that starts there is not in the tree. So both ways in are open. */
+ * comes first. */
 static items
-modifier(pTHX_ rhei *r, state *s, op_t *l)
+modifier(pTHX_ rhei *r, state *s, op_t *l, bool body_first)
 {
-    state *before = copy_state(aTHX_ r, s), *after = NULL;
+    state *before, *after = NULL;
     bool grew;
+    if (body_first) block_of(aTHX_ r, s, l->first->sibling->first, SCOPE_OF_NAMES);
+    before = copy_state(aTHX_ r, s);
     do {
         state *turn = copy_state(aTHX_ r, before), *no;
         items if_yes, if_no;
@@ -5783,6 +6005,7 @@ struct run {
     pin *pins;
     bool again;
     bool is_read;                   /* a shared one, now */
+    U8 *enters;                     /* by the index of each sub: it calls that, or what it calls does */
     struct run *up;                 /* one of the same sub, for another context */
 };
 #define DEEPEST_CALL 200
@@ -5877,6 +6100,71 @@ name_again(pTHX_ rhei *r, state *s, const sub_t *sub, const set_t *own)
     for (i = 0; i < sub->nowns; i++) put_name(aTHX_ r, s, r->vars[sub->owns[i]].key, blur(aTHX_ r, own[i]));
 }
 
+static void
+leaf_again(pTHX_ rhei *r, state *s, const state *was, atom a)
+{
+    const leaf *l = find(was->map, a);
+    leaf *new;
+    U32 i;
+    atom c;
+    if (!l) { s->map = without_leaf(aTHX_ r, s->map, a); return; }
+    if (l->bound) return;
+    EACH(r, l->v.set, i, c) if (r->atoms[c].how == BY_WRITE || r->atoms[c].how == BY_PIECE || r->atoms[c].how == BY_LAST) return;
+    new = new_leaf(aTHX_ r, was, a);
+    new->v.set = blur(aTHX_ r, l->v.set);       /* what it leads to may have become an older one */
+    put(aTHX_ r, s, new);
+}
+
+/* After a call that comes back with the state of many calls: what each sub has for itself is
+ * as before, if the call could not get to it and did not run that sub. */
+static void
+keep_own(pTHX_ rhei *r, state *s, const state *was, const run *of)
+{
+    int i, k;
+    U32 n, m;
+    for (i = 0; i < r->nsubs; i++) {
+        const sub_t *sub = r->sub_at[i];
+        if (of->enters[i] || sub->is_inner) continue;
+        for (k = 0; k < sub->nowns; k++) {
+            const var_t *v = &r->vars[sub->owns[k]];
+            const set_t leads = name_now(was, v->key);
+            bool alone = !v->seen && !v->perls;
+            atom a, c;
+            EACH(r, leads, n, a) if (a != v->own && !(r->atoms[a].how == BY_OLD && r->atoms[a].a == v->own)) alone = FALSE;
+            if (!alone) continue;
+            if (name_now(s, v->key) != leads) put_name(aTHX_ r, s, v->key, leads);
+            EACH(r, leads, n, a) {
+                const leaf *l = find(was->map, a);
+                bool fits = !r->atoms[a].shown;
+                if (fits && l && l->shape) {
+                    set_t cells;
+                    U32 at;
+                    for (at = 0; at <= l->shape->n; at++) {
+                        cells = at < l->shape->n ? l->shape->at[at].cells : l->shape->rest;
+                        EACH(r, cells, m, c) if (c != ABSENT && !(r->atoms[c].how == BY_PART && r->atoms[c].a == a)) fits = FALSE;
+                    }
+                    if (fits) for (at = 0; at <= l->shape->n; at++) {
+                        cells = at < l->shape->n ? l->shape->at[at].cells : l->shape->rest;
+                        EACH(r, cells, m, c) if (c != ABSENT && !r->atoms[c].shown) leaf_again(aTHX_ r, s, was, c);
+                    }
+                }
+                if (fits) leaf_again(aTHX_ r, s, was, a);
+            }
+        }
+    }
+}
+
+/* An inner call of the same sub makes its own variables, and those of this one are the older ones from then on. */
+static void
+age_own(pTHX_ rhei *r, state *s, int var)
+{
+    const atom key = r->vars[var].key, own = r->vars[var].own, old = older(aTHX_ r, own);
+    mark_taken(r, name_now(s, key));            /* (its `my` must not write over them) */
+    if (r->vars[var].seen || r->atoms[own].many || !has_atom(r, name_now(s, key), own) || !find(s->map, own)) return;
+    if (!in_use(aTHX_ r, s, old)) s->map = without_leaf(aTHX_ r, s->map, old);
+    age(aTHX_ r, s, own);
+}
+
 static items
 call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
 {
@@ -5887,12 +6175,17 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     undo *mine;
     bool is_shared;
     int i;
+    set_t kept;
+    const state was = *s;
+    r->joined++;
     while (one && one != of) one = one->up;
     is_shared = one != NULL;
     for (one = sub->shared; one; one = one->up) if (one->is_read) of_names = sub;
     own = TAKE(&r->scratch, of_names->nowns + 1, set_t);
     of->f.called_again = TRUE;
     if (!of->f.dies && r->catching > 1 && !is_shared) of->again = TRUE;
+    if (of_names == sub || of->enters[of_names->index]) for (i = 0; i < of_names->nowns; i++) age_own(aTHX_ r, s, of_names->owns[i]);
+    kept = name_now(s, KEPT);
     hold_outside(aTHX_ r, s, of, of_names);
     in = *s;
     in.undo = (undo *)of->base;
@@ -5909,6 +6202,8 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
         state dies = *held;
         dies.undo = mine;
         name_again(aTHX_ r, &dies, of_names, own);
+        put_name(aTHX_ r, &dies, KEPT, blur(aTHX_ r, kept));
+        if (is_shared) keep_own(aTHX_ r, &dies, &was, of);
         may_die(aTHX_ r, &dies);
     }
     if (!of->f.out) { s->dead = TRUE; return NOTHING; }     /* it has not come back so far */
@@ -5916,6 +6211,8 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     s->undo = mine;
     s->facts = NULL;
     name_again(aTHX_ r, s, of_names, own);
+    put_name(aTHX_ r, s, KEPT, blur(aTHX_ r, kept));
+    if (is_shared) keep_own(aTHX_ r, s, &was, of);
     return given_by(aTHX_ r, &of->f, of->want);
 }
 
@@ -5992,11 +6289,16 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
 {
     const int catching = r->catching;
     pin *pins = r->pins;
+    U8 *enters = r->enters, *had;
     if (of->is_read || r->gave_up) return;
     of->is_read = TRUE;
+    had = TAKE(&r->scratch, r->nsubs, U8);
+    Copy(of->enters, had, r->nsubs, U8);
+    r->enters = of->enters;
     r->pins = NULL;
     r->catching = 2;
-    if (read_once(aTHX_ r, sub, of, NULL)) r->shared_grew = TRUE;
+    if (read_once(aTHX_ r, sub, of, NULL) || memNE(had, of->enters, r->nsubs)) r->shared_grew = TRUE;
+    r->enters = enters;
     r->catching = catching;
     r->pins = pins;
     of->is_read = FALSE;
@@ -6006,6 +6308,7 @@ static items
 call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want)
 {
     run *of;
+    int i;
     items gives;
     for (of = sub->shared; of && of->want != want; of = of->up) NOOP;
     if (!of) {
@@ -6014,11 +6317,14 @@ call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want)
         of->up = sub->shared;
         of->in = TAKE(&r->memory, 1, state);
         of->in->dead = TRUE;
+        of->enters = TAKE(&r->memory, r->nsubs, U8);
+        of->enters[sub->index] = TRUE;
         sub->shared = of;
     }
     of->again = FALSE;
     gives = call_again(aTHX_ r, s, sub, of);
     if (of->again) r->shared_grew = TRUE;
+    if (r->enters) for (i = 0; i < r->nsubs; i++) r->enters[i] |= of->enters[i];
     return gives;
 }
 
@@ -6031,17 +6337,21 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     int v;
     const int depth = DEPTH(s);
     const atom name = r->vars[r->args].key;
+    const knowledge known = known_now(r, s);
     op_t *const caller = r->caller;
     if (sub->cannot) {
         give_up(aTHX_ r, "%s, which cannot be read: %s", SvPV_nolen(sub->full), SvPV_nolen(sub->cannot));
         s->dead = TRUE;
         return NOTHING;
     }
+    if (r->enters) r->enters[sub->index] = TRUE;
     const bool is_shared = sub->times >= MOST_TIMES || (r->share && !sub->is_main);
     items gives;
+    bool is_over;                   /* no other call of it is open, so its variables are gone with it */
     pin p;
     if (args) {
-        const atom array = at_op(aTHX_ r, o, ARRAY, 1);
+        const U32 of_sub = ((U32)sub->index + 1) << 8;      /* other subs that this may call get things of their own */
+        const atom array = at_op(aTHX_ r, o, ARRAY, of_sub);
         list_t *l = list_of(aTHX_ r, *args);
         U32 i;
         items held;
@@ -6059,7 +6369,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
             /* perl looks for $+{name} when the sub first reads that argument, and may keep the undef from then */
             if (sub->tree->has_match) EACH(r, e->cells, k, a) if (r->atoms[a].how == BY_MATCH && r->atoms[a].b >= ANY_GROUP) { *e = entry_of(of_type(STR | UNDEF)); break; }
             if (e->cells || e->v.type) {
-                const entry cell = entry_at(alias_of(aTHX_ r, s, e, o, 8 + i, i >= l->n));
+                const entry cell = entry_at(alias_of(aTHX_ r, s, e, o, of_sub + 8 + i, i >= l->n));
                 l = held.first->list;
                 *(i < l->n ? &l->at[i] : &l->rest[i - l->n]) = cell;
             }
@@ -6087,11 +6397,15 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
         r->caller->fine = TRUE;
         r->caller = NULL;
     }
-    for (v = 0; !of && !is_shared && v < sub->nowns; v++) {
+    is_over = !of;
+    for (v = 0; !of && v < sub->nowns; v++) {
         const atom own = r->vars[sub->owns[v]].key;
         const undo *u = s->undo;
         while (u && u->name != own) u = u->next;
-        if (!sub->run && !u) continue;              /* (a closure that has some of them may be running) */
+        const bool is_open = sub->run || u;                 /* (a closure that has some of them may be running) */
+        if (name_now(s, own) ? !is_open && !is_shared && !r->enters && r->vars[sub->owns[v]].seen : is_shared || !is_open) continue;
+        is_over = FALSE;
+        age_own(aTHX_ r, s, sub->owns[v]);
         keep_name(aTHX_ r, s, own);
         put_name(aTHX_ r, s, own, 0);
     }
@@ -6100,7 +6414,13 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     if (s->dead) return NOTHING;
     HOLD(r, p, &gives, 1);
     unwind(aTHX_ r, s, depth);
+    if (!is_over) for (v = 0; v < sub->nowns; v++) {    /* what the inner call left is no way for the variables of this one */
+        const atom own = r->vars[sub->owns[v]].own;
+        if (!r->vars[sub->owns[v]].seen && !r->atoms[own].shown && find(s->map, own) && !in_use(aTHX_ r, s, own)) s->map = without_leaf(aTHX_ r, s->map, own);
+    }
     LET_GO(r, p);
+    if (is_over) for (v = 0; v < sub->nowns; v++) if (!r->vars[sub->owns[v]].seen) put_name(aTHX_ r, s, r->vars[sub->owns[v]].key, 0);
+    known_still(aTHX_ r, s, &known);
     return gives;
 }
 
@@ -6933,7 +7253,7 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
 
 static items method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last);
 static const CV *sub_in(pTHX_ HV *stash, SV *name, bool *stub);
-static void set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as);
+static void set_autoload(pTHX_ rhei *r, state *s, HV *stash, SV *as, bool surely);
 static bool written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *gave);
 
 static items
@@ -6990,7 +7310,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
             const CV *other = sub_in(aTHX_ GvSTASH(gv), newSVpvs_flags("AUTOLOAD", SVs_TEMP), &stub);
             found = find_sub(r, other);
             if (found) cv = (CV *)other;
-            if (found) set_autoload(aTHX_ r, s, other, sv_2mortal(Perl_newSVpvf(aTHX_ "%s::%s", HvNAME(GvSTASH(gv)), GvNAME(gv))));
+            if (found) set_autoload(aTHX_ r, s, GvSTASH(CvGV(other)), sv_2mortal(Perl_newSVpvf(aTHX_ "%s::%s", HvNAME(GvSTASH(gv)), GvNAME(gv))), FALSE);
         }
         else {
             HOLD(r, p, &all, 1);
@@ -7632,15 +7952,16 @@ methods_of_all(pTHX_ rhei *r, state *s, set_t things)
 
 /* ---- calls of methods */
 
+/* surely: perl calls it, so it is not called by its own name. */
 static void
-set_autoload(pTHX_ rhei *r, state *s, const CV *cv, SV *as)
+set_autoload(pTHX_ rhei *r, state *s, HV *stash, SV *as, bool surely)
 {
-    SV **gv = hv_fetchs(GvSTASH(CvGV(cv)), "AUTOLOAD", 0);
+    SV **gv = hv_fetchs(stash, "AUTOLOAD", 0);
     int i;
     if (gv && isGV_with_GP(*gv)) for (i = 0; i < r->nvars; i++)
         if (r->vars[i].gv == (GV *)*gv && r->vars[i].reached && r->vars[i].name[0] == '$') {
             const set_t cells = lead(aTHX_ r, s, i);
-            write_cells(aTHX_ r, s, cells, as ? of_text(aTHX_ r, as) : with_type(aTHX_ r, contents(aTHX_ r, s, cells), STR));     /* (or it was called by its name) */
+            write_cells(aTHX_ r, s, cells, as ? of_text(aTHX_ r, as) : surely ? of_type(STR) : with_type(aTHX_ r, contents(aTHX_ r, s, cells), STR));
         }
 }
 
@@ -7733,7 +8054,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     op_t *k, *of = first;
     value_t v, fits, which = NOTHING_YET;
     blessing b;
-    set_t classes, names, codes = 0;
+    set_t classes, names, codes = 0, given_classes = 0;
     ways_in w;
     pin p;
     U32 i, n;
@@ -7785,7 +8106,11 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
             if (known_texts(aTHX_ r, limit(aTHX_ r, v, TEXTS), &texts)) classes = both(aTHX_ r, classes, texts);
             else any = TRUE;
         }
-        if (v.type & WILD) any = outside = TRUE;
+        if (v.type & WILD) {
+            const value_t given = { REF_, given_away(aTHX_ r, s) };
+            any = outside = TRUE;
+            given_classes = blessings(aTHX_ r, s, given).names;
+        }
         EACH(r, names, n, t) {
             SV *name = r->atoms[t].text;
             const char *at = SvPV_nolen(name), *colon = NULL, *c1;
@@ -7816,6 +8141,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                 w.stub = NULL;
                 find_method(aTHX_ r, s, class, name, FALSE, TRUE, &w);
                 if (w.misses && w.stub) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%" SVf " called", HvNAME(w.stub), SVfARG(name)));
+                else if (w.misses && v.type & WILD && has_atom(r, given_classes, c)) NOOP;      /* who says that it is one of these? */
                 else if (w.misses) is_lost(aTHX_ r, o, alone && !w.n, Perl_newSVpvf(aTHX_ "Can't locate object method \"%" SVf "\" via package \"%" SVf "\"", SVfARG(name), SVfARG(class)));
                 w.misses |= missed;
             }
@@ -7854,7 +8180,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         const sub_t *sub = j < w.n && !c_sub_of(aTHX_ w.at[j].cv, NULL) ? find_sub(r, w.at[j].cv) : NULL;
         if (j == w.n) got = unseen(aTHX_ r, way, args, o, want);
         else if (sub) {
-            if (w.at[j].as || (any && strEQ(GvNAME(CvGV(w.at[j].cv)), "AUTOLOAD"))) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
+            if (w.at[j].as || (any && strEQ(GvNAME(CvGV(w.at[j].cv)), "AUTOLOAD"))) set_autoload(aTHX_ r, way, GvSTASH(CvGV(w.at[j].cv)), w.at[j].as, FALSE);
             r->share = any;
             got = call_sub(aTHX_ r, way, code_for(aTHX_ r, w.at[j].cv, sub), &args, o, want);
         }
@@ -7887,12 +8213,21 @@ binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
                                           || o->type == OP_I_ADD || o->type == OP_I_SUBTRACT);
     items *is;
     value_t va, vb, v;
+    type_t ta, tb;
     if (!b) { no_rule(aTHX_ r, o); return NOTHING; }
     is = each_of(aTHX_ r, s, a, b->sibling);
     if (s->dead) return NOTHING;
-    va = taken(aTHX_ r, s, a, o, is[0], from_undef ? bad & ~UNDEFS : bad, may);
+    va = scalar_of(aTHX_ r, s, is[0]);
     if (!is_string) converted(aTHX_ r, s, is[0]);
-    vb = taken(aTHX_ r, s, b, o, is[1], bad, may);
+    vb = scalar_of(aTHX_ r, s, is[1]);
+    ta = look(r, s, va);
+    tb = look(r, s, vb);
+    if ((o->type == OP_EQ || o->type == OP_NE) && ta & (WILD | KNOWN) && tb & (WILD | KNOWN)) {     /* are they the same thing? */
+        ta = (ta & ~(WILD | KNOWN)) | STR;
+        tb = (tb & ~(WILD | KNOWN)) | STR;
+    }
+    takes(a, o, ta, from_undef ? bad & ~UNDEFS : bad, may);
+    takes(b, o, tb, bad, may);
     if (!is_string) converted(aTHX_ r, s, is[1]);
     v = of_type(sum_of(o->type, look(r, s, va), look(r, s, vb)));
     if (!is_assign) return result(aTHX_ r, s, o, v);
@@ -8430,6 +8765,8 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         }
     }
     put_name(aTHX_ r, s, MATCHED, ids);
+    r->matched_at = ++r->now;
+    for (i = 0; i < r->sets[ids].n; i++) r->atoms[r->sets[ids].at[i]].touched = r->now;
     if (by) {                                       /* read after the match, if there was one */
         taken(aTHX_ r, s, by, o, to, NOT_A_STRING, MAYBE_STRING);
         by->has |= DUAL;
@@ -8597,7 +8934,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         return any_number(aTHX_ r, entry_of(of_type(t & ~(WHOLE | FLOAT) ? INT | STR : INT)));
     }
     case OP_NULL:
-        if (loop_test(o)) return modifier(aTHX_ r, s, loop_test(o));
+        if (loop_test(o)) return modifier(aTHX_ r, s, loop_test(o), o->body_first);
         switch (o->was) {
         case OP_CONST: case OP_PUSHMARK: case OP_NEXTSTATE: case OP_DBSTATE: case OP_STUB:
             if (k) break;
@@ -8684,7 +9021,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (o->is_list && !(o->constant.type & REFS)) {
             const atom list = make(aTHX_ r, s, at_op(aTHX_ r, o, ARRAY, 0));
             U32 i;
-            for (i = 0; i < o->count && i <= MOST_AT; i++) push_value(aTHX_ r, s, list, o->constant, TRUE);
+            for (i = 0; i < o->count && i <= MOST_AT; i++) push_value(aTHX_ r, s, list, i < MOST_LIST && o->each[i].type ? o->each[i] : o->constant, TRUE);
             { const set_t made = cells_in(aTHX_ r, s, list); atom a; EACH(r, made, i, a) r->atoms[a].fixed = TRUE; }
             return one_value(aTHX_ r, refs_to(aTHX_ r, just(aTHX_ r, list)));
         }
@@ -9134,18 +9471,63 @@ is_safe(OPCODE type)
     }
 }
 
+/* What an op gives that cannot be read, where all the causes are wanted: anything. The ops in it may have more causes. */
+static items
+unread(pTHX_ rhei *r, state *s, op_t *o)
+{
+    const bool is_call = o->type == OP_ENTERSUB;            /* (the last op in it finds the sub) */
+    op_t *k = o->first;
+    if (is_call && k && !k->sibling) k = k->first;
+    for (; k && !s->dead; k = k->sibling) if (k->first && k->type != OP_RV2GV && (k->sibling || !is_call)) op(aTHX_ r, s, k);
+    if (s->dead) return NOTHING;
+    if (o->flags & OPf_MOD) return cells_at(aTHX_ r, just(aTHX_ r, WORLD), 0, 0);
+    return want_of(r, o) == G_LIST ? anything(aTHX_ r) : value(aTHX_ r, ANY);
+}
+
+/* The rule for an op where all the causes are wanted. One that cannot be read says so once. */
+static items
+try_rule(pTHX_ rhei *r, state *s, op_t *o)
+{
+    const state was = *s;
+    op_t *const caller = r->caller;
+    const op_t *const written = r->written;
+    frame *const f = r->frame;
+    pin *const pins = r->pins;
+    U8 *const enters = r->enters;
+    const bool share = r->share, widen = r->widen;
+    const int want = r->want, catching = r->catching, leaving = r->leaving, depth = r->depth;
+    if (!o->is_unread) {
+        const items is = rule(aTHX_ r, s, o);
+        if (!keep_cause(aTHX_ r)) return is;
+        o->is_unread = TRUE;
+    }
+    *s = was;
+    r->caller = caller;
+    r->written = written;
+    r->frame = f;
+    r->pins = pins;
+    r->enters = enters;
+    r->share = share;
+    r->widen = widen;
+    r->want = want;
+    r->catching = catching;
+    r->leaving = leaving;
+    r->depth = depth;
+    return unread(aTHX_ r, s, o);
+}
+
 static items
 op(pTHX_ rhei *r, state *s, op_t *o)
 {
     items is = NOTHING;
     const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);     /* (one that follows a reference says itself where it dies) */
-    if ((r->scratch && r->scratch->all > MOST_SCRATCH) || (r->memory && r->memory->all > MOST_SCRATCH)) give_up(aTHX_ r, "it takes too much memory to read");
-    if (r->work > MOST_WORK) give_up(aTHX_ r, "it takes too long to read");
+    if ((r->scratch && r->scratch->all > MOST_SCRATCH) || (r->memory && r->memory->all > MOST_SCRATCH)) too_much(aTHX_ r, "it takes too much memory to read");
+    if (r->work > MOST_WORK) too_much(aTHX_ r, "it takes too long to read");
     if (r->gave_up) s->dead = TRUE;
     if (s->dead || !o) return is;
     if (o->line) { r->line = o->line; r->file = o->file; }
     if (!is_plain && !is_safe(o->type)) may_die(aTHX_ r, s);
-    is = rule(aTHX_ r, s, o);
+    is = r->causes ? try_rule(aTHX_ r, s, o) : rule(aTHX_ r, s, o);
     if (r->gave_up) s->dead = TRUE;
     if (s->dead) return NOTHING;
     if (!is_plain && !is_safe(o->type)) may_die(aTHX_ r, s);
@@ -9230,7 +9612,7 @@ static void
 reach(pTHX_ rhei *r, SV *sv)
 {
     if (!sv || sv == &PL_sv_undef || r->gave_up || hv_exists(r->data_at, (const char *)&sv, sizeof(sv))) return;
-    if (r->ndata == MOST_DATA) { give_up(aTHX_ r, "too much data that was there before the program ran"); return; }
+    if (r->ndata == MOST_DATA) { too_much(aTHX_ r, "too much data that was there before the program ran"); return; }
     if (r->ndata == r->cap_data) {
         r->cap_data = r->cap_data ? r->cap_data * 2 : 256;
         Renew(r->data, r->cap_data, SV *);
@@ -9733,6 +10115,17 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
     if (any.set) any.type |= REF_;
     mark_taken(r, any.set);
     put_value(aTHX_ r, &s, WORLD, join(aTHX_ r, content(aTHX_ r, &s, WORLD), any));
+    {                                               /* a variable of a call that is over is gone, unless something leads to it */
+        new_walk(r);
+        walk_set(aTHX_ r, &s, content(aTHX_ r, &s, WORLD).set);
+        for (i = 0; i < r->nvars; i++) if (!r->vars[i].in_one && i != r->args) walk_set(aTHX_ r, &s, name_now(&s, r->vars[i].key));
+        for (i = 0; i < r->nvars; i++) if (r->vars[i].in_one) {
+            const atom own = r->vars[i].own, old = older(aTHX_ r, own);
+            s.map = without_leaf(aTHX_ r, s.map, r->vars[i].key);
+            if (r->seen[own] != r->epoch) s.map = without_leaf(aTHX_ r, s.map, own);
+            if (old >= r->seen_size || r->seen[old] != r->epoch) s.map = without_leaf(aTHX_ r, s.map, old);
+        }
+    }
     args = any_number(aTHX_ r, entry_of(content(aTHX_ r, &s, WORLD)));
     put_name(aTHX_ r, &s, MATCHED, both(aTHX_ r, name_now(&s, MATCHED), both(aTHX_ r, just(aTHX_ r, ABSENT), just(aTHX_ r, WORLD))));
     for (i = 0; i < sub->nowns; i++) put_name(aTHX_ r, &s, r->vars[sub->owns[i]].key, 0);
@@ -9750,6 +10143,7 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
         append(&object, args);
         args = object;
     }
+    if (sub->stash && strEQ(SvPVX(sub->name), "AUTOLOAD")) set_autoload(aTHX_ r, &s, sub->stash, NULL, TRUE);
     call_sub(aTHX_ r, &s, code_of(aTHX_ r, sub), &args, sub->tree, G_LIST);
 }
 
@@ -9774,12 +10168,16 @@ follow(pTHX_ rhei *r)
     Zero(&s, 1, state);
     r->sub_at = TAKE(&r->memory, r->nsubs + 1, sub_t *);
     for (sub = r->subs; sub; sub = sub->next) r->sub_at[sub->index] = sub;
+    for (sub = r->subs; sub; sub = sub->next) for (i = 0; i < sub->nsees; i++) r->vars[sub->sees[i]].seen = TRUE;
     world = new_leaf(aTHX_ r, NULL, WORLD);
     world->v = of_type(ANY);
     put(aTHX_ r, &s, world);
     put_name(aTHX_ r, &s, MATCHED, just(aTHX_ r, ABSENT));
     look_at_vars(aTHX_ r, &s);
     if (r->gave_up) return;
+    r->following = TRUE;
+    for (sub = r->subs; sub; sub = sub->next) if (!sub->is_main) for (i = 0; i < sub->nowns; i++) r->vars[sub->owns[i]].in_one = TRUE;
+    for (sub = r->subs; sub; sub = sub->next) for (i = 0; i < sub->nsees; i++) r->vars[sub->sees[i]].in_one = FALSE;
     for (i = 0; i < r->nvars; i++) if (r->vars[i].is_state && r->vars[i].reached && r->vars[i].name[0] != '&' && !name_now(&s, r->vars[i].key)) {
         r->atoms[r->vars[i].own].taken = TRUE;
         make(aTHX_ r, &s, r->vars[i].own);
@@ -9791,6 +10189,7 @@ follow(pTHX_ rhei *r)
             r->line = sub->line;
             r->file = sub->file;
             no_rule(aTHX_ r, sub->tree);
+            if (keep_cause(aTHX_ r)) sub->tree->type = OP_LEAVESUB;
         }
         if (sub->is_method && HvSTASH_IS_CLASS(sub->stash)) {
             const struct xpvhv_aux *aux = HvAUX(sub->stash);
@@ -9817,8 +10216,10 @@ follow(pTHX_ rhei *r)
             if (sub->is_main) {
                 state now = s;
                 read_sub(aTHX_ r, &now, sub, G_VOID);
+                (void)keep_cause(aTHX_ r);
             }
         read_all_shared(aTHX_ r);
+        (void)keep_cause(aTHX_ r);
     } while (r->shared_grew && !r->gave_up);
     for (sub = r->subs; sub; sub = sub->next)
         if (sub->was_read && !sub->is_main && strNE(SvPVX(sub->name), "END")) sub->is_main = TRUE;     /* read already */
@@ -9829,8 +10230,10 @@ follow(pTHX_ rhei *r)
                 if (!sub->is_main && !sub->is_module && (pass ? !sub->was_read || sub->is_loose : !sub->is_named)) {
                     sub->is_loose = TRUE;
                     read_loose(aTHX_ r, sub);
+                    (void)keep_cause(aTHX_ r);
                 }
             read_all_shared(aTHX_ r);
+            (void)keep_cause(aTHX_ r);
         } while ((r->ever_grew || r->shared_grew) && !r->gave_up);
 }
 
@@ -9935,8 +10338,14 @@ answer(pTHX_ rhei *r)
     SAVETMPS;
     if (!r->gave_up) gather(aTHX_ r);
     if (!r->gave_up) follow(aTHX_ r);
-    if (r->gave_up)
-        PerlIO_printf(Perl_error_log, "%s types not checked: %" SVf ".\n", PL_origfilename, SVfARG(r->gave_up));
+    if (r->gave_up || (r->causes && av_count(r->causes))) {
+        SSize_t i;
+        if (!r->causes) r->causes = newAV();
+        if (r->gave_up) av_push(r->causes, SvREFCNT_inc(r->gave_up));
+        else r->gave_up = newSVsv(*av_fetch(r->causes, 0, 0));
+        for (i = 0; i <= av_top_index(r->causes); i++)
+            PerlIO_printf(Perl_error_log, "%s types not checked: %" SVf ".\n", PL_origfilename, SVfARG(*av_fetch(r->causes, i, 0)));
+    }
     else {
         sub_t *sub;
         for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module) n += answer_for(aTHX_ r, sub->tree);
@@ -9958,6 +10367,14 @@ typedef struct {
 } my_cxt_t;
 START_MY_CXT
 
+/* What `use Devel::Rhei` is given: -causes, or the name of a function. */
+static void
+ask(pTHX_ rhei *r, SV *what)
+{
+    if (!strEQ(SvPV_nolen(what), "-causes")) av_push(r->asked, newSVsv(what));
+    else if (!r->causes) r->causes = newAV();
+}
+
 static void
 finish(pTHX_ rhei *r)
 {
@@ -9969,6 +10386,7 @@ finish(pTHX_ rhei *r)
     Safefree(r->sets);
     Safefree(r->set_index);
     Safefree(r->seen);
+    Safefree(r->seen_sets);
     SvREFCNT_dec(r->texts);
     SvREFCNT_dec(r->others);
     SvREFCNT_dec(r->data_at);
@@ -9982,6 +10400,7 @@ finish(pTHX_ rhei *r)
     SvREFCNT_dec(r->keep);
     SvREFCNT_dec(r->asked);
     SvREFCNT_dec(r->gave_up);
+    SvREFCNT_dec(r->causes);
     Safefree(r);
 }
 
@@ -10052,7 +10471,7 @@ import(const char *class, ...)
     int i;
   CODE:
     PERL_UNUSED_VAR(class);
-    if (MY_CXT.program) for (i = 1; i < items; i++) av_push(MY_CXT.program->asked, newSVsv(ST(i)));
+    if (MY_CXT.program) for (i = 1; i < items; i++) ask(aTHX_ MY_CXT.program, ST(i));
     if (PL_phase != PERL_PHASE_START || MY_CXT.program) XSRETURN_EMPTY;
     Newxz(r, 1, rhei);
     r->last_sub = &r->subs;
@@ -10063,8 +10482,9 @@ import(const char *class, ...)
     r->data_at = newHV();
     r->methods = newHV();
     r->var_index = newHV();
-    for (i = 1; i < items; i++) av_push(r->asked, newSVsv(ST(i)));
+    for (i = 1; i < items; i++) ask(aTHX_ r, ST(i));
     if (CopLINE(PL_curcop)) {       /* it is 0 for -M */
+        r->over = TRUE;
         r->line = CopLINE(PL_curcop);
         give_up(aTHX_ r, "it was loaded when part of the program had been read, so use -MDevel::Rhei");
     }

@@ -1,0 +1,180 @@
+# ABOUTME: What the core modules showed: findings that were false, and those that must stay.
+# ABOUTME: Of a value from outside nothing is said, also if the program gave it away before.
+use v5.44;
+use Test2::V0;
+use lib 't/lib';
+use Run;
+
+finds 'sub keep { $_[0][0] = $_[1] } sub f { my $x = shift; keep($x, undef) } sub g { return "a" . shift }', '', 'an undef that was kept outside';
+finds 'sub keep { $_[0][0] = $_[1] } sub f { my $x = shift; keep($x, "abc") } sub g { return 1 + shift }',   '', 'a word that was kept outside';
+finds 'sub keep { $_[0][0] = $_[1] } sub f { my $x = shift; keep($x, "abc") } sub g { return shift->{a} }',  '', 'and as a reference';
+finds 'sub keep { $_[0][0] = $_[1] } sub f { my $x = shift; keep($x, []) } sub g { return 1 + shift }',      '', 'a reference that was kept outside';
+
+finds "sub f {\n my \$x; return \$x . 1 }", q{certain: Use of uninitialized value $x in concatenation (.) or string at FILE line 3.}, 'one of its own is still found';
+
+finds <<~'P', '', 'AUTOLOAD that nothing calls has a name';
+    package P; our $AUTOLOAD;
+    sub AUTOLOAD { my $n = $AUTOLOAD; $n =~ s/^.*:://; return $_[0]{$n} }
+    sub DESTROY { }
+    P
+
+is_types <<~'P', { 3 => 'Str' }, 'and that is a string';
+    package P; our $AUTOLOAD; sub DESTROY { }
+    sub AUTOLOAD { PROBE($AUTOLOAD) }
+    P
+
+finds q{sub ok { shift->{ok} } sub num { shift->{num} } sub f { my $self = shift; if ($self->num) { return $self->ok } return 1 }}, q{}, q{a `my` that gets its value at once, in a sub that may call itself};
+finds q{sub ok { shift->{ok} } sub num { shift->{num} } sub f { my ($self) = @_; if ($self->num) { return $self->ok } return 1 }}, q{}, q{and one in a list};
+finds "sub ok { shift->{ok} } sub f { my \$n;\n my \$self = shift; \$self->ok; return \"a\$n\" }",
+    q{certain: Use of uninitialized value $n in concatenation (.) or string at FILE line 3.}, q{and one that gets none};
+
+# ---- what a test proved, after a call
+
+is_types <<~'P', { 5 => 'Str', 7 => 'Str | Undef' }, 'a call that runs another match gives the groups back, one that may run the same match does not';
+    sub other { return "zz" =~ m{(q)|z} }
+    sub walk { my ($t, $n) = @_; $t =~ m{x(\d)|y} or return; return unless defined $1;
+    other();
+    PROBE($1);
+    walk("y", 0) if $n;
+    PROBE($1); return }
+    walk("x1", 1);
+    P
+
+is_types <<~'P', { 4 => 'Str | Undef' }, 'the same match, by way of a reference in another sub';
+    my $again; sub step { $again->("y", 0); return }
+    sub walk { my ($t, $n) = @_; $t =~ m{x(\d)|y} or return; return unless defined $1; step() if $n;
+    PROBE($1); return }
+    $again = \&walk; walk("x1", 1);
+    P
+
+is_types <<~'P', { 4 => 'Str', 6 => 'Str' }, 'a group that always takes part';
+    sub walk { my ($t, $n) = @_; $t =~ m{(x|y)} or return;
+    walk("y", 0) if $n;
+    PROBE($1);
+    { "zz" =~ m{(q)|z} }
+    PROBE($1); return }
+    walk("x1", 1);
+    P
+
+is_types <<~'P', { 3 => 'Str', 4 => 'Str | Undef' }, 'a block gives the groups back too, but not if it runs the same match';
+    my $t = "x1"; for my $n (1, 2) { "x2" =~ m{x(\d)|y} or die; defined $1 or die; { "zz" =~ m{(q)|z} }
+    PROBE($1); } sub w { my ($s, $n) = @_; $s =~ m{x(\d)|y} or return; defined $1 or return; { w("y", 0) if $n }
+    PROBE($1); return } w("x1", 1);
+    P
+
+is_types <<~'P', { 5 => 'Int', 7 => 'Int | Undef' }, 'an element, after a sub that does not write it and one that does';
+    my %h = @ARGV ? (a => 1, b => undef) : (a => undef, b => 2); my $k = @ARGV ? "a" : "b"; my $n = 0;
+    sub count { $n++; return } sub lose { $h{$k} = undef if $n > 1; return }
+    die unless defined $h{$k}; count();
+    PROBE($h{$k});
+    lose();
+    PROBE($h{$k});
+    P
+
+finds <<~'P', '', 'a variable that a sub makes anew each time, where subs call each other through objects of any class';
+    sub dirs { my ($x, $y); $x = "a"; $y = "b"; return ($x, $y) }
+    sub one { my $o = shift; my ($p, $q) = dirs(); $o->two; return "$p$q" }
+    sub two { my $o = shift; my $c; $c = shift  ? "c" : "d"; $o->one; my ($p) = dirs(); return "$c$p" }
+    P
+
+# ---- what a sub that nothing calls gets may be what the program gave away, but nobody says so
+
+finds q{our @E = ("abc"); our %T = (ALL => \@E); sub f { my $d = shift; return grep { $_->{fail} } @{ $d->{e} } }}, q{}, q{an element of what may be an array of the program};
+finds q{our $r = qr{x}; sub f { return shift->name }}, q{}, q{a method of what may be a pattern of the program};
+finds "our \$r = qr{x};\nsub f { return \$r->name }", q{possible: Can't locate object method "name" via package "Regexp" at FILE line 3.}, q{and the pattern itself is still found};
+finds "our \@E = (\"abc\");\nsub f { return \$E[0]{fail} }", q{possible: Can't use string ("abc") as a HASH ref at FILE line 3.}, q{and the array itself};
+
+# ---- and what the program itself shows
+
+is_types <<~'P', { 4 => 'Int, Int', 6 => 'Int | Undef', 8 => 'Str, Int | Undef' }, 'the body of do { } while runs once at least';
+    my ($c, $d, $e); my $n = @ARGV;
+    do { $c = $n } while ($n-- > 0); do { $d = 2 } until $n < 3;
+    PROBE($c, $d);
+    $e = 1 while $n-- > 2;
+    PROBE($e);
+    my ($x, $y); do { $x .= "a"; $x =~ m{(b)}; $y = 1 if $n > 5 } while $n-- > 0 && $x;
+    PROBE($x, $y);
+    P
+
+is_types <<~'P', { 6 => 'Str', 9 => 'Str | Undef' }, 'a comment after a group in a pattern';
+    my $t = "ab";
+    $t =~ m{(a*)   # what (it)? takes
+        b
+    }x or die;
+    PROBE($1);
+    $t =~ m{(z)   # ?
+        ? a}x;
+    PROBE($1);
+    P
+
+finds "sub f { my (\$e, \$v, \$o) = \@_[0 .. 2]; \$o ||= 0; return 1 + \$o } sub g { return f(\"a b\", 1) }", q{}, q{a slice of known places, written as a range};
+
+is_types <<~'P', { 4 => 'Str', 5 => 'Str, Int', 7 => 'Str, Undef', 9 => 'Str', 10 => 'Str', 12 => 'Undef', 14 => 'Str', 15 => 'Str', 16 => 'Str', 17 => 'Str' }, 'what a test of the number of elements tells';
+    my @a = @ARGV;
+    die if @a < 1;
+    PROBE($a[0]);
+    if (@a == 3) { PROBE($a[2], scalar @a) }
+    if (@a <= 2) {
+        PROBE($a[0], $a[2]);
+    }
+    if (@a != 2) { PROBE($a[0]) }
+    else { PROBE($a[1]) }
+    if (@a > 3) { }
+    else { PROBE($a[3]) }
+    my @b = @ARGV;
+    if (@b >= 2) { PROBE($b[1]) }
+    if (@b > 1) { } elsif (@b) { PROBE($b[0]) }
+    if (@b == 0) { } else { PROBE($b[0]) }
+    if (!(@b < 2)) { PROBE($b[1]) }
+    P
+
+finds 'sub f { die if @_ < 2; push @_, undef if @_ < 3; push @_, $_[1] if @_ < 4; push @_, {} while @_ < 6; return $_[1] ne $_[3] }', q{}, q{arguments put on the end if they are missing};
+finds 'sub f { my @e; foreach my $x (@_) { if (ref($x || q{}) eq q{ARRAY}) { push @e, @$x } elsif (ref($x // 0) eq q{HASH}) { push @e, %$x } } return @e } f(q{a});', q{}, q{ref($x || "") is of $x};
+
+# ---- calls that share a state, as those of a sub that nothing calls do
+
+is_types <<~'P', { 6 => 'Int' }, 'a sub that is read for calls nobody sees, and calls itself';
+    sub f {
+        my $new;
+        return 1 if !$_[0];
+        $new = 5; f();
+        PROBE($new);
+    }
+    P
+
+finds 'sub f { my $x = shift; my $new; return 1 if !$x; $new = [1]; f($x - 1); return bless $new }', q{}, q{its variable, after an inner call that left before it had a value};
+finds 'sub mr { my ($p, $t) = @_; my $y = $t->{type}; return $p->cf->new } sub cf { my () = @_ } sub new { return bless({}, shift)->_i(@_) } sub _i { return $_[0] }', q{}, q{the arguments of one sub are not those of another that the same call may run};
+is_types 'sub note { return } ' . join( ' ', map "sub n$_ { my \$l; note(\$_[0]); \$l = 3; note(1); PROBE(\$l); return \$l + 1 } n$_(\$_) for 1, 2;", 1 .. 30 ), { 2 => join '|', ('Int') }, q{what a sub has for itself is as before after a call of a sub that is called often};
+
+# ---- == of two references asks if they are the same thing
+
+finds "my \$x = [];\nmy \$y = \$ARGV[0] ? \$x : {};\nprint 1 if \$x == \$y;\nprint 2 if \\&main::f != \$y; sub f { }", q{}, q{two references};
+finds "my \$x = [];\nprint 1 if \$x == 3;",  q{certain: Reference $x used as a number in numeric eq (==) at FILE line 3.}, q{a reference and a number};
+finds "sub f { my \$x = [];\nreturn \$x == shift }",  q{}, q{and what may be one};
+finds "my \$x = [];\nprint 1 if \$x == undef;",  q{certain: Reference $x used as a number in numeric eq (==) at FILE line 3.} . "\n" . q{certain: Use of uninitialized value in numeric eq (==) at FILE line 3.}, q{and undef};
+
+# ---- what cannot be read, and all the causes of that
+
+gives_up 'my $x = "a"; $x = eval "1"; $x = reset "z";', 'no rule for entereval at FILE line 2', 'only the first cause is said';
+
+sub causes ( $code, $want, $name ) {
+    my ( undef, $err, $status ) = Run::run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei=PROBE,-causes' );
+    is( [ $err =~ /^FILE types not checked: (.*)\.$/mg ], $want, $name );
+    unlike( $err, qr/types OK|PROBE\(|syntax OK|^(?:certain|possible)/m, "$name: and nothing else is said" );
+    is( $status >> 8, 2, "$name: status 2" );
+}
+causes "my \$x = eval '1';\nreset 'z';\nmy \$y = 1 + undef;\nPROBE(\$y);", [ 'no rule for entereval at FILE line 2', 'no rule for reset at FILE line 3' ], 'two causes';
+causes "sub f { eval '1' }\nf();\nf();\nreset 'z';", [ 'no rule for entereval at FILE line 2', 'no rule for reset at FILE line 5' ], 'a cause in a sub is said once';
+causes "sub f { eval '1' }\nsub g { reset 'z' }", [ 'no rule for entereval at FILE line 2', 'no rule for reset at FILE line 3' ], 'in subs that nothing calls';
+causes "my \$x = eval(eval('1') . 'a');", ['no rule for entereval at FILE line 2'], 'one in another, on one line';
+causes "my \$x = eval(reset('z'));", [ 'no rule for entereval at FILE line 2', 'no rule for reset at FILE line 2' ], 'one in another';
+causes "/a(?{ 1 })/;\nreset 'z';", [ 'code in a pattern at FILE line 2', 'no rule for reset at FILE line 3' ], 'one that shows while perl compiles';
+{
+    my ( undef, $err ) = Run::run_perl( "use v5.44;\nmy \$x = 1; PROBE(\$x);", '-c', '-MDevel::Rhei=PROBE,-causes' );
+    is $err, "PROBE(Int) at FILE line 2.\nFILE types OK\nFILE syntax OK\n", 'and without a cause the answer is as always';
+}
+
+causes "sub f :lvalue { my \$x }\nsub g { reset 'z' }\neval '1';", [ 'no rule for leavesublv at FILE line 2', 'no rule for entereval at FILE line 4', 'no rule for reset at FILE line 3' ], 'a sub that cannot be read at all, and what follows';
+causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is made at run time at FILE line 4'], 'a call has one cause';
+
+done_testing;

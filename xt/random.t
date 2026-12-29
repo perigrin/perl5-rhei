@@ -193,7 +193,31 @@ sub pattern_expr ($l) {
     return '((() = ' . subject() . ' =~ m{' . pattern() . '}g)[0])';
 }
 
+my $walks = 0;    # subs that may come to their own match again, with another text
+
+sub walk_statement () {
+    my $name  = 'w' . ++$walks;
+    my $text  = sub { '"' . pick(qw(a b c ab)) . '"' };
+    my $it    = pick( '$1', '$1', '$2', '$+', '$l1[$n]', '$n1{$t}' );
+    my $again = "$name(" . $text->() . ', 0)';
+    my $other = pick( $text->() . ' =~ m{(c)|a|b}', $text->() . ' =~ m{(a|b)}', '$l1[$n] = undef', '$n1{$t} = undef', '1' );
+    my $call  = pick( $again, "&{\\&$name}(" . $text->() . ', 0)', "${name}by()", "${name}by()", $other, "{ $other }", "{ $again }", "for my \$i (1, 2) { $again }", "eval { $again; 1 }" );
+    my $by    = pick( $again, $again, "for (1, 2) { $again }", $other =~ m{\$[nt]\b} ? $again : $other );
+    my $match = '$t =~ m{' . pick( '(a)|b|c', '(a)|(b)|c', '(a|b|c)', '(?:(a)|b)c?' ) . '}';
+    return "sub ${name}by { $by" . pick( '', '; return' ) . " }\nsub $name { my (\$t, \$n) = \@_;\n$match or return;\ndefined($it) or return;\nPROBE($it);\n"
+        . ( $call =~ /^for|^\{/ ? "if (\$n) { $call }\n" : "$call if \$n;\n" ) . "PROBE($it);\nreturn }\n$name(" . $text->() . ', ' . pick( 0, 1, 1 ) . ");\n$name(" . $text->() . ", 1);\n";
+}
+
+# What a test proved of a group or a part, and a call or a block that may write it, or match again
+sub kept_statement () {
+    return walk_statement() if rand() < .5;
+    my $it    = pick( qw($1 $1 $1 $2 $+{a}), part(), part(), pick(@VARS) );
+    my $again = pick( call_to( $main . "f" . pick( 1, 2, 3 ) ), call_to( $main . "f" . pick( 1, 2, 3 ) ), "{ " . subject() . " =~ m{" . pattern() . "} }", "\$rf->(" . pick(@VARS) . ")" );
+    return "if ((" . subject() . ") =~ m{" . pattern() . "} and defined($it)) {\nPROBE($it);\n$again;\nPROBE($it);\n}\n";
+}
+
 sub pattern_statement () {
+    return kept_statement() if rand() < .15;
     my $way  = int rand 14;
     my $seen = 'PROBE(' . join( ', ', @CAPTURES, 'scalar(@{^CAPTURE})' ) . ");\n";
     my $of   = subject() . ' =~ m{' . pattern() . '}';
@@ -418,6 +442,7 @@ sub unsaid ($code) {
             for my $said (@Run::SAID) {
                 my @turns = split /^real $line: *$/m, $said;
                 shift @turns;
+                pop @turns if @turns && $turns[-1] !~ m{\S};      # perl itself was stopped there
                 push @unsaid, "line $line: certain, but perl does not say: $what" if grep { index( $_, "$what at FILE line $line" ) < 0 && index( $_, "$what (perhaps" ) < 0 } @turns;
             }
             next;

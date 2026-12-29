@@ -3,7 +3,7 @@
 package Devel::Rhei;
 use v5.44;
 
-our $VERSION = '0.002';
+our $VERSION = '0.003';
 
 # XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
 {
@@ -160,6 +160,24 @@ C<Num> of C<Str>, C<False> of C<DualVar>, and C<ArrayRef>, C<HashRef> and C<Code
 this is what any of its items may have.
 
 A type may be wider than what can be there. It is never meant to be narrower: that is a bug, so please report it.
+
+=head1 SEEING ALL THE CAUSES
+
+The answer C<types not checked> gives the first cause only. The option C<-causes> goes on after it, and prints them all:
+
+    $ cat -n sum.pl
+         1  use v5.44;
+         2  my $sum = eval "2 + $ARGV[0]";
+         3  reset "a-z";
+         4  say $sum;
+
+    $ perl -c -MDevel::Rhei=-causes sum.pl
+    sum.pl types not checked: no rule for entereval at sum.pl line 2.
+    sum.pl types not checked: no rule for reset at sum.pl line 3.
+
+What cannot be read is then taken for something that gives any value, so nothing else is said about the program. Each
+operator gives one cause at most. It does not show causes in code that it cannot find because of another cause, or
+after it came to the limit of its time or memory.
 
 =head1 LIMITS
 

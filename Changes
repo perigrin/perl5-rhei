@@ -1,5 +1,10 @@
 Revision history for Devel-Rhei
 
+0.003   not released
+        - Says nothing about a value that comes from outside, also if the program gave it away before
+        - A sub that calls itself no longer writes over the variables of the call that it is in
+        - The option -causes prints all that a program has that cannot be read
+
 0.002   not released
         - Reads arrays, hashes, references, closures, signatures, @_, objects, classes, patterns and subs of modules
         - Has rules for most functions of perl, and for common subs that are written in C
