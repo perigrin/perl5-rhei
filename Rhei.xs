@@ -293,6 +293,8 @@ typedef struct {
     pin *pins;
     const struct leaf **ever;       /* by its number: all that anything ever has */
     U32 cap_ever;
+    HV *perls;                      /* see is_perls */
+    UV work;                        /* how many members the sets had that were joined */
     bool ever_grew, shared_grew;
     bool share;                     /* the next call is one of many whose arguments are not known: they are read as one */
     int want;                       /* the context of the sub or eval that is read */
@@ -516,6 +518,7 @@ both(pTHX_ rhei *r, set_t a, set_t b)
             else { all[n++] = ma.at[i++]; j++; }
         }
     }
+    r->work += n;
     c = set_of(aTHX_ r, all, n);
     if (all != few) Safefree(all);
     r->unions[slot].a = a; r->unions[slot].b = b; r->unions[slot].both = c;
@@ -733,6 +736,7 @@ glob_var(pTHX_ rhei *r, GV *gv, char sigil)
 /* shortcut: a defer block is read again for each place that leaves it, which is slow for one in another in another.
  * Join the states that leave with the same blocks to run when a real program comes to this. */
 #define MOST_SCRATCH ((size_t)512 << 20)
+#define MOST_WORK ((UV)1 << 30)          /* some seconds */
 #define DEEPEST 1000    /* the copy and the rules call themselves for each level of the program */
 
 /* Which groups take part in each match? A group in one of several ways or that may be there no times does not. What this
@@ -1671,6 +1675,15 @@ captured(pTHX_ const rhei *r, const state *s, U32 which)
     return of_type(t);
 }
 
+/* A weak reference may be undef at any time. */
+static value_t
+if_weak(const rhei *r, atom cell, value_t v)
+{
+    while (r->atoms[cell].how == BY_OLD) cell = (atom)r->atoms[cell].a;
+    if (r->atoms[cell].weak && v.type & REFS) v.type |= UNDEF;
+    return v;
+}
+
 static value_t
 content(pTHX_ rhei *r, const state *s, atom cell)
 {
@@ -1696,9 +1709,9 @@ content(pTHX_ rhei *r, const state *s, atom cell)
             const leaf *there = c == ABSENT ? NULL : find(s->map, c);
             v = join(aTHX_ r, v, there ? there->v : of_type(UNDEF));
         }
-        return wide(aTHX_ r, s, v);
+        return if_weak(r, cell, wide(aTHX_ r, s, v));
     }
-    return l ? cell == WORLD ? l->v : wide(aTHX_ r, s, l->v) : of_type(r->atoms[cell].how == BY_OLD ? NONE : UNDEF);     /* (there may be no older one) */
+    return l ? cell == WORLD ? l->v : if_weak(r, cell, wide(aTHX_ r, s, l->v)) : of_type(r->atoms[cell].how == BY_OLD ? NONE : UNDEF);     /* (there may be no older one) */
 }
 
 static void
@@ -3271,6 +3284,14 @@ from_qr(const rhei *r, atom a)
     return r->atoms[a].kind == CELL && r->atoms[a].how == BY_OP && (INT2PTR(const op_t *, r->atoms[a].a))->type == OP_QR ? INT2PTR(const op_t *, r->atoms[a].a) : NULL;
 }
 
+static bool
+is_qr(const rhei *r, atom a)                /* or one that was there before the program ran */
+{
+    if (from_qr(r, a)) return TRUE;
+    while (r->atoms[a].how == BY_OLD) a = (atom)r->atoms[a].a;
+    return r->atoms[a].kind == CELL && r->atoms[a].how == BY_SV && SvTYPE(INT2PTR(const SV *, r->atoms[a].a)) == SVt_REGEXP;
+}
+
 /* The type of a value, with what its references lead to. */
 static type_t
 look(const rhei *r, const state *s, value_t v)
@@ -3282,7 +3303,7 @@ look(const rhei *r, const state *s, value_t v)
         const leaf *l;
         const int kind = r->atoms[a].kind;
         if (kind == TEXT || v.type & WILD) continue;
-        if (from_qr(r, a)) { t |= QR_; continue; }
+        if (is_qr(r, a)) { t |= QR_; continue; }
         l = find(s->map, a);
         if (kind == FIELDS) { t |= OBJ; continue; }
         if (!l || !l->classes || has_atom(r, l->classes, ABSENT))
@@ -3407,8 +3428,9 @@ that_is(pTHX_ rhei *r, value_t v, bool is_true, bool by_text)
         U32 i;
         atom a;
         EACH(r, texts, i, a) {
-            const char *text = SvPV_nolen(r->atoms[a].text);
-            const bool is_false = !*text || strEQ(text, "0");
+            STRLEN len;
+            const char *text = SvPV(r->atoms[a].text, len);
+            const bool is_false = !len || (len == 1 && *text == '0');
             if (is_false != is_true || strEQ(text, "-0")) kept = both(aTHX_ r, kept, just(aTHX_ r, a));      /* (-0 is false as a number) */
         }
         if (!kept) v = limit(aTHX_ r, v, ~(type_t)(TEXTS & ~BOOL_ & ~DUAL));
@@ -3955,6 +3977,7 @@ holders(pTHX_ rhei *r, state *s, op_t *o)
     if (o->var < 0) return follow_ref(aTHX_ r, s, o, is_hash(o) ? HASH : ARRAY);
     if (r->vars[o->var].perls) { give_up(aTHX_ r, "no rule for %s", r->vars[o->var].name); return NOTHING; }
     to = things_of(aTHX_ r, s, o);
+    if (r->sets[to].n && r->atoms[r->sets[to].at[0]].is_stash) { give_up(aTHX_ r, "a use of the names of a package"); return NOTHING; }
     return cells_at(aTHX_ r, to, r->vars[o->var].key, just(aTHX_ r, r->vars[o->var].key));
 }
 
@@ -4797,16 +4820,16 @@ test_count(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes, items *i
     items is;
     value_t v;
     set_t is_n, texts;
-    IV than;
+    NV than;
     U32 i;
     atom t;
     if (!b || !is_holder(a) || is_hash(a) || b->type != OP_CONST || !known_texts(aTHX_ r, b->constant, &texts) || r->sets[texts].n != 1 || !(b->constant.type & INT)) return FALSE;
-    than = SvIV(sv_mortalcopy(r->atoms[r->sets[texts].at[0]].text));
+    than = SvNV(sv_mortalcopy(r->atoms[r->sets[texts].at[0]].text));
     is = op(aTHX_ r, s, a);
     v = s->dead ? NOTHING_YET : scalar_of(aTHX_ r, s, is);
     if (s->dead || !known_texts(aTHX_ r, v, &is_n)) may_be = may_not = TRUE;
     else EACH(r, is_n, i, t) {
-        const IV n = SvIV(sv_mortalcopy(r->atoms[t].text));
+        const NV n = SvNV(sv_mortalcopy(r->atoms[t].text));
         const bool so = o->type == OP_EQ ? n == than : o->type == OP_NE ? n != than : o->type == OP_LT ? n < than : o->type == OP_GT ? n > than : o->type == OP_LE ? n <= than : n >= than;
         if (so) may_be = TRUE; else may_not = TRUE;
     }
@@ -5179,7 +5202,7 @@ has_unstack(const op_t *body)       /* the body of a loop ends in one, and that 
 }
 
 /* What a foreach goes over: some items, or an array, which is read again each time. */
-typedef struct { const op_t *enter; items over; items array; } rounds;
+typedef struct { const op_t *enter; items over; items array; bool is_indexed; } rounds;
 
 /* The variables of a foreach get their next items. */
 static void
@@ -5193,10 +5216,11 @@ next_items(pTHX_ rhei *r, state *s, const rounds *each)
         const int var = v ? enter->more[v - 1] : enter->var;
         entry e = NO_ENTRY;
         set_t cells;
-        for (i = 0; i < l->n; i++) if (i % n == v) e = join_entries(aTHX_ r, &e, &l->at[i]);
-        for (i = 0; i < 2 && l->more; i++)
+        if (each->is_indexed) e = v ? list_any(aTHX_ r, l) : entry_of(of_type(INT));       /* builtin::indexed */
+        else for (i = 0; i < l->n; i++) if (i % n == v) e = join_entries(aTHX_ r, &e, &l->at[i]);
+        for (i = 0; i < 2 && l->more && !each->is_indexed; i++)
             if (n != 2 || l->parity == 3 || ((l->n + i) & 1) == v) e = join_entries(aTHX_ r, &e, &l->rest[i]);
-        if (v && !(n == 2 && l->parity == 1) && !(!l->more && l->n == l->always && l->n % n == 0)) {
+        if (v && !each->is_indexed && !(n == 2 && l->parity == 1) && !(!l->more && l->n == l->always && l->n % n == 0)) {
             const entry none = entry_of(of_type(UNDEF));    /* the last round may have too few */
             e = join_entries(aTHX_ r, &e, &none);
         }
@@ -5263,6 +5287,7 @@ over_what(pTHX_ rhei *r, state *s, op_t *enter, rounds *each, bool *may_skip)
     op_t *k = enter->first, *one = NULL;
     int i;
     each->enter = enter;
+    each->is_indexed = FALSE;
     each->over = each->array = NOTHING;
     *may_skip = TRUE;
     while (k && (k->type != OP_NULL || k->was != OP_LIST)) k = k->sibling;
@@ -5330,6 +5355,7 @@ loop(pTHX_ rhei *r, state *s, op_t *o)
         if (!l) { no_rule(aTHX_ r, enter); return NOTHING; }
         if (l->first->type == OP_ITER && l->first->private & OPpITER_REFALIAS) { give_up(aTHX_ r, "a foreach that aliases by reference"); return NOTHING; }
         if (!over_what(aTHX_ r, s, enter, &each, &may_skip)) return s->dead ? NOTHING : anything(aTHX_ r);
+        each.is_indexed = l->first->type == OP_ITER && l->first->private & OPpITER_INDEXED;
         depth = DEPTH(s);                       /* (a `local` in the list lasts longer) */
         if (o->has_match) keep_name(aTHX_ r, s, MATCHED);
         for (i = -1; i < enter->nmore; i++) keep_name(aTHX_ r, s, r->vars[i < 0 ? enter->var : enter->more[i]].key);
@@ -6372,13 +6398,27 @@ with_handle(pTHX_ rhei *r, state *s, op_t *o, const char *kinds, bool is_made)
         const list_t *l = read_list(aTHX_ r, s, *is);
         const type_t t = of_list(aTHX_ r, s, l) | MAYBE_NONE(l);
         if (o->type == OP_OPEN && ++n == 2 && !only_reads && t & (WILD | KNOWN)) { give_up(aTHX_ r, "open on a reference"); return FALSE; }     /* what is written goes to a variable */
-        if (*kinds == 'w') { if (is->last) write_item(aTHX_ r, s, is->last, of_type(STR)); }
-        else if (*kinds) takes(k, o, t, *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);
+        if (*kinds == 'w') { if (is->last) write_item(aTHX_ r, s, is->last, with_type(aTHX_ r, scalar_of(aTHX_ r, s, *is), STR)); }         /* (or it was not read) */
+        else if (*kinds && !(o->type == OP_OPEN && k->type == OP_UNDEF && !k->first)) takes(k, o, t, *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);        /* (undef: a file without a name) */
         if (*kinds == 'n') converted(aTHX_ r, s, *is);
         if (*kinds && kinds[1] != '*') kinds++;
     }
     may_die(aTHX_ r, s);
     return !s->dead;
+}
+
+/* <> may go on to the next file. */
+static void
+next_file(pTHX_ rhei *r, state *s)
+{
+    int i;
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].gv == PL_argvgv && r->vars[i].reached) {
+        const set_t to = lead(aTHX_ r, s, i);
+        U32 n;
+        atom a;
+        if (r->vars[i].name[0] == '$') write_cells(aTHX_ r, s, to, with_type(aTHX_ r, contents(aTHX_ r, s, to), STR));
+        else if (r->vars[i].name[0] == '@') EACH(r, to, n, a) if (a != WORLD && a != ABSENT) lose_any(aTHX_ r, s, a);
+    }
 }
 
 /* <$fh>. That of ARGV takes the names of the files out of @ARGV. */
@@ -6390,16 +6430,7 @@ read_line(pTHX_ rhei *r, state *s, op_t *o)
     if (!k) return NOTHING;
     use_handle(aTHX_ r, s, o, k, FALSE);
     if (s->dead || r->gave_up) return NOTHING;
-    if (k->type != OP_GV || (GV *)k->callee == PL_argvgv) {
-        int i;
-        for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].gv == PL_argvgv && r->vars[i].reached) {
-            const set_t to = lead(aTHX_ r, s, i);
-            U32 n;
-            atom a;
-            if (r->vars[i].name[0] == '$') write_cells(aTHX_ r, s, to, with_type(aTHX_ r, contents(aTHX_ r, s, to), STR));
-            else if (r->vars[i].name[0] == '@') EACH(r, to, n, a) if (a != WORLD && a != ABSENT) lose_any(aTHX_ r, s, a);
-        }
-    }
+    if (k->type != OP_GV || (GV *)k->callee == PL_argvgv) next_file(aTHX_ r, s);
     if (want_of(r, o) == G_LIST) return any_number(aTHX_ r, entry_of(v));
     return result(aTHX_ r, s, o, with_type(aTHX_ r, v, UNDEF));
 }
@@ -6413,7 +6444,10 @@ file_rule(pTHX_ rhei *r, state *s, op_t *o)
     switch (o->type) {
     case OP_OPEN: case OP_SYSOPEN: case OP_OPEN_DIR:
         return with_handle(aTHX_ r, s, o, o->type == OP_SYSOPEN ? "snn" : "s*", TRUE) ? value(aTHX_ r, INT | BOOL_ | UNDEF) : NOTHING;
-    case OP_CLOSE: case OP_EOF: case OP_CLOSEDIR: case OP_BINMODE: case OP_SEEK: case OP_SYSSEEK: case OP_TRUNCATE: case OP_FLOCK: case OP_REWINDDIR: case OP_SEEKDIR:
+    case OP_EOF:
+        if (o->flags & OPf_SPECIAL) next_file(aTHX_ r, s);         /* eof() */
+        /* FALLTHROUGH */
+    case OP_CLOSE: case OP_CLOSEDIR: case OP_BINMODE: case OP_SEEK: case OP_SYSSEEK: case OP_TRUNCATE: case OP_FLOCK: case OP_REWINDDIR: case OP_SEEKDIR:
         return with_handle(aTHX_ r, s, o, o->type == OP_BINMODE ? "s" : "nn", FALSE) ? result(aTHX_ r, s, o, of_type(STR | BOOL_ | INT | UNDEF)) : NOTHING;
     case OP_FILENO: case OP_TELL: case OP_TELLDIR: case OP_GETC: case OP_SYSWRITE:
         return with_handle(aTHX_ r, s, o, "snn", FALSE) ? result(aTHX_ r, s, o, of_type(o->type == OP_TELL ? INT : STR | UNDEF)) : NOTHING;
@@ -6428,9 +6462,12 @@ file_rule(pTHX_ rhei *r, state *s, op_t *o)
         if (k && !with_handle(aTHX_ r, s, o, "", FALSE)) return NOTHING;
         return is_list ? any_number(aTHX_ r, entry_of(of_type(INT | STR))) : value(aTHX_ r, BOOL_);
     case OP_GLOB: case OP_BACKTICK:
-        is = op(aTHX_ r, s, k);
-        if (s->dead) return NOTHING;
-        taken(aTHX_ r, s, k, o, is, NOT_A_STRING, MAYBE_STRING);
+        for (; k; k = k->sibling) {
+            if (k->type == OP_PUSHMARK || k->type == OP_GV || (k->type == OP_NULL && !k->first)) continue;
+            is = op(aTHX_ r, s, k);
+            if (s->dead) return NOTHING;
+            taken(aTHX_ r, s, k, o, is, NOT_A_STRING, MAYBE_STRING);
+        }
         return is_list ? any_number(aTHX_ r, entry_of(of_type(STR))) : result(aTHX_ r, s, o, of_type(STR | UNDEF));
     default:                                         /* -e and its like */
         if (k && k->type != OP_GV) {
@@ -6489,7 +6526,7 @@ try_block(pTHX_ rhei *r, state *s, op_t *o)
 
 /* ---- subs that are written in C, and a few in Perl that look at more than a program can say, by their names */
 
-/* takes: a letter for each argument, or a * for all that come: n a number, s a string, a anything, w it is written.
+/* takes: a letter for each argument, or a * for all that come: n a number, s a string, a anything, w it is written, W the same if another one follows.
  * how: what comes back. = is `gives`, e one of the elements, l any of them, f and so on: see run_c_sub. */
 typedef struct { const char *name, *takes; char how; type_t gives; } c_sub;
 
@@ -6512,7 +6549,7 @@ c_sub_of(pTHX_ const CV *cv, GV *gv)
         { "List::Util::reduce", "", 'r', NONE }, { "List::Util::reductions", "", 'R', NONE },
         { "Scalar::Util::looks_like_number", "a", '=', BOOL_ }, { "Scalar::Util::dualvar", "ns", '=', DUAL | STR | FALSE_ },
         { "Scalar::Util::isdual", "a", '=', BOOL_ }, { "Scalar::Util::isvstring", "a", '=', BOOL_ }, { "Scalar::Util::readonly", "a", '=', INT },
-        { "Scalar::Util::tainted", "a", '=', BOOL_ }, { "Scalar::Util::openhandle", "a", 'e', UNDEF },
+        { "Scalar::Util::tainted", "a", '=', INT | BOOL_ }, { "Scalar::Util::openhandle", "a", 'e', UNDEF },
         { "Carp::croak", "a*", 'd', NONE }, { "Carp::confess", "a*", 'd', NONE }, { "Carp::carp", "a*", '=', BOOL_ | INT }, { "Carp::cluck", "a*", '=', BOOL_ | INT },
         { "Carp::longmess", "a*", '=', STR }, { "Carp::shortmess", "a*", '=', STR },
         { "warnings::enabled", "a*", '=', BOOL_ | INT | UNDEF }, { "warnings::warnif", "a*", '=', UNDEF | BOOL_ | INT }, { "warnings::warn", "a*", '=', UNDEF | BOOL_ | INT },
@@ -6533,9 +6570,9 @@ c_sub_of(pTHX_ const CV *cv, GV *gv)
         { "version::is_alpha", "a*", '=', BOOL_ }, { "version::is_qv", "a*", '=', BOOL_ }, { "version::vcmp", "a*", '=', INT },
         { "Getopt::Long::GetOptions", "a*", 'g', BOOL_ | INT }, { "Getopt::Long::Configure", "a*", '=', ANY }, { "Getopt::Std::getopts", "a*", 'g', BOOL_ | INT },
         { "Pod::Usage::pod2usage", "a*", '=', ANY }, { "Data::Dumper::Dumper", "a*", '=', STR },
-        { "Storable::dclone", "a", '=', ANY }, { "Encode::encode", "a*", '=', STR | UNDEF }, { "Encode::decode", "a*", '=', STR | UNDEF },
+        { "Storable::dclone", "a", '=', ANY }, { "Encode::encode", "aWa", '=', STR | UNDEF }, { "Encode::decode", "aWa", '=', STR | UNDEF },
         { "Symbol::gensym", "", 'G', NONE },
-        { "Encode::decode_utf8", "sa*", '=', STR | UNDEF }, { "Encode::encode_utf8", "s", '=', STR | UNDEF },
+        { "Encode::decode_utf8", "Wa", '=', STR | UNDEF }, { "Encode::encode_utf8", "a", '=', STR | UNDEF },
         { "Time::HiRes::time", "", '=', INT | NUM }, { "Time::HiRes::sleep", "n", '=', INT | NUM }, { "Time::HiRes::usleep", "n", '=', INT | NUM },
         { "MIME::Base64::encode_base64", "ss", '=', STR }, { "MIME::Base64::decode_base64", "s", '=', STR },
         { "Digest::MD5::md5", "s*", '=', STR }, { "Digest::MD5::md5_hex", "s*", '=', STR }, { "Digest::MD5::md5_base64", "s*", '=', STR },
@@ -6581,7 +6618,7 @@ reduce_list(pTHX_ rhei *r, state *s, op_t *o, atom by, items over)
     const atom so_far = at_op(aTHX_ r, o, CELL, 4);
     const int depth = DEPTH(s);
     list_t *l = list_of(aTHX_ r, over);
-    value_t first;
+    value_t first, came;
     state *top;
     entry rest;
     bool grew;
@@ -6604,12 +6641,14 @@ reduce_list(pTHX_ rhei *r, state *s, op_t *o, atom by, items over)
         rest = list_any(aTHX_ r, list_from(aTHX_ r, l, 1));
         put_name(aTHX_ r, turn, r->vars[o->more[1]].key, alias_of(aTHX_ r, turn, &rest, o, 5, TRUE));
         is = call_sub(aTHX_ r, turn, by, NULL, o, G_SCALAR);
-        if (!turn->dead) write_cells(aTHX_ r, turn, just(aTHX_ r, so_far), scalar_of(aTHX_ r, turn, is));
+        came = turn->dead ? NOTHING_YET : scalar_of(aTHX_ r, turn, is);
+        if (!turn->dead) write_cells(aTHX_ r, turn, just(aTHX_ r, so_far), came);
         unwind(aTHX_ r, turn, depth + 2);
         grew = meet_again(aTHX_ r, &top, turn);
     } while (grew && !r->gave_up);
     *s = *top;
-    first = content(aTHX_ r, s, so_far);
+    first = l->always > 1 ? came : content(aTHX_ r, s, so_far);         /* the last round has seen all that the others gave */
+    if (l->always > 1 && !came.type) s->dead = TRUE;
     LET_GO(r, p);
     unwind(aTHX_ r, s, depth);
     return list_of(aTHX_ r, over)->always ? first : with_type(aTHX_ r, first, UNDEF);
@@ -6638,7 +6677,7 @@ get_options(pTHX_ rhei *r, state *s, op_t *o, items all)
         else EACH(r, texts, k, a) if (strpbrk(SvPV_nolen(r->atoms[a].text), "@%")) is_simple = FALSE;      /* it makes an array or a hash */
     }
     EACH(r, to, i, a) if (r->atoms[a].kind != CELL && r->atoms[a].kind != ARRAY && r->atoms[a].kind != HASH) is_simple = FALSE;
-        else if (r->atoms[a].kind == CELL && content(aTHX_ r, s, a).type & (REFS | GLOB)) is_simple = FALSE;
+        else if (contents(aTHX_ r, s, r->atoms[a].kind == CELL ? just(aTHX_ r, a) : cells_in(aTHX_ r, s, a)).type & (REFS | GLOB)) is_simple = FALSE;
     if (!is_simple) unseen(aTHX_ r, s, all, o, G_SCALAR);
     else EACH(r, to, i, a) {
         if (r->atoms[a].kind == CELL) write_cells(aTHX_ r, s, just(aTHX_ r, a), join(aTHX_ r, content(aTHX_ r, s, a), some));
@@ -6675,7 +6714,7 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         if (*kinds == 'n' || *kinds == 's') takes(k, o, of_list(aTHX_ r, s, l) | MAYBE_NONE(l) | (compares && there < 2 ? DUAL : NONE),
                                                     *kinds == 'n' ? NOT_A_NUMBER : NOT_A_STRING, *kinds == 'n' ? MAYBE_NUMBER : MAYBE_STRING);
         if (*kinds == 'n') all_converted(aTHX_ r, s, args);
-        if (*kinds == 'w') {                            /* it is a string then, if it was not one */
+        if (*kinds == 'w' || (*kinds == 'W' && (k->sibling != last || l->n != 1 || l->more))) {                            /* it is a string then, if it was not one */
             const entry e = list_any(aTHX_ r, l);
             const list_t *cells = list_of(aTHX_ r, args);
             for (i = 0; i < cells->n; i++) if (cells->at[i].cells) write_cells(aTHX_ r, s, both(aTHX_ r, cells->at[i].cells, just(aTHX_ r, WORLD)), with_type(aTHX_ r, e.v, STR));
@@ -6731,11 +6770,13 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         get_options(aTHX_ r, s, o, all);
         return value(aTHX_ r, gives);
     case '=':
+        if (strstr(c->name, "catfile") && to->always < (strstr(c->name, "_fn_") ? 1 : 2)) gives |= UNDEF;
         return want == G_LIST && gives == UNDEF ? any_number(aTHX_ r, entry_of(of_type(UNDEF))) : value(aTHX_ r, gives);
     case '+': {
         const type_t t = of_list(aTHX_ r, s, read_list(aTHX_ r, s, all));
         if (to->always) gives = NONE;
-        if (to->n || to->more) gives |= t & ~(type_t)(WHOLE | UNDEFS | WORD | REFS) ? INT | FLOAT : INT;
+        if (to->n || to->more) gives |= t | (to->n == 1 && !to->more ? NONE : sum_of(OP_MULTIPLY, t, t)) | (t & ~(type_t)(WHOLE | UNDEFS | INF_ | NAN_ | REFS) ? INT | FLOAT : INT);
+        gives &= INT | FLOAT | (c->gives & UNDEF);
         return value(aTHX_ r, gives);
     }
     case 'd': {
@@ -7079,7 +7120,7 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
     atom c;
     if (how == IS_NAMED || how == IS_KIND || how == IS_A) {
         if (kind >= ARRAY && kind <= CODE) is_kind = strEQ(SvPV_nolen(text), KINDS[kind]) ? 1 : 2;
-        else if (from_qr(r, a)) is_kind = strEQ(SvPV_nolen(text), "REGEXP") ? 1 : 2;
+        else if (is_qr(r, a)) is_kind = strEQ(SvPV_nolen(text), "REGEXP") ? 1 : 2;
         else is_kind = strEQ(SvPV_nolen(text), "ARRAY") || strEQ(SvPV_nolen(text), "HASH") || strEQ(SvPV_nolen(text), "CODE") ? 2 : 3;
     }
     if (how == IS_KIND) return is_kind;
@@ -7142,11 +7183,16 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name)
     ways_in w;
     HV *stash = name ? gv_stashsv(name, 0) : NULL;
     int i;
-    bool changes = !name;
+    bool changes = !name, may_be_any = !stash;            /* may_be_any: its parents too may be other ones later */
+    AV *kin = stash ? mro_get_linear_isa(stash) : NULL;
     w.n = 0;
     w.stub = NULL;
     if (stash && Gv_AMG(stash)) { give_up(aTHX_ r, "an object of %s, which overloads operators", SvPV_nolen(name)); return; }
-    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) changes = TRUE;
+    for (i = 0; i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && r->vars[i].name[0] == '@' && strEQ(GvNAME(r->vars[i].gv), "ISA")) {
+        SSize_t k;
+        changes = TRUE;
+        for (k = 0; kin && k <= av_top_index(kin); k++) if (gv_stashsv(*av_fetch(kin, k, 0), 0) == GvSTASH(r->vars[i].gv)) may_be_any = TRUE;
+    }
     if (changes) {
         ways_in all;
         bool stub;
@@ -7158,7 +7204,13 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name)
                 give_up(aTHX_ r, "an object, and an AUTOLOAD that perl may call to destroy it");
                 return;
             }
-        return;
+        all.n = 0;
+        if (may_be_any) add_named(aTHX_ r, PL_defstash, newSVpvs_flags("DESTROY", SVs_TEMP), &all, 0);
+        for (i = 0; i < all.n; i++) {
+            const sub_t *sub = find_sub(r, all.at[i].cv);
+            if (sub && sub->is_module && (sub->cannot || !does_nothing(sub->tree))) { give_up(aTHX_ r, "an object, and a DESTROY that perl may call by itself"); return; }
+        }
+        if (may_be_any) return;
     }
     find_method(aTHX_ r, s, name, newSVpvs_flags("DESTROY", SVs_TEMP), FALSE, TRUE, &w);
     for (i = 0; i < w.n; i++) {
@@ -7571,7 +7623,10 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
     }
     {                                           /* as a method */
         const c_sub *c = c_sub_of(aTHX_ cv, NULL);
-        if (c && c->how == '=' && !strpbrk(c->takes, "nw")) { *gave = value(aTHX_ r, c->gives); return TRUE; }
+        if (c && c->how == '=' && !strpbrk(c->takes, "nwW")) {
+            *gave = value(aTHX_ r, c->gives | (strstr(c->name, "catfile") && list_of(aTHX_ r, args)->always < 2 ? UNDEF : NONE));
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -8168,7 +8223,7 @@ simple_rule(OPCODE type)
         { OP_CEIL, "n", INT | INF_ | NAN_ }, { OP_FLOOR, "n", INT | INF_ | NAN_ }, { OP_IS_BOOL, "a", BOOL_ }, { OP_IS_WEAK, "a", BOOL_ }, { OP_IS_TAINTED, "a", BOOL_ },
         { OP_SYSTEM, "s*", INT }, { OP_WAIT, "", INT }, { OP_WAITPID, "nn", INT }, { OP_FORK, "", INT | UNDEF }, { OP_KILL, "a*", INT },
         { OP_GETPPID, "", INT }, { OP_ALARM, "n", INT | UNDEF }, { OP_UMASK, "n", INT | UNDEF }, { OP_CHDIR, "s", BOOL_ }, { OP_MKDIR, "sn", BOOL_ | INT },
-        { OP_RMDIR, "s", BOOL_ | INT }, { OP_UNLINK, "s*", INT }, { OP_CHMOD, "ns*", INT }, { OP_CHOWN, "nns*", INT }, { OP_UTIME, "aas*", INT },
+        { OP_RMDIR, "s", BOOL_ | INT }, { OP_UNLINK, "s*", INT }, { OP_CHMOD, "ns*", INT }, { OP_CHOWN, "nns*", INT }, { OP_UTIME, "mms*", INT },
         { OP_RENAME, "ss", BOOL_ | INT }, { OP_LINK, "ss", BOOL_ | INT }, { OP_SYMLINK, "ss", BOOL_ | INT }, { OP_READLINK, "s", STR | UNDEF }
     };
     unsigned i;
@@ -8199,6 +8254,7 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
             takes(k, o, t, WILD | (KNOWN & ~QR_), MAYBE_STRING);
         }
         else if (*what == 'a') takes(k, o, t, UNDEFS, MAYBE_STRING | MAYBE_NUMBER);
+        else if (*what == 'm') all_converted(aTHX_ r, s, *is);     /* undef means now */
         else if (*what) takes(k, o, t, is_number ? NOT_A_NUMBER : NOT_A_STRING, is_number ? MAYBE_NUMBER : MAYBE_STRING);
         if (is_number) converted(aTHX_ r, s, *is);
         if (*what && what[1] != '*') what++;
@@ -8614,7 +8670,8 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         if (k && k->type == OP_CONST && r->sets[k->constant.set].n == 1) {
             SV *file = r->atoms[r->sets[k->constant.set].at[0]].text;
             HE *he = hv_fetch_ent(GvHVn(PL_incgv), file, 0, 0);
-            if (looks_like_number(file) || (he && SvOK(HeVAL(he))) || strEQ(SvPV_nolen(file), "Carp.pm")) return value(aTHX_ r, TRUE_);
+            if (looks_like_number(file) || (he && SvOK(HeVAL(he))) ) return value(aTHX_ r, TRUE_);
+            if (strEQ(SvPV_nolen(file), "Carp.pm")) return value(aTHX_ r, TRUE_ | INT);
         }
         give_up(aTHX_ r, "a file that is read when the program runs");
         return NOTHING;
@@ -8845,7 +8902,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
                 if (s->dead || r->gave_up) return NOTHING;
                 if (!is.last || !is.last->e.cells) { no_rule(aTHX_ r, o); return NOTHING; }
                 v = taken(aTHX_ r, s, k, o, is, NOT_A_STRING, MAYBE_STRING);
-                write_item(aTHX_ r, s, is.last, of_type((v.type & ~(LISTED | (is_chomp ? NONE : REFS | NUMBER | WORD))) | STR));
+                write_item(aTHX_ r, s, is.last, of_type((v.type & ~(LISTED | (is_chomp ? NONE : REFS | (NUMBER & ~FALSE_) | WORD))) | STR));
                 if (is_chomp && v.type & REF_) write_item(aTHX_ r, s, is.last, with_type(aTHX_ r, v, STR));
                 continue;
             }
@@ -8937,7 +8994,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         is = op(aTHX_ r, s, k);
         if (s->dead) return NOTHING;
         if (k) taken(aTHX_ r, s, k, o, is, NOT_A_NUMBER, MAYBE_NUMBER);
-        if (want_of(r, o) != G_LIST) return result(aTHX_ r, s, o, of_type(STR));
+        if (want_of(r, o) != G_LIST) return result(aTHX_ r, s, o, of_type(k ? STR | UNDEF : STR));       /* (the year may be too large) */
         if (k) return any_number(aTHX_ r, entry_of(of_type(INT)));
         for (i = 0; i < 9; i++) append(&all, value(aTHX_ r, INT));
         return all;
@@ -8982,6 +9039,7 @@ op(pTHX_ rhei *r, state *s, op_t *o)
     items is = NOTHING;
     const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);     /* (one that follows a reference says itself where it dies) */
     if ((r->scratch && r->scratch->all > MOST_SCRATCH) || (r->memory && r->memory->all > MOST_SCRATCH)) give_up(aTHX_ r, "it takes too much memory to read");
+    if (r->work > MOST_WORK) give_up(aTHX_ r, "it takes too long to read");
     if (r->gave_up) s->dead = TRUE;
     if (s->dead || !o) return is;
     if (o->line) { r->line = o->line; r->file = o->file; }
@@ -9130,6 +9188,24 @@ reach_var(pTHX_ rhei *r, int var)
     if (v->sv && v->gv != PL_envgv && v->gv != PL_argvgv && v->gv != PL_defgv && !is_odd(v->sv)) reach(aTHX_ r, v->sv);
 }
 
+/* A scalar that perl itself writes, by whatever name it is known here. */
+static bool
+is_perls(pTHX_ rhei *r, const SV *sv)
+{
+    if (!r->perls) {
+        STRLEN at;
+        const HE *he;
+        r->perls = (HV *)sv_2mortal((SV *)newHV());
+        for (at = 0; at <= HvMAX(PL_defstash); at++)
+            for (he = HvARRAY(PL_defstash)[at]; he; he = HeNEXT(he)) {
+                const char *name = HeKEY(he);
+                const SV *its = isGV_with_GP(HeVAL(he)) ? GvSV((GV *)HeVAL(he)) : NULL;
+                if (its && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) (void)hv_store(r->perls, (const char *)&its, sizeof(its), newSV(0), 0);
+            }
+    }
+    return hv_exists(r->perls, (const char *)&sv, sizeof(sv));
+}
+
 /* What an op and those in it use. */
 static void
 reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
@@ -9216,7 +9292,7 @@ reach_through(pTHX_ rhei *r, SV *sv)
 {
     int i;
     if (is_config(sv)) return;
-    if (is_tied(sv) || SvTYPE(sv) == SVt_PVLV) { give_up(aTHX_ r, "data that is tied, which was there before the program ran"); return; }
+    if (is_tied(sv) || SvTYPE(sv) == SVt_PVLV || (SvTYPE(sv) >= SVt_PVMG && SvMAGICAL(sv) && mg_find(sv, PERL_MAGIC_arylen))) { give_up(aTHX_ r, "data that is tied, which was there before the program ran"); return; }
     switch (SvTYPE(sv)) {
     case SVt_PVAV:
         for (i = 0; i <= AvFILLp((AV *)sv); i++) reach(aTHX_ r, AvARRAY((AV *)sv)[i]);
@@ -9329,6 +9405,7 @@ value_before(pTHX_ rhei *r, SV *sv, const char *name)
         return SvWEAKREF(sv) ? with_type(aTHX_ r, v, UNDEF) : v;
     }
     v = of_type(type_of(aTHX_ sv));
+    if (v.type & WORD && SvNIOKp(sv)) return of_type(STR);      /* it was a number once, so perl does not warn again */
     return v.type & (GLOB | BOOL_ | DUAL) ? v : of_text(aTHX_ r, sv_mortalcopy(sv));
 }
 
@@ -9412,6 +9489,15 @@ config_of(pTHX_ rhei *r, state *s, atom a)
     put_pair(aTHX_ r, s, a, of_type(STR), of_type(STR | INT | BOOL_ | UNDEF), FALSE);
 }
 
+static bool
+ran_once(const op_t *o, SV **pad)
+{
+    const op_t *k;
+    if (o->type == OP_ONCE && !SvPADSTALE(pad[o->targ])) return TRUE;
+    for (k = o->first; k; k = k->sibling) if (ran_once(k, pad)) return TRUE;
+    return FALSE;
+}
+
 /* All that the program can reach, as it is when it starts. */
 static void
 load(pTHX_ rhei *r, state *s)
@@ -9432,10 +9518,13 @@ load(pTHX_ rhei *r, state *s)
         if (SvROK(sv) && SvWEAKREF(sv)) r->atoms[a].weak = TRUE;
         l = new_leaf(aTHX_ r, NULL, a);
         if (SvTYPE(sv) == SVt_PVAV || SvTYPE(sv) == SVt_PVHV || SvTYPE(sv) == SVt_PVOBJ) l->shape = shape_before(aTHX_ r, sv, a);
-        else if (r->atoms[a].kind == CELL) l->v = SvTYPE(sv) == SVt_REGEXP ? of_type(STR) : value_before(aTHX_ r, sv, "a variable");
+        else if (r->atoms[a].kind == CELL) l->v = SvTYPE(sv) == SVt_REGEXP ? of_type(STR) : is_perls(aTHX_ r, sv) ? of_type(ANY) : value_before(aTHX_ r, sv, "a variable");
+        if (r->atoms[a].kind == CELL && is_perls(aTHX_ r, sv)) r->atoms[a].many = TRUE;
+        if (SvTYPE(sv) == SVt_REGEXP && RX_EXTFLAGS((REGEXP *)sv) & RXf_EVAL_SEEN) give_up(aTHX_ r, "code in a pattern");
         if (SvTYPE(sv) == SVt_PVCV && CvCLONED((CV *)sv)) {
             const sub_t *sub = find_sub(r, (CV *)sv);
             SV **pad = PadARRAY(PadlistARRAY(CvPADLIST((CV *)sv))[1]);
+            if (ran_once(sub->tree, pad)) give_up(aTHX_ r, "a state variable of a closure that ran before the program");
             for (k = 0; k < sub->nslots; k++)
                 if (pad[sub->slots[2 * k]]) put_name(aTHX_ r, s, atom_by(aTHX_ r, BY_PART, NAME, a, sub->slots[2 * k + 1]), just(aTHX_ r, atom_of(aTHX_ r, pad[sub->slots[2 * k]])));
         }
@@ -9471,13 +9560,15 @@ look_at_vars(pTHX_ rhei *r, state *s)
         if (v->gv) {
             name = GvNAME(v->gv);
             if (sv && is_tied(sv) && v->gv != PL_envgv && !is_config(sv) && !(sigil == '%' && GvSTASH(v->gv) == PL_defstash && (strEQ(name, "+") || strEQ(name, "-")))) give_up(aTHX_ r, "%s, which is tied", v->name);
-            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && is_odd(sv) && v->gv != PL_envgv));
+            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && (is_odd(sv) || is_perls(aTHX_ r, sv)) && v->gv != PL_envgv));
             for (k = 0; k < i; k++)
                 if (r->vars[k].gv && r->vars[k].reached && r->vars[k].name[0] == sigil && GvGP(r->vars[k].gv) == GvGP(v->gv)) give_up(aTHX_ r, "%s, which has another name too", v->name);
         }
         else if (!known) continue;                  /* a `my` that nothing wrote yet */
+        if (known && sigil == '%' && sv == (SV *)GvHV(PL_envgv)) { give_up(aTHX_ r, "%s, which has another name too", v->name); return; }
         if (known && !v->perls && !is_config(sv)) {
             if (!SvUVX(*known)) sv_setuv(*known, v->own);
+            if (sigil == '%' && HvHasNAME((HV *)sv)) r->atoms[SvUVX(*known)].is_stash = TRUE;
             if (SvREADONLY(sv)) r->atoms[SvUVX(*known)].many = TRUE;     /* a write to it dies */
             put_name(aTHX_ r, s, v->key, just(aTHX_ r, (atom)SvUVX(*known)));
             r->atoms[SvUVX(*known)].taken = TRUE;
@@ -9509,6 +9600,11 @@ look_at_vars(pTHX_ rhei *r, state *s)
         }
     }
     if (!r->gave_up) load(aTHX_ r, s);
+    if (PL_argvgv && GvAV(PL_argvgv)) {             /* a reference or another name for @ARGV */
+        const SV *sv = (SV *)GvAV(PL_argvgv);
+        SV **known = hv_fetch(r->data_at, (const char *)&sv, sizeof(sv), 0);
+        if (known && SvUVX(*known) && !r->gave_up) push_value(aTHX_ r, s, (atom)SvUVX(*known), of_type(STR), FALSE);
+    }
 }
 
 /* All that a value ever led to. */

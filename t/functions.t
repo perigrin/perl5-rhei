@@ -5,7 +5,7 @@ use FindBin '$Bin';
 use lib "$Bin/lib";
 use Run;
 
-is_types <<~'P', { 4 => 'Undef', 5 => 'GlobRef', 6 => 'Str', 7 => 'Str', 8 => 'Str | Undef', 9 => 'Str', 12 => 'Str', 14 => 'Str' }, 'files';
+is_types <<~'P', { 4 => 'Undef', 5 => 'GlobRef', 6 => 'Str', 7 => 'Str', 8 => 'Str | Undef', 9 => 'Str', 12 => 'Str | Undef', 14 => 'Str' }, 'files';
     use feature 'bareword_filehandles';
     my ($fh, $x);
     PROBE($fh);
@@ -68,7 +68,7 @@ is_types <<~'P', { 3 => 'ArrayRef | Undef', 5 => 'ArrayRef | Undef' }, 'a weak r
     weaken $w; }
     PROBE($w);
     P
-is_types <<~'P', { 3 => 'Int', 4 => 'Int | Undef', 5 => 'Int', 6 => 'Int', 7 => 'Str | Undef', 8 => 'Int | Undef' }, 'numbers of List::Util';
+is_types <<~'P', { 3 => 'Inf | Int', 4 => 'Inf | Int | Undef', 5 => 'Inf | Int', 6 => 'Int', 7 => 'Str | Undef', 8 => 'Int | Undef' }, 'numbers of List::Util';
     use List::Util qw(sum sum0 max min product uniq pairkeys pairvalues); my @l = (3, 4); my @e = @ARGV ? (1) : ();
     PROBE(sum(1, 2));
     PROBE(sum(@e));
@@ -166,5 +166,189 @@ is_types <<~'P', { 4 => 'Str | Undef', 7 => 'Int' }, 'local of a handle';
 gives_up 'our $X = 1; { local *X; } PROBE($X)', '\*X, which leads to a variable at FILE line 2', 'local of a glob with a variable';
 gives_up 'sub f { return 1 } { local *f; } PROBE(1)', 'no rule for rv2gv at FILE line 2', 'local of a glob with a sub';
 finds 'my $u; { local *STDOUT; print $u }', "possible: Use of uninitialized value \$u in print at FILE line 2.", 'print to a handle that a local has closed';
+
+
+# What a review of the rules for modules and common functions found
+is_types <<~'P', { 5 => 'ArrayRef', 7 => 'ArrayRef' }, 'glob and backticks read what they get';
+    my $x = 1; my $y = 1;
+    sub f { $x = []; '*.c' }
+    my @g = glob(f());
+    PROBE($x);
+    my $o = `echo @{[ $y = [] ]}`;
+    PROBE($y);
+    P
+is_types <<~'P', { 5 => 'Int', 6 => 'ArrayRef | HashRef' }, 'for with builtin::indexed';
+    no warnings 'experimental';
+    my @l = ([], {});
+    for my ($i, $e) (builtin::indexed @l) {
+        PROBE($i);
+        PROBE($e);
+    }
+    P
+is_types <<~'P', { 6 => 'HashRef | Undef', 7 => 'ArrayRef | Int' }, 'a weak reference that was followed';
+    use Scalar::Util 'weaken';
+    my $o = { a => 1 }; my $w = $o; weaken $w;
+    say $w->{a};
+    undef $o;
+    PROBE($w);
+    PROBE($w ? 1 : []);
+    P
+is_types <<~'P', { 5 => 'Int' }, 'a weak reference to a parent';
+    use Scalar::Util 'weaken';
+    my $node = { kids => [] };
+    { my $par = { n => 1 }; $node->{par} = $par; weaken $node->{par}; say $node->{par}{n} }
+    if ($node->{par}) { say 'there' } else { say 'gone'; PROBE(1) }
+    P
+is_types <<~'P', { 3 => 'Str | Undef', 4 => 'Int', 5 => 'Str | Undef' }, 'a module with a reference to @ARGV';
+    BEGIN { package Opt; my $argv = \@ARGV; sub next_arg { return shift @$argv } }
+    PROBE($ARGV[0]);
+    if (@ARGV) { say 'args'; PROBE(1) }
+    PROBE(Opt::next_arg());
+    P
+is_types <<~'P', { 4 => 'Scalar' }, 'English names for variables of perl';
+    use English;
+    eval { die [] };
+    PROBE($EVAL_ERROR);
+    say 'failed' if $EVAL_ERROR;
+    P
+is_types <<~'P', { 4 => 'Scalar' }, 'a reference to $@ from a BEGIN block';
+    our $r; BEGIN { $r = \$@ }
+    eval { die [] };
+    PROBE($$r);
+    P
+is_types <<~'P', { 7 => 'Scalar', 8 => 'ArrayRef | Int' }, 'GetOptions into references in a hash';
+    use Getopt::Long;
+    @ARGV = ('--name=x', '--list=y');
+    my ($name, @list);
+    my %h = (name => \$name, list => \@list);
+    GetOptions(\%h, 'name=s', 'list=s');
+    PROBE($name);
+    PROBE(@list ? 1 : []);
+    P
+is_types <<~'P', { 5 => 'Int', 7 => 'Str' }, 'Encode may empty what it reads';
+    use Encode qw(encode decode);
+    my $bytes = 'abc';
+    my $text = decode('UTF-8', $bytes, Encode::FB_CROAK);
+    if ($bytes eq 'abc') { say 'same' } else { say 'emptied'; PROBE(1) }
+    my $n = 5; my $out = encode('UTF-8', $n, 1);
+    PROBE($n);
+    P
+is_types <<~'P', { 3 => 'Int', 4 => 'Int' }, 'a count and a very large number';
+    my @a = (1);
+    PROBE(@a < ~0 ? 1 : []);
+    PROBE(@a < 1e19 ? 1 : []);
+    P
+is_types <<~'P', { 4 => 'Str | Undef', 5 => 'ArrayRef | Int' }, 'eof() goes to the next file';
+    @ARGV = ($0);
+    eof();
+    PROBE($ARGV);
+    PROBE(@ARGV ? 1 : []);
+    P
+is_types <<~'P', { 5 => 'HashRef | Str' }, 'a read that fails';
+    my $k = {};
+    open my $fh, '<', '/no/such';
+    read $fh, $k, 3;
+    PROBE($k);
+    P
+is_types <<~'P', { 3 => 'Str | Undef' }, 'a time that is out of range';
+    my $t = localtime(1e30);
+    PROBE($t);
+    P
+is_types <<~'P', { 3 => 'Inf | NaN | Num', 4 => 'Inf | NaN | Num', 5 => 'Inf | Int' }, 'sum of words, and a product that is too large';
+    use List::Util qw(sum product);
+    PROBE(sum('3.5 apples', 1));
+    PROBE(sum('infinite', 1));
+    PROBE(product(1e200, 1e200));
+    P
+is_types <<~'P', { 3 => 'Str | Undef' }, 'catfile without a name';
+    use File::Spec;
+    PROBE(File::Spec->catfile());
+    P
+is_types <<~'P', { 3 => 'Str', 5 => 'Str' }, 'strings with a NUL';
+    my $k = "0\0a";
+    PROBE($k || []);
+    my $z = "\0";
+    PROBE($z || []);
+    P
+is_types <<~'P', { 3 => 'Int' }, 'require of a file that is not loaded yet';
+    my $x = require Carp;
+    PROBE($x);
+    P
+is_types <<~'P', { 3 => 'False | Int' }, 'tainted';
+    use Scalar::Util 'tainted';
+    PROBE(tainted(1));
+    P
+is_types <<~'P', { 4 => 'False | Str' }, 'chop of a boolean';
+    my $f = !!0;
+    chop $f;
+    PROBE($f);
+    P
+gives_up <<~'P', q(an object of Gd, whose DESTROY perl calls by itself at .*), 'DESTROY in a module, and @ISA in the program';
+    BEGIN { eval 'package Gd; sub new { bless {}, shift } sub DESTROY { $main::k = [] } 1' or die }
+    package Cl { our @ISA; }
+    our $k = 1;
+    { my $g = Gd->new }
+    PROBE($k);
+    P
+gives_up <<~'P', q(%e, which has another name too at .*), 'another name for %ENV';
+    our %e; BEGIN { *e = \%ENV }
+    $ENV{X} = [];
+    PROBE($ENV{X});
+    P
+gives_up <<~'P', q(a state variable of a closure that ran before the program at .*), 'state in closures that a BEGIN block made';
+    our ($f, $g);
+    BEGIN { ($f, $g) = map { my $k = $_; sub { state $n = [$k]; $n } } 0, 1; $f->() }
+    PROBE($f->());
+    PROBE($g->());
+    P
+gives_up <<~'P', q(a use of the names of a package at .*), 'a reference to the names of a package';
+    our $s; BEGIN { $s = \%main:: }
+    PROBE(exists $s->{STDOUT} ? 1 : []);
+    PROBE(exists $main::{STDOUT} ? 1 : []);
+    P
+gives_up <<~'P', q(data that is tied, which was there before the program ran at .*), 'a reference to $#x';
+    our (@x, $n); BEGIN { @x = (1, []); $n = \$#x }
+    $$n = 0;
+    PROBE($x[1]);
+    PROBE(@x == 2 ? 1 : []);
+    P
+gives_up <<~'P', q(it takes too long to read at .*), 'a long list of hashes';
+    our $x;
+    BEGIN { my $c = $x = {}; for (1 .. 5000) { $c->{n} = {}; $c = $c->{n} } }
+    my $c = $x;
+    while ($c->{n}) { $c = $c->{n} }
+    P
+finds <<~'P', '', 'glob and backticks have no undef';
+    my @g = glob('*.c');
+    my $x = `echo a`;
+    P
+finds <<~'P', '', 'a pattern from a BEGIN block';
+    our $RE; BEGIN { $RE = qr/a(.)/ }
+    say $1 if 'ab' =~ $RE;
+    P
+finds <<~'P', '', 'a file without a name';
+    open my $tmp, '+>', undef or die;
+    P
+finds <<~'P', '', 'encode_utf8 of undef';
+    use Encode; my $u;
+    my $x = Encode::encode_utf8($u);
+    $x = Encode::decode_utf8($u);
+    P
+finds <<~'P', '', 'a word that a BEGIN block used as a number';
+    our $m;
+    BEGIN { $m = 'abc'; no warnings; my $z = $m + 1 }
+    my $q = $m + 1;
+    P
+finds <<~'P', '', 'utime with undef';
+    utime undef, undef, '/no/such';
+    P
+is_types <<~'P', { 4 => 'ArrayRef' }, 'reduce does not give the first one if there are more';
+    use List::Util 'reduce';
+    my $r = reduce { [$a, $b] } 1, 2;
+    PROBE($r);
+    P
+finds <<~'P', 'certain: Use of uninitialized value $u in glob at FILE line 2.', 'and an undef in glob is found';
+    my $u; my @g = glob($u); my @i = (1); for my ($i, $e) (builtin::indexed @i) { say $i + 1 }
+    P
 
 done_testing;
