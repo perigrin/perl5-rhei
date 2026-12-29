@@ -42,7 +42,7 @@ One new rule will not make one of them readable.
 | 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
 | 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
 | 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
-| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,327 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182 | 0 + 1 | 13,348 |
 
 The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
 The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,672 lines in `t/`, and the random programs are 701 in `xt/random.t`.
+The tests are 3,678 lines in `t/`, and the random programs are 701 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -120,6 +120,7 @@ The reviews and random programs also found errors in version 2. All are fixed:
 - a false `isn't numeric` for `"a" | "b"` in code without the feature `bitwise`;
 - a false "certain" for `open` on a reference to a text, and for an `AUTOLOAD` that nothing calls;
 - overloading that comes through an `@ISA` set at run time was not seen, nor that `can` gives undef before a file brings the method;
+- a reference to a variable that has a glob in it was a `ScalarRef`; to perl it is a `GlobRef`, and `*$r = ...` goes to that glob;
 - a crash from two parts of one C statement that perl's compiler may run in either order, and a hash key with bytes that were never set.
 
 ## Known limits

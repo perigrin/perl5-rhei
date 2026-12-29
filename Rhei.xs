@@ -3894,7 +3894,7 @@ is_qr(const rhei *r, atom a)                /* or one that was there before the 
 
 /* The type of a value, with what its references lead to. */
 static type_t
-look(const rhei *r, const state *s, value_t v)
+look_(pTHX_ rhei *r, const state *s, value_t v)
 {
     type_t t = v.type & ~(REF_ | LISTED | CLEAN);
     U32 i, k;
@@ -3909,13 +3909,18 @@ look(const rhei *r, const state *s, value_t v)
         l = find(s->map, a);
         if (!l && some && r->atoms[a].how == BY_OLD) continue;      /* there is no older one */
         if (kind == FIELDS) { t |= OBJ; continue; }
-        if (!l || !l->classes || has_atom(r, l->classes, ABSENT))
+        if (kind == CELL && !(l && l->classes && !has_atom(r, l->classes, ABSENT))) {      /* perl looks at what is in the variable */
+            const type_t held = content(aTHX_ r, s, a).type;
+            t |= (held & GLOB ? GREF : NONE) | (held & ~(GLOB | LISTED) || !held ? SREF : NONE);
+        }
+        else if (!l || !l->classes || has_atom(r, l->classes, ABSENT))
             t |= kind == ARRAY ? AREF : kind == HASH ? HREF : kind == CODE ? CREF : kind == GLOB_ ? GREF : SREF;
         if (l) EACH(r, l->classes, k, c) if (c != ABSENT) t |= kind == ARRAY ? AOBJ : kind == HASH ? HOBJ : OBJ;
     }
     return t;
 }
 
+#define look(r, s, v) look_(aTHX_ r, s, v)
 #define NOT_A_NUMBER (UNDEFS | WORD | WILD | KNOWN)     /* what does not fit there: perl warns, or takes an address */
 #define NOT_A_STRING (UNDEFS | WILD | (KNOWN & ~QR_))
 #define MAYBE_NONE(l) ((l)->always ? NONE : DUAL)      /* an empty list is no error */
@@ -4281,7 +4286,7 @@ led_to(pTHX_ rhei *r, value_t v, int kind, value_t *fits)
 static type_t
 kind_as_type(int kind)
 {
-    return kind == ARRAY ? AREF | AOBJ : kind == HASH ? HREF | HOBJ : kind == CODE ? CREF | OBJ : SREF | OBJ;
+    return kind == ARRAY ? AREF | AOBJ : kind == HASH ? HREF | HOBJ : kind == CODE ? CREF | OBJ : SREF | GREF | OBJ;
 }
 
 /* -- globs */
@@ -4374,6 +4379,17 @@ globs_of(pTHX_ rhei *r, const op_t *o, value_t v, bool strict)
     return to;
 }
 
+/* The globs in the variables that it leads to: perl takes a reference to such a variable for one to the glob. */
+static value_t
+held_globs(pTHX_ rhei *r, const state *s, value_t v)
+{
+    value_t held = NOTHING_YET;
+    U32 i;
+    atom a;
+    EACH(r, v.set, i, a) if (r->atoms[a].kind == CELL && !is_qr(r, a)) held = join(aTHX_ r, held, limit(aTHX_ r, content(aTHX_ r, s, a), GLOB));
+    return held;
+}
+
 /* The globs of *x, *$x or *{"x"}. */
 static set_t
 globs_at(pTHX_ rhei *r, state *s, op_t *o)
@@ -4394,6 +4410,10 @@ globs_at(pTHX_ rhei *r, state *s, op_t *o)
     v = scalar_of(aTHX_ r, s, is);
     if (v.type & UNDEFS && (!strict || makes_ref(k) || o->flags & OPf_MOD)) { give_up(aTHX_ r, "undef as a glob"); return 0; }
     to = globs_of(aTHX_ r, o, v, strict);
+    if (!r->gave_up) {
+        const value_t held = held_globs(aTHX_ r, s, v);
+        if (held.type) to = both(aTHX_ r, to, globs_of(aTHX_ r, o, held, TRUE));
+    }
     may_die(aTHX_ r, s);
     if (!to) s->dead = TRUE;
     return to;
@@ -4489,6 +4509,7 @@ assign_glob(pTHX_ rhei *r, state *s, op_t *o, value_t v)
     if (is_local && !(o->flags & OPf_SPECIAL)) empty_globs(aTHX_ r, s, o, globs, TRUE);
     from = globs_of(aTHX_ r, o, limit(aTHX_ r, v, ~(type_t)WILD), FALSE);
     if (r->gave_up) return NOTHING;
+    if (held_globs(aTHX_ r, s, v).type) { give_up(aTHX_ r, "a glob that gets a reference to a glob in a variable"); return NOTHING; }
     EACH(r, v.set, i, a) {
         const int kind = r->atoms[a].kind;
         if (kind == FIELDS) { give_up(aTHX_ r, "a glob that gets an object of a class"); return NOTHING; }
@@ -4579,7 +4600,7 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
     takes(k, o, look(r, s, v), KNOWN | UNDEFS | TEXTS, 0);
     U32 i;
     atom a;
-    bool is_glob = look(r, s, v) & GREF || v.type & GLOB;
+    bool is_glob = v.type & (GREF | GLOB);
     EACH(r, v.set, i, a) if (r->atoms[a].kind == GLOB_) is_glob = TRUE;     /* a blessed one too */
     k->bad &= ~kind_as_type(kind);
     if (kind == CELL && look(r, s, v) & QR_) {                  /* $$re is the pattern itself */

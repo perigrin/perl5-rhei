@@ -243,4 +243,10 @@ is_types 'my $s = "ab"; pos($s) = 1; $s =~ s/\G./x/; my %h = (ax => [], xb => 1)
 finds 'if (@ARGV > 5) { my $t = "a" x 1 . "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; $t = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; $t =~ s/^(a|a?)+\1*$/x/; }', '', 'one that would take too long';
 is( ( run_perl( 'our $REGERROR; print defined $REGERROR ? 1 : 0; my $s = "ab"; $s =~ s/a(*FAIL:zz)|q/x/;', '-MDevel::Rhei' ) )[0], '0', 'one that sets a variable' );
 
+# perl takes a reference to a variable that has a glob in it for one to that glob.
+is_types "my \$b = *STDOUT; my \$r = \\\$b;\nPROBE(\$r); \$b = 1;\nPROBE(\$r); \$b = *STDOUT if \@ARGV;\nPROBE(\$r);", { 3 => 'GlobRef', 4 => 'ScalarRef', 5 => 'GlobRef | ScalarRef' }, 'a reference to a glob in a variable';
+is_types "my \$b; my \$r = \\\$b; INIT { \$b = *STDOUT }\nPROBE(\$r);", { 3 => 'GlobRef | ScalarRef' }, 'from an INIT block';
+is_types "our \@x = (1, 2); my \$b = *x; my \$r = \\\$b; *\$r = ['a'];\nPROBE(\$x[0]);", { 3 => 'Str' }, 'an assignment through it';
+gives_up 'our (@x, @y); my $b = *x; my $r = \$b; *y = $r; PROBE($y[0]);', 'a glob that gets a reference to a glob in a variable at FILE line 2', 'and to a glob';
+
 done_testing;
