@@ -158,8 +158,9 @@ enum { BY_VAR = 1, BY_OP, BY_PART, BY_TEXT, BY_SUB, BY_SV, BY_OLD, BY_WRITE, BY_
 /* many: it stands for any number of things, so a write to it adds. taken: something else than its own name or container
  * leads to it, on some way. of_sig: a value of %SIG. matches_late: a pattern that code runs which perl calls.
  * made_late: such code made one of them.
- * passed: @_ or a value in it, and nothing that lasts leads there. */
-typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash, shown, of_sig, matches_late, passed, leaked, made_late, written; UV touched; UV a; U32 b; SV *text; } atom_t;
+ * passed: @_ or a value in it, and nothing that lasts leads there.
+ * renamed: a name that such code, or a file it read, made lead somewhere else for good. */
+typedef struct { U8 how, kind; bool many, taken, fixed, deferred, weak, is_stash, shown, of_sig, matches_late, passed, leaked, made_late, written, renamed; UV touched; UV a; U32 b; SV *text; } atom_t;
 typedef struct { U32 n, texts; const atom *at; bool shown; } members;        /* texts: how many of them are. shown: see show_to_all */
 
 typedef struct { type_t type; set_t set; } value_t;
@@ -2055,7 +2056,8 @@ is_private(const rhei *r, atom a)
         if (r->atoms[a].how == BY_PART && r->atoms[a].kind == NAME) return FALSE;
         a = (atom)r->atoms[a].a;
     }
-    if (r->atoms[a].passed || r->atoms[a].kind == NAME) return TRUE;          /* what such code gives a name it takes back at its end */
+    if (r->atoms[a].kind == NAME) return !r->atoms[a].renamed;      /* what else such code gives a name it takes back at its end */
+    if (r->atoms[a].passed) return TRUE;
     if (r->atoms[a].shown || a == WORLD) return FALSE;
     return r->atoms[a].how == BY_OP || (r->atoms[a].how == BY_VAR && r->vars[r->atoms[a].a].of_sub && !r->vars[r->atoms[a].a].stays);
 }
@@ -4460,6 +4462,23 @@ glob_value(pTHX_ rhei *r, set_t globs)
 }
 
 /* Two names that are one from now on, or were at some time. */
+/* The names of a glob that got something, or one that a file brought. If perl may call this code at any time, they may lead there from now on. */
+static void
+renamed(pTHX_ rhei *r, const state *s, int var)
+{
+    int i = var;
+    if (!r->is_late) return;
+    do {
+        const atom name = r->vars[i].key;
+        leaf *l = TAKE(&r->scratch, 1, leaf);
+        l->node.key = name;
+        l->v.set = both(aTHX_ r, name_now(s, name), just(aTHX_ r, ABSENT));     /* ABSENT: or it is as it was */
+        r->atoms[name].renamed = TRUE;
+        note_late(aTHX_ r, l);
+        i = r->vars[i].twin ? r->vars[i].twin - 1 : var;
+    } while (i != var);
+}
+
 static void
 make_twins(rhei *r, int a, int b)
 {
@@ -4499,6 +4518,7 @@ empty_globs(pTHX_ rhei *r, state *s, const op_t *o, set_t globs, bool is_local)
         else if (r->sets[globs].n == 1) to = just(aTHX_ r, ABSENT);
         else to = both(aTHX_ r, to, just(aTHX_ r, ABSENT));
         put_name(aTHX_ r, s, r->vars[var].key, to);
+        if (!is_local) renamed(aTHX_ r, s, var);
     }
 }
 
@@ -4556,6 +4576,7 @@ assign_glob(pTHX_ rhei *r, state *s, op_t *o, value_t v)
         }
         if (is_local) keep_name(aTHX_ r, s, r->vars[var].key);
         put_name(aTHX_ r, s, r->vars[var].key, sure ? to : both(aTHX_ r, slot_now(aTHX_ r, s, var), to));
+        if (!is_local) renamed(aTHX_ r, s, var);
     }
     may_die(aTHX_ r, s);
     return one_value(aTHX_ r, glob_value(aTHX_ r, globs));
@@ -4868,7 +4889,10 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
             const char *c;
             for (c = SLOTS; *c; c++) {
                 const int var = slot_by(aTHX_ r, a, *c);
-                if (var >= 0 && !r->vars[var].perls) put_name(aTHX_ r, s, r->vars[var].key, both(aTHX_ r, slot_now(aTHX_ r, s, var), just(aTHX_ r, WORLD)));
+                if (var >= 0 && !r->vars[var].perls) {
+                    put_name(aTHX_ r, s, r->vars[var].key, both(aTHX_ r, slot_now(aTHX_ r, s, var), just(aTHX_ r, WORLD)));
+                    renamed(aTHX_ r, s, var);
+                }
             }
         }
     }
@@ -10761,6 +10785,7 @@ bring(pTHX_ rhei *r, state *s, const node *before, const node *after, bool is_fi
     if (now && !(is_first && !r->atoms[after->key].many && meet_leaves(aTHX_ r, now, was) == now && meet_leaves(aTHX_ r, was, now) == was)) to = meet_leaves(aTHX_ r, now, to);
     put(aTHX_ r, s, to);
     if (r->atoms[after->key].how == BY_VAR && r->vars[r->atoms[after->key].a].twin) put_name(aTHX_ r, s, after->key, to->v.set);        /* one glob with two names */
+    if (r->atoms[after->key].kind == NAME && r->atoms[after->key].how == BY_VAR) renamed(aTHX_ r, s, (int)r->atoms[after->key].a);
 }
 
 static bool

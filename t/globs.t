@@ -258,4 +258,32 @@ is_types <<~'P', { 5 => 'Int | Undef, Int | Undef', 7 => 'Inf | Int | Undef' }, 
     PROBE($z);
     P
 
+# A name that code which perl calls gives to something else stays with it.
+is_types <<~'P', { 6 => 'Str | Undef, Str | Undef', 7 => 'Str' }, 'a glob that a handler assigns to';
+    my $c; our ($d, @e, @f);
+    sub f { return 1 }
+    $SIG{USR1} = sub { *d = \$c; *e = \@f; no warnings; *f = sub { return [] } };
+    kill USR1 => $$ if @ARGV; $c = 'a'; @f = ('b');
+    PROBE($d, $e[0]);
+    PROBE($c);
+    P
+is_types <<~'P', { 5 => 'ArrayRef | Int' }, 'a sub that a handler makes';
+    sub f { return 1 }
+    $SIG{USR1} = sub { no warnings; *f = sub { return [] } };
+    kill USR1 => $$ if @ARGV;
+    PROBE(scalar f());
+    P
+is_types <<~'P', { 6 => 'Str | Undef' }, 'an object that does it at its end';
+    my $c; our $d;
+    package A { sub new { bless {} } sub DESTROY { *main::d = \$c } sub d { $d } }
+    { my $o = A->new }
+    $c = 'a';
+    PROBE(A::d());
+    P
+is_types <<~'P', { 4 => 'Undef' }, 'and one that is local';
+    my $c = 1; our $d;
+    $SIG{USR1} = sub { local *d = \$c; my $x = $d };
+    PROBE($d);
+    P
+
 done_testing;
