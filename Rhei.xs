@@ -2949,7 +2949,7 @@ made_now(pTHX_ rhei *r, state *s, set_t cells)
 }
 
 static void
-write_cells(pTHX_ rhei *r, state *s, set_t cells, value_t v)
+write_these(pTHX_ rhei *r, state *s, set_t cells, value_t v)
 {
     set_t to = without(aTHX_ r, cells, ABSENT);
     members m;
@@ -2985,12 +2985,30 @@ write_cells(pTHX_ rhei *r, state *s, set_t cells, value_t v)
         }
     }
     if (s->facts) forget(aTHX_ r, s, to);
-    for (i = 0; i < m.n; i++) if (r->atoms[m.at[i]].how == BY_PIECE)
-        write_cells(aTHX_ r, s, both(aTHX_ r, just(aTHX_ r, (atom)r->atoms[m.at[i]].a), just(aTHX_ r, WORLD)), of_type(STR));
     for (i = 0; i < m.n; i++) if (r->atoms[m.at[i]].how == BY_LAST) {       /* $#a: the array is longer or shorter then */
         const atom array = (atom)r->atoms[m.at[i]].a;
         lose_any(aTHX_ r, s, array);
         push_value(aTHX_ r, s, array, of_type(UNDEF), FALSE);
+    }
+}
+
+static void
+write_cells(pTHX_ rhei *r, state *s, set_t cells, value_t v)
+{
+    set_t all, was;
+    U32 i;
+    atom a;
+    write_these(aTHX_ r, s, cells, v);
+    if (s->dead) return;
+    all = made_now(aTHX_ r, s, without(aTHX_ r, cells, ABSENT));
+    do {                        /* the strings that a substr is a piece of. (It may be of a piece again, and round in a sub that calls itself) */
+        was = all;
+        EACH(r, was, i, a) if (r->atoms[a].how == BY_PIECE) all = both(aTHX_ r, all, just(aTHX_ r, (atom)r->atoms[a].a));
+        if (all != was) all = made_now(aTHX_ r, s, all);
+    } while (all != was);
+    EACH(r, all, i, a) if (r->atoms[a].how == BY_PIECE) {
+        write_these(aTHX_ r, s, both(aTHX_ r, all, just(aTHX_ r, WORLD)), of_type(STR));
+        break;
     }
 }
 
@@ -4579,8 +4597,9 @@ part_of_string(pTHX_ rhei *r, state *s, op_t *o)
         U32 c;
         atom cell;
         EACH(r, is[0].last->e.cells, c, cell) if (cell != ABSENT) {
-            const atom piece = atom_by(aTHX_ r, BY_PIECE, CELL, cell, 0);
-            make(aTHX_ r, s, piece);
+            const bool is_piece = r->atoms[cell].how == BY_PIECE;       /* (a piece of a piece may be all of it) */
+            const atom piece = is_piece ? cell : atom_by(aTHX_ r, BY_PIECE, CELL, cell, 0);
+            if (!is_piece) make(aTHX_ r, s, piece);
             put_value(aTHX_ r, s, piece, of_type(STR | UNDEF));
             pieces = both(aTHX_ r, pieces, just(aTHX_ r, piece));
         }

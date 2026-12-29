@@ -377,5 +377,13 @@ finds <<~'P', '', 'a block that never runs has nothing wrong';
     use List::Util 'reduce';
     say reduce { $a + $b } 5;
     P
+is_types <<~'P', { 3 => 'Str | Undef', 6 => 'Str', 7 => 'Str' }, 'a piece of a string that is a piece itself';
+    sub cut { my $n = $_[1]; $_[0] = 'xyz' if !$n; cut(substr($_[0], 0, 2), $n - 1) if $n;
+        PROBE($_[0]) if @ARGV > 5; return }
+    my $x = 'abcdef'; my $y = 'abcdef';
+    cut(substr($x, 1, 3), 2);
+    PROBE($x);
+    cut($y, 0); PROBE($y);
+    P
 
 done_testing;
