@@ -231,14 +231,14 @@ typedef struct op_t {
     type_t untold;                  /* and for a call that is not known */
     struct wrong *wrongs;           /* of a call: what is wrong with its arguments */
     U32 turn;
-    bool is_said;
+    bool is_said, is_sure;          /* is_sure: whenever its sub runs, it comes here */
     type_t hush;                    /* the warnings that are off here */
     bool is_doubtful;               /* of an argument: it was a string that no test proved to be a number */
     set_t made;                     /* the texts that it gave so far, if it joins strings that are known */
 } op_t;
 
-/* What an op of a sub read in one call of it. told: what of that is said there */
-struct read { struct read *next; op_t *call; type_t has, told; };
+/* What an op of a sub read in one call of it. told: what of that is said there. other: what that call does not give itself */
+struct read { struct read *next; op_t *call; type_t has, told, other; };
 
 typedef struct run run;
 typedef struct file file;
@@ -349,6 +349,7 @@ typedef struct {
     int wants;                      /* the file they go to */
     AV *opened;                     /* globs whose names were made when the program ran */
     HV *in_c;                       /* the subs with is_c, by address */
+    bool may_stop;                  /* a warning may end what runs: some are fatal, or there is a handler */
     U32 turn;                       /* of blame() */
     type_t hush;                    /* the warnings that are off in the statement that is copied */
     set_t gave_globs;               /* the globs with variables that the program has as values */
@@ -1122,6 +1123,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         if (!r->first_line) r->first_line = r->line;
         if (file && (!r->file || strNE(file, r->file))) r->file = copy_text(aTHX_ r, file, strlen(file));
         if (!specialWARN(cCOPo->cop_warnings) && isWARNf_on(cCOPo->cop_warnings, WARN_EXITING)) r->fatal = TRUE;
+        if (!specialWARN(cCOPo->cop_warnings) && (isWARNf_on(cCOPo->cop_warnings, WARN_UNINITIALIZED) || isWARNf_on(cCOPo->cop_warnings, WARN_NUMERIC) || isWARNf_on(cCOPo->cop_warnings, WARN_MISC))) r->may_stop = TRUE;
         r->hush = cCOPo->cop_warnings == pWARN_NONE || cCOPo->cop_warnings == pWARN_STD ? ~(type_t)0 : specialWARN(cCOPo->cop_warnings) ? NONE
             : (isWARN_on(cCOPo->cop_warnings, WARN_UNINITIALIZED) ? NONE : UNDEFS) | (isWARN_on(cCOPo->cop_warnings, WARN_NUMERIC) ? NONE : TEXTS);
         if (label) to->label = copy_text(aTHX_ r, label, strlen(label));
@@ -3888,10 +3890,10 @@ note_read(pTHX_ rhei *r, op_t *k, type_t t)
     if (!r->caller || !(k->type == OP_PADSV || k->type == OP_AELEM || k->type == OP_SHIFT)) { k->untold |= t; return; }
     while (of && of->call != r->caller) of = of->next;
     if (!of) {
-        of = TAKE(&r->memory, 1, struct read);
+        struct read **at = &k->reads;
+        while (*at) at = &(*at)->next;
+        *at = of = TAKE(&r->memory, 1, struct read);
         of->call = r->caller;
-        of->next = k->reads;
-        k->reads = of;
     }
     of->has |= t;
 }
@@ -9787,16 +9789,16 @@ only_pattern(const rhei *r, set_t patterns)
     return a == WORLD || a == ABSENT ? NULL : (INT2PTR(const op_t *, r->atoms[a].a))->pat;
 }
 
-/* The module runs a pattern itself only if that ends soon and has no effect: no group, no place of an earlier match, two quantifiers at most. */
+/* The module runs a pattern itself only if that ends soon and has no effect: no group, no place of an earlier match, no property that the program may make, two quantifiers at most. */
 static bool
 is_simple(REGEXP *rx)
 {
     const char *c = RX_PRECOMP(rx), *end = c + RX_PRELEN(rx);
     int n = 0;
     for (; c < end; c++) {
-        if (*c == '(' || (*c == '\\' && c + 1 < end && c[1] == 'G')) return FALSE;
+        if (*c == '(' || (*c == '\\' && c + 1 < end && isWORDCHAR_A(c[1]) && !strchr("wWdDsSntr", c[1]))) return FALSE;
         if (*c == '\\') c++;
-        else if (strchr("*+{", *c) && ++n > 2) return FALSE;
+        else if (strchr("*+?{", *c) && ++n > 2) return FALSE;
     }
     return TRUE;
 }
@@ -12624,7 +12626,7 @@ place_of(const rhei *r, const op_t *o)
 static void
 gets_param(rhei *r, const op_t *to, int n)
 {
-    if (to->type == OP_PADSV && to->private & OPpLVAL_INTRO && to->var >= 0 && !r->vars[to->var].seen) r->vars[to->var].param = n + 1;
+    if (to->type == OP_PADSV && to->private & OPpLVAL_INTRO && to->var >= 0 && !r->vars[to->var].seen && !r->vars[to->var].is_state) r->vars[to->var].param = n + 1;
 }
 
 /* Finds the variables that get an argument. at: how many a shift took so far, or -1 if nobody knows. */
@@ -12699,14 +12701,19 @@ mark_reads(rhei *r, op_t *o, sub_t *sub, bool moves)
     for (k = o->first; k; k = k->sibling) mark_reads(r, k, sub, moves);
 }
 
-/* Does the sub always come to where the op `to` has its operands, whatever it is given? Only what is sure to be harmless may stand before. */
-typedef enum { ON, THERE, ENDS } reach_t;
+/* It may die here, also of a warning. */
+static bool
+may_fail(const rhei *r, const op_t *k)
+{
+    return k->taker && k->has & (k->bad | (r->may_stop ? k->may : NONE));
+}
 
 static bool
 is_harmless(const rhei *r, const op_t *o)
 {
     const op_t *k;
-    if (o->taker && o->has & o->bad) return FALSE;
+    if (may_fail(r, o)) return FALSE;
+    if (r->may_stop && o->type == OP_AASSIGN) return FALSE;
     switch (o->type) {
     case OP_SASSIGN:
         k = o->first ? o->first->sibling : NULL;
@@ -12727,38 +12734,36 @@ is_harmless(const rhei *r, const op_t *o)
     return TRUE;
 }
 
-static reach_t
-comes_to(const rhei *r, const op_t *o, const op_t *to)
+/* Marks the ops whose operands are there whenever the sub runs, whatever it is given. Only what is sure to be harmless may stand
+ * before. FALSE: it may not come further. */
+static bool
+goes_on(const rhei *r, op_t *o)
 {
-    const op_t *k = o->first;
+    op_t *k = o->first;
+    op_t alone = *o;
+    bool fails = FALSE;
     switch (o->type) {
-    case OP_AND: case OP_OR: case OP_DOR: case OP_COND_EXPR: case OP_ANDASSIGN: case OP_ORASSIGN: case OP_DORASSIGN: {
-        const reach_t first = k ? comes_to(r, k, to) : ON;
-        if (first != ON) return first;
-        if (o == to) return THERE;
-        for (k = k ? k->sibling : NULL; k; k = k->sibling) if (!is_harmless(r, k)) return ENDS;
-        return ON;
-    }
     case OP_LEAVELOOP: case OP_LEAVETRY: case OP_LEAVETRYCATCH: case OP_PUSHDEFER: case OP_GREPSTART: case OP_MAPSTART: case OP_ANYSTART: case OP_SORT: case OP_SUBST: case OP_SUBSTCONT: case OP_ONCE:
     case OP_PARAMTEST: case OP_ANONCODE:
-        return ENDS;
+        return FALSE;
+    case OP_AND: case OP_OR: case OP_DOR: case OP_COND_EXPR: case OP_ANDASSIGN: case OP_ORASSIGN: case OP_DORASSIGN:
+        if (k && (!goes_on(r, k) || may_fail(r, k))) return FALSE;
+        o->is_sure = TRUE;
+        for (k = k ? k->sibling : NULL; k; k = k->sibling) if (!is_harmless(r, k)) return FALSE;
+        return TRUE;
     default:
         break;
     }
     for (; k; k = k->sibling) {
-        const reach_t in = comes_to(r, k, to);
-        if (in != ON) return in;
-        if (k->taker && k->taker != to && k->has & k->bad) return ENDS;         /* it may die, also of a warning */
+        if (!goes_on(r, k)) return FALSE;
+        if (may_fail(r, k)) { fails = TRUE; if (k->taker != o) return FALSE; }
     }
-    if (o == to) return THERE;
-    if (o->type == OP_LEAVESUB) return ON;
-    if (o->type == OP_NULL || o->type == OP_LINESEQ || o->type == OP_SCOPE || o->type == OP_LEAVE) return ON;
-    {                                                   /* (what is under it was looked at) */
-        op_t alone = *o;
-        if (o->type != OP_SASSIGN) alone.first = NULL;
-        alone.taker = NULL;
-        return is_harmless(r, &alone) ? ON : ENDS;
-    }
+    o->is_sure = TRUE;
+    if (fails) return FALSE;
+    if (o->type == OP_LEAVESUB || o->type == OP_NULL || o->type == OP_LINESEQ || o->type == OP_SCOPE || o->type == OP_LEAVE) return TRUE;
+    if (o->type != OP_SASSIGN) alone.first = NULL;      /* (what is under it was looked at) */
+    alone.taker = NULL;
+    return is_harmless(r, &alone);
 }
 
 /* The call gives the sub as many arguments as it takes. */
@@ -12803,22 +12808,28 @@ blame(pTHX_ rhei *r, const op_t *by, type_t why, const op_t *k, const op_t *to, 
     const op_t *arg = argument(call, n);
     const struct read *up;
     struct wrong *w, **at;
+    const type_t whole = why & UNDEFS ? UNDEFS : why & TEXTS ? TEXTS : KNOWN;
+    bool some = FALSE;
     if (!holds(call, sub, n) || !arg || !(arg->has & why)) return FALSE;
     if (call->turn == r->turn) return call->is_said;    /* another way leads to it too */
     call->turn = r->turn;
     call->is_said = TRUE;
-    is_certain = is_certain && call->ncallees == 1 && fits(call, sub) && comes_to(r, sub->tree, to) == THERE;
-    if (arg->param_of) for (up = arg->reads; up; up = up->next) if (up->has & why) {
-        const bool all = why == STR || !(up->has & ~(by->bad & why));
-        if (!blame(aTHX_ r, by, why, arg, call, up, is_certain && all)) call->is_said = FALSE;
-    }
-    if (arg->param_of && !(arg->untold & why)) return call->is_said;
-    if (!call->in || call->in->is_module) return call->is_said = FALSE;
     if (why == STR) {                                   /* any string for a number: only of what a match gave */
         const op_t *in = arg->type == OP_NULL && arg->first ? arg->first : arg;
-        if (!is_certain || !arg->is_doubtful || in->var < 0 || !isDIGIT(r->vars[in->var].name[1])) return FALSE;
-        is_certain = FALSE;
+        if (!arg->is_doubtful || (!arg->param_of && (in->var < 0 || !isDIGIT(r->vars[in->var].name[1])))) return call->is_said = FALSE;
     }
+    is_certain = is_certain && call->ncallees == 1 && to->is_sure && fits(call, sub);
+    if (arg->param_of) for (up = arg->reads; up; up = up->next) if (up->has & why) {
+        const bool all = why == STR || !(up->has & ~(by->bad & whole));
+        if (blame(aTHX_ r, by, why, arg, call, up, is_certain && all)) some = TRUE;
+        else call->is_said = FALSE;
+    }
+    if (arg->param_of) return call->is_said = call->is_said && some;
+    if (!call->in || call->in->is_module) return call->is_said = FALSE;
+    if (why == STR && !is_certain) return FALSE;
+    if (why == STR) is_certain = FALSE;
+    for (w = call->wrongs; w; w = w->next) if (w->n == n && w->sub == sub && w->is_certain >= is_certain
+        && (w->is_certain || (w->by->taker->type == by->taker->type && w->by->taker->line == by->taker->line && !(w->why & UNDEFS) == !(why & UNDEFS)))) return call->is_said;
     w = TAKE(&r->memory, 1, struct wrong);
     w->by = by;
     w->why = why;
@@ -12853,7 +12864,8 @@ blame_calls(pTHX_ rhei *r, op_t *k)
         if (k->in->is_module && !(k->taker->type == OP_RV2AV || k->taker->type == OP_RV2HV || k->taker->type == OP_RV2SV || k->taker->type == OP_ENTERSUB)) wrong &= ~k->taker->hush;
         for (i = 0; i < C_ARRAY_LENGTH(WHYS); i++) {
             r->turn++;
-            if (wrong & WHYS[i] && blame(aTHX_ r, k, WHYS[i] & ~(type_t)STR, k, k->taker, of, all)) of->told |= WHYS[i];
+            if (wrong & WHYS[i] && blame(aTHX_ r, k, wrong & WHYS[i] & ~(type_t)STR, k, k->taker, of, all)) of->told |= WHYS[i];
+            else if (wrong & WHYS[i] && holds(of->call, k->param_of, k->param - 1) && !(argument(of->call, k->param - 1)->has & wrong & WHYS[i])) of->other |= WHYS[i];
         }
         r->turn++;
         if (!wrong && k->may & of->has & STR && !(k->in->is_module && k->taker->hush & STR)) (void)blame(aTHX_ r, k, STR, k, k->taker, of, TRUE);
@@ -12868,6 +12880,7 @@ mark_params(rhei *r, sub_t *sub)
     find_params(r, sub->tree, &at);
     drop_params(r, sub->tree, NULL);
     mark_reads(r, sub->tree, sub, moves_args(r, sub->tree, NULL, FALSE));
+    (void)goes_on(r, sub->tree);
 }
 
 /* Is another one at the call enough? */
@@ -12875,10 +12888,8 @@ static bool
 is_spare(const op_t *call, const struct wrong *w)
 {
     const struct wrong *v;
-    bool before = TRUE;
     for (v = call->wrongs; v; v = v->next) {
-        if (v == w) before = FALSE;
-        else if (v->n == w->n && v->sub == w->sub && ((v->is_certain && !w->is_certain) || w->why == STR || (before && v->by->taker->type == w->by->taker->type && v->by->taker->line == w->by->taker->line && v->why == w->why))) return TRUE;
+        if (v != w && v->n == w->n && v->sub == w->sub && ((v->is_certain && !w->is_certain) || w->why == STR)) return TRUE;
     }
     return FALSE;
 }
@@ -12942,10 +12953,15 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain, const op_t *ca
 static type_t
 not_told(const op_t *k, type_t why)
 {
-    type_t t = k->untold;
+    type_t t = NONE, more = k->untold;
+    bool some = FALSE;
     const struct read *of;
-    for (of = k->reads; of; of = of->next) if (!(of->told & why)) t |= of->has;
-    return t & why;
+    for (of = k->reads; of; of = of->next) {
+        if (of->told & why) some = TRUE;
+        else if (of->other & why) more |= of->has;
+        else t |= of->has;
+    }
+    return (some ? t : t | more) & why;                 /* (a sub that is read for many calls at once, or in itself, has those that were said too) */
 }
 
 /* The findings under o, in the order of the program. Certain: no value that can be there fits. Possible: one of
@@ -13066,6 +13082,8 @@ answer(pTHX_ rhei *r)
     }
     else {
         sub_t *sub;
+        int v;
+        for (v = 0; v < r->nvars; v++) if (r->vars[v].named && strEQ(r->vars[v].name, "%SIG")) r->may_stop = TRUE;
         for (sub = r->subs; sub; sub = sub->next) if (sub->was_read && sub->tree) mark_params(r, sub);
         for (sub = r->subs; sub; sub = sub->next) if (sub->was_read && sub->tree) blame_calls(aTHX_ r, sub->tree);
         for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module || sub->was_read) n += answer_for(aTHX_ r, sub->tree, sub->is_module);

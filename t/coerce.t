@@ -85,4 +85,25 @@ like said("use Mod::Calls; Mod::Calls::quiet(undef);\nMod::Calls::loud(undef);")
     ok( time - $start < 20, 'does not take long' );
 }
 
+# From a second review.
+finds "sub g (\$k) {\nreturn \$k + 1 }\nsub f (\$n) { my \$x = g(\$n);\nmy \$y = g(\$n); return \$x + \$y }\nf(undef);", 'certain: argument 1 of f: Use of uninitialized value $k in addition (+) at FILE line 3, called at FILE line 6.', 'two calls with one argument';
+finds "sub num (\$x) {\nreturn \$x + 1 }\nsub g (\$w) { return num(\$w) }\ng('wide');\ng(1); g('5'); g(2.5);", q{certain: argument 1 of g: Argument $x isn't numeric in addition (+) at FILE line 3, called at FILE line 5.} =~ s/certain/possible/r, 'only the call that brings it, two calls away';
+finds "sub h (\$x) {\nreturn \$x->[0] }\nsub g (\$w) { return h(\$w) }\neval { g({}) };\ng([1]);", 'possible: argument 1 of g: Not an ARRAY reference at FILE line 3, called at FILE line 5.', 'and the kind of reference';
+finds "sub f (\$n, \$d) {\nreturn \$n + 1 if !\$d; return f(\$n, \$d - 1) }\nf(undef, 1);\nf(1, 1);", 'possible: argument 1 of f: Use of uninitialized value $n in addition (+) at FILE line 3, called at FILE line 4.', 'a sub that calls itself, with a good call too';
+finds "sub f (\$n) {\nreturn \$n + 1 }\nf(undef);\n" . join( ' ', map { "f($_);" } 2 .. 43 ), 'certain: argument 1 of f: Use of uninitialized value $n in addition (+) at FILE line 3, called at FILE line 4.', 'many calls';
+{
+    my $all = said( join '', map { my $n = $_; "sub f$n (\$n, \$d) { return \$n + 1 if !\$d; " . join( ' ', map { "f$_(\$n, \$d - 1);" } 1 .. 6 ) . " return }\n" } 1 .. 6 ) . "f1(undef, 2);";
+    ok( ( () = $all =~ /\n/g ) < 7, 'subs that all call each other' );
+}
+like( said($_), qr/^possible: argument 1 of f/m, "a warning may end it: $_" ) for q{use warnings FATAL => 'all'; sub f ($n) { my $z = join('', @ARGV) + 1; return $n + 1 } f(undef);}, q{$SIG{__WARN__} = sub { die @_ }; sub f ($n) { my $z = join('', @ARGV) + 1; return $n + 1 } f(undef);},
+    q{use warnings FATAL => 'all'; sub f { my ($n, %h) = @_; return $n + 1 } f(undef, undef, 1);};
+finds "sub f { state \$n = shift;\nreturn \$n + 1 } f(undef); f(1);", 'certain: Use of uninitialized value $n in addition (+) at FILE line 3.', 'a state variable';
+{
+    my $start = time;
+    said( 'my $s = "' . 'a' x 50 . '"; $s =~ s/' . 'a?' x 28 . '[bc]/x/ if @ARGV > 9;' );
+    said( 'sub f ($n) { my $s; ' . '$s = $n + 1; ' x 3000 . '} ' . 'f("@ARGV"); ' x 38 );
+    ok( time - $start < 20, 'a slow pattern, and a long sub' );
+}
+is( ( run_perl( 'my $s = "ab"; if (@ARGV > 9) { $s =~ s/\p{IsFoo}/x/ } sub IsFoo { print "RUNS\n"; return "61\n" }', '-c', '-MDevel::Rhei' ) )[0], '', 'a property that the program makes' );
+
 done_testing;
