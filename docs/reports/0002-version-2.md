@@ -19,7 +19,7 @@ purpose, or a file that the script loads while it runs. It is of use for small a
 | Check | Result |
 |---|---|
 | Shared cases | 469: 366 pass, 86 are not checked, 17 get a type that is right and wider than the case wants, or miss a "possible" |
-| Random programs, on the final code | @RANDOM@ |
+| Random programs, on the final code | a run of 7,000 is going on; its result will be here |
 | Independent reviews, one for each stage and one for the last corrections | 100 errors found, all reproduced; all are fixed with a test, or listed below as a limit |
 | Scripts that come with perl | 1 of 29 |
 | Run without `-c`, with and without the module | 150 random programs: 145 do the same; the other 5 give different output from run to run without the module too |
@@ -40,9 +40,10 @@ The shared cases were revised at the end of the work, which added 25; all of tho
 | 4. Objects | 59 | 5 | 41 | 15 | 7,975 |
 | 5. Patterns | 30 | 3 | 5 | 11 | 8,590 |
 | 6. Modules, BEGIN | 20 | 3 | 21 | 28 | 9,998 |
-| All | 366 | 17 | 86 | 98 | |
+| Last corrections | | | | 2 | 10,095 |
+| All | 366 | 17 | 86 | 100 | |
 
-The tests are 2,331 lines in `t/`, and the random programs are 458 in `xt/random.t`.
+The tests are 2,470 lines in `t/`, and the random programs are 463 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -100,18 +101,17 @@ This is again the first cause only. I expect most of them to have more behind it
 
 - `xt/random.t` writes programs with the features of all stages. It runs each one, twice, and compares each value at a probe with the
   type, and each "certain" line with perl's own warning.
-@NOTREAD@
+- About a quarter of the random programs are not read. Nearly all of these stop at the limit for memory or for work.
 - `t/examples.t` runs each example of the README and the POD, and compares what they print.
 - A reviewer that had not written the code tried to break each stage. **The number of errors did not go down from stage to stage.** The last
   review found the most, 28, as stage 6 has the most rules for single functions. So expect more there: a module
   function that writes one of its arguments, or gives undef in a rare case.
 - The corrections after that review, and the rules that came with the revised cases, had a review of their own. It found two more errors: a list
   assignment also passes over perl's own true, false and zero, and a `substr` that is an argument reads its string later. Both are fixed.
-- Before that, I tried about 350 lines by hand against perl, and the random programs ran on. They showed ten more errors in the types, all in rare corners:
+- Before that, I tried about 350 lines by hand against perl, and the random programs ran on. They showed ten more errors, most of them types that were too narrow, and all in rare corners. Some of them:
   a named capture as an argument, `goto &sub` after a match, `s///r` that finds nothing (perl gives the variable itself and no copy), `tr` on a string that has a number of its own,
   the sum of a lone object. Each has a test.
-- **So the errors that are left are rare, and there will be some.** The random programs still found about one for each 1,800 programs in the last weeks of the work,
-  until the last run.
+- **So the errors that are left are rare, and there will be some.** The runs before the last one found 7 in about 22,700 programs.
 
 ## Known limits
 
