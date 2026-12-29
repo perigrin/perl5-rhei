@@ -25,7 +25,7 @@ One new rule will not make one of them readable.
 | Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 168 "types OK", 14 with findings |
 | Scripts that come with perl | 1 of 29, as before |
 | Independent reviews: one for each of stages 1 to 4, two for stage 5 | 57 kinds of error found. All are fixed with a test, or listed below as a limit |
-| Run without `-c`, with and without the module | (this run is not finished yet) |
+| Run without `-c`, with and without the module | 150 random programs: 143 do the same. 7 do not do the same in two runs of perl alone, or change in the same way with another module loaded. None differs because of this module |
 | Tests of version 2 | pass, except those listed at the end, which had to change |
 | `make test`, `make distcheck`, `make disttest` on perl 5.44.0 with threads | pass |
 
@@ -101,7 +101,7 @@ met the limit for memory or work, so there may be more behind it.
 | Script | Causes |
 |---|---|
 | `corelist` | too large |
-| `cpan` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, `$^F`, `%^H`, `$^H`, `@INC` may change, `$^RE_DEBUG_FLAGS`, `$^WARNING_BITS`, an assignment to `vec`, an element of `%^H`, code in a pattern, a reference to a sub that it cannot see, files read at run time, names made at run time, names that are not there, overloading, string `eval`, `&sub` with the arguments of the sub around it, `tie`; then too large |
+| `cpan` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, `$^F`, `$^H`, `%^H`, `@INC` may change, `$^RE_DEBUG_FLAGS`, `$^WARNING_BITS`, an assignment to `vec`, an element of `%^H`, code in a pattern, a reference to a sub that it cannot see, files read at run time, names made at run time, names that are not there, overloading, string `eval`, `&sub` with the arguments of the sub around it, `tie`; then too large |
 | `enc2xs` | C subs without a rule, a reference to a sub that it cannot see, files read at run time, names made at run time, string `eval`, the names of a package; then too large |
 | `encguess` | C subs without a rule, a call back by `Getopt::Std`, `exec`, files read at run time, string `eval`; then too large |
 | `h2ph` | code in a pattern, string `eval`, a variable of that code |
@@ -120,12 +120,12 @@ met the limit for memory or work, so there may be more behind it.
 | `pod2usage` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, a reference to a sub that it cannot see, names made at run time, the names of a package |
 | `podchecker` | names made at run time, `undef &x` or `undef *x`; then too large |
 | `prove` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, files read at run time, globs of variables that move, names made at run time, `open` on a reference, string `eval`; then too large |
-| `ptar` | `BEGIN` blocks of files that use what the program may have changed, `&CORE::...`, C subs without a rule, `$^E`, a reference to a sub that it cannot see, `getgrgid`, `getpwnam`, `getpwuid`, globs of variables that move, names made at run time, `open` on a reference, string `eval`, the names of a package, `tie`; then too large |
+| `ptar` | `BEGIN` blocks of files that use what the program may have changed, `&CORE::...`, C subs without a rule, `$^E`, a glob that gets a reference to a glob in a variable, a reference to a sub that it cannot see, `getgrgid`, `getpwnam`, `getpwuid`, globs of variables that move, names made at run time, `open` on a reference, string `eval`, the names of a package, `tie`; then too large |
 | `ptardiff` | C subs without a rule |
-| `ptargrep` | `&CORE::...`, C subs without a rule, `$^E`, a reference to a sub that it cannot see, files read at run time, `getgrgid`, `getgrnam`, `getpwnam`, `getpwuid`, globs of variables that move, names made at run time, `open` on a reference, string `eval`, the names of a package, `tie`; then too large |
+| `ptargrep` | `&CORE::...`, C subs without a rule, `$^E`, a glob that gets a reference to a glob in a variable, a reference to a sub that it cannot see, files read at run time, `getgrgid`, `getgrnam`, `getpwnam`, `getpwuid`, globs of variables that move, names made at run time, `open` on a reference, string `eval`, the names of a package, `tie`; then too large |
 | `shasum` | C subs without a rule |
 | `splain` | C subs without a rule, `print` to a handle that it takes for closed, string `eval`; then too large |
-| `streamzip` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, `$^E`, `%^H`, `$^H`, `$^WARNING_BITS`, an assignment to `vec`, an element of `%^H`, a reference to a sub that it cannot see, `getpwnam`, names made at run time, names that are not there, `open` on a reference, string `eval`, the names of a package, `tie`, undef as a name, `undef &x` or `undef *x`; then too large |
+| `streamzip` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, `$^E`, `%^H`, `$^H`, `$^WARNING_BITS`, a glob that gets a reference to a glob in a variable, an assignment to `vec`, an element of `%^H`, a reference to a sub that it cannot see, `getpwnam`, names made at run time, names that are not there, `open` on a reference, string `eval`, the names of a package, `tie`, undef as a name, `undef &x` or `undef *x`; then too large |
 | `xsubpp` | `BEGIN` blocks of files that use what the program may have changed, C subs without a rule, a file that cannot be read, files read at run time, `goto`, names made at run time, `open` on a reference, string `eval`, `tie`, `undef &x` or `undef *x`, `x` of a list in an assignment; then too large |
 | `zipdetails` | `$:`, `BEGIN` blocks of files that use what the program may have changed, `&CORE::...`, C subs without a rule, files read at run time, names made at run time, `open` on a reference, string `eval`, subs made again, `tie`, undef as a name, `undef &x` or `undef *x`, `write`, a format; then too large |
 
