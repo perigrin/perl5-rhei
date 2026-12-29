@@ -249,4 +249,13 @@ is_types "my \$b; my \$r = \\\$b; INIT { \$b = *STDOUT }\nPROBE(\$r);", { 3 => '
 is_types "our \@x = (1, 2); my \$b = *x; my \$r = \\\$b; *\$r = ['a'];\nPROBE(\$x[0]);", { 3 => 'Str' }, 'an assignment through it';
 gives_up 'our (@x, @y); my $b = *x; my $r = \$b; *y = $r; PROBE($y[0]);', 'a glob that gets a reference to a glob in a variable at FILE line 2', 'and to a glob';
 
+is_types <<~'P', { 5 => 'Int | Undef, Int | Undef', 7 => 'Inf | Int | Undef' }, 'what an assignment through a sub that gives one of two variables gives';
+    our ($g, $h);
+    sub two :lvalue { @ARGV ? $g : $h }
+    my ($x) = (two() = 1); my $y = two() = 2;
+    PROBE($x, $y);
+    $g = $h = undef; sub adds { two() += 1 } my ($z) = adds();
+    PROBE($z);
+    P
+
 done_testing;

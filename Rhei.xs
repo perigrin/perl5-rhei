@@ -3651,6 +3651,9 @@ write_item(pTHX_ rhei *r, state *s, item *i, value_t v)
     U32 k;
     atom a;
     EACH(r, i->e.cells, k, a) if (in_env(r, a)) { v = as_env(v); break; }
+    now.e.v = v;                    /* (where the item was read before, it has the value of then) */
+    now.e.fixed = FALSE;
+    i->e = now.e;
     EACH(r, i->e.cells, k, a) if (has_atom(r, i->via, a)) old = TRUE;      /* it writes its own key */
     write_cells(aTHX_ r, s, i->e.cells, v);
     now.born = r->now;
