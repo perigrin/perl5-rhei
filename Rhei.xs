@@ -489,6 +489,7 @@ pile_done(pTHX_ rhei *r, pile *p)
     set_t s;
     bool sorted = TRUE;
     for (i = 1; i < p->n && sorted; i++) sorted = p->at[i - 1] < p->at[i];
+    r->work += sorted ? p->n : 8 * (UV)p->n;           /* (a sort takes longer) */
     if (sorted) n = p->n;
     else {
         qsort(p->at, p->n, sizeof(atom), by_number);
