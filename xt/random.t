@@ -642,6 +642,7 @@ sub unsaid ($code) {
         next if $lines[ $call - 1 ] !~ /^\$ran = ''; PROBE/;
         $of_arguments++;
         my ($tag) = $lines[ $line - 1 ] =~ /\$ran (k\d+)"/;
+        next if $what =~ /^Reference.* pattern match/;    # that is the test of an if, before the tag
         my ( $how, $op ) = $what =~ /^(Use of uninitialized value|Argument).*? (?:isn't numeric )?in (.*)/;
         for my $said (@Run::SAID) {
             my @turns = split /^(?=real $call: )/m, $said;
