@@ -135,7 +135,6 @@ is_types <<~'P', { 4 => 'Str | Undef', 5 => 'Int', 7 => 'Str | Undef', 8 => 'Str
     GetOptions( 'many=s@' => \my $many );
     PROBE($same);
     P
-gives_up 'use Getopt::Std; our $opt_a; getopts("a"); PROBE($opt_a);', '\$opt_a, which an option may set at FILE line 2', 'getopts without a hash';
 
 is_types <<~'P', { 4 => 'Int', 5 => 'Int', 7 => 'ArrayRef | Int' }, 'the number of arguments tells which way a sub goes';
     sub f { my $x = 1; if (@_ > 2) { $x = [] } @_ == 1 or $x = {}; return $x }
@@ -349,6 +348,16 @@ is_types <<~'P', { 4 => 'ArrayRef' }, 'reduce does not give the first one if the
     P
 finds <<~'P', 'certain: Use of uninitialized value $u in glob at FILE line 2.', 'and an undef in glob is found';
     my $u; my @g = glob($u); my @i = (1); for my ($i, $e) (builtin::indexed @i) { say $i + 1 }
+    P
+is_types <<~'P', { 4 => 'Scalar' }, 'autoflush';
+    use IO::Handle; my $x = STDOUT->autoflush(1);
+    STDERR->autoflush; open my $fh, '<', $0 or die; $fh->autoflush(0);
+    PROBE($x);
+    P
+is_types <<~'P', { 3 => 'Str | Undef', 4 => 'Str' }, 'getopts into variables named after the options';
+    use Getopt::Std; our ($opt_a, $opt_b); $opt_b = 'x'; @ARGV = ('-b', 'a'); getopts('ab:');
+    PROBE($opt_a);
+    PROBE($opt_b);
     P
 
 done_testing;

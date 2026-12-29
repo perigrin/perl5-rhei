@@ -6571,7 +6571,7 @@ c_sub_of(pTHX_ const CV *cv, GV *gv)
         { "Getopt::Long::GetOptions", "a*", 'g', BOOL_ | INT }, { "Getopt::Long::Configure", "a*", '=', ANY }, { "Getopt::Std::getopts", "a*", 'g', BOOL_ | INT },
         { "Pod::Usage::pod2usage", "a*", '=', ANY }, { "Data::Dumper::Dumper", "a*", '=', STR },
         { "Storable::dclone", "a", '=', ANY }, { "Encode::encode", "aWa", '=', STR | UNDEF }, { "Encode::decode", "aWa", '=', STR | UNDEF },
-        { "Symbol::gensym", "", 'G', NONE },
+        { "Symbol::gensym", "", 'G', NONE }, { "IO::Handle::autoflush", "a*", '=', INT },     /* (it has an object whose DESTROY does the work) */
         { "Encode::decode_utf8", "Wa", '=', STR | UNDEF }, { "Encode::encode_utf8", "a", '=', STR | UNDEF },
         { "Time::HiRes::time", "", '=', INT | NUM }, { "Time::HiRes::sleep", "n", '=', INT | NUM }, { "Time::HiRes::usleep", "n", '=', INT | NUM },
         { "MIME::Base64::encode_base64", "ss", '=', STR }, { "MIME::Base64::decode_base64", "s", '=', STR },
@@ -6584,7 +6584,7 @@ c_sub_of(pTHX_ const CV *cv, GV *gv)
     if (is_there) gv = CvGV(cv);
     pack = gv && GvSTASH(gv) ? HvNAME(GvSTASH(gv)) : NULL;
     if (!pack || (!is_there && strNE(pack, "Carp")) || (is_there && !CvISXSUB(cv) && strNE(pack, "Carp") && strNE(pack, "warnings") && strNE(pack, "Cwd")
-        && strnNE(pack, "Getopt::", 8) && strNE(pack, "Pod::Usage") && strNE(pack, "Symbol") && strNE(pack, "Data::Dumper"))) return NULL;
+        && strnNE(pack, "Getopt::", 8) && strNE(pack, "Pod::Usage") && strNE(pack, "Symbol") && strNE(pack, "IO::Handle") && strNE(pack, "Data::Dumper"))) return NULL;
     for (i = 0; i < C_ARRAY_LENGTH(ALL); i++) {
         const STRLEN n = strlen(pack);
         if (strnEQ(ALL[i].name, pack, n) && strnEQ(ALL[i].name + n, "::", 2) && strEQ(ALL[i].name + n + 2, GvNAME(gv))) return &ALL[i];
@@ -6666,7 +6666,11 @@ get_options(pTHX_ rhei *r, state *s, op_t *o, items all)
     atom a;
     CV *help = get_cv("main::HELP_MESSAGE", 0), *version = get_cv("main::VERSION_MESSAGE", 0);
     if ((help && CvROOT(help)) || (version && CvROOT(version))) { give_up(aTHX_ r, "a sub that Getopt::Std may call"); return; }
-    for (i = 0; (int)i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && strnEQ(r->vars[i].name + 1, "opt_", 4)) { give_up(aTHX_ r, "%s, which an option may set", r->vars[i].name); return; }
+    for (i = 0; (int)i < r->nvars; i++) if (r->vars[i].gv && r->vars[i].reached && strnEQ(r->vars[i].name + 1, "opt_", 4)) {
+        const set_t cells = r->vars[i].name[0] == '$' ? lead(aTHX_ r, s, (int)i) : 0;
+        if (!cells) { give_up(aTHX_ r, "%s, which an option may set", r->vars[i].name); return; }
+        write_cells(aTHX_ r, s, both(aTHX_ r, cells, just(aTHX_ r, WORLD)), some);         /* (WORLD: so a write adds) */
+    }
     for (i = 0; i < l->n + 2; i++) {
         const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
         set_t texts;
@@ -6888,7 +6892,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
         append(&all, is[i]);
     }
     if (c_sub_of(aTHX_ cv, gv) && !o->asked) {
-        if (!(o->flags & OPf_STACKED) && strchr("d=", c_sub_of(aTHX_ cv, gv)->how) && !strpbrk(c_sub_of(aTHX_ cv, gv)->takes, "nsw"))       /* &croak has those of its caller */
+        if (!(o->flags & OPf_STACKED) && strchr("d=", c_sub_of(aTHX_ cv, gv)->how) && !strpbrk(c_sub_of(aTHX_ cv, gv)->takes, "nswW"))       /* &croak has those of its caller */
             is[0] = all = cells_at(aTHX_ r, cells_in(aTHX_ r, s, first_atom(r, lead(aTHX_ r, s, r->args))), 0, 0);
         else if (!(o->flags & OPf_STACKED)) { give_up(aTHX_ r, "a call of %s with the arguments of the sub around it", c_sub_of(aTHX_ cv, gv)->name); return NOTHING; }
         HOLD(r, p, &all, 1);
@@ -7765,7 +7769,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     for (j = 0; j < w.n + (outside ? 1 : 0); j++) {
         state *way = copy_state(aTHX_ r, s);
         items got = NOTHING;
-        const sub_t *sub = j < w.n ? find_sub(r, w.at[j].cv) : NULL;
+        const sub_t *sub = j < w.n && !c_sub_of(aTHX_ w.at[j].cv, NULL) ? find_sub(r, w.at[j].cv) : NULL;
         if (j == w.n) got = unseen(aTHX_ r, way, args, o, want);
         else if (sub) {
             if (w.at[j].as || (any && strEQ(GvNAME(CvGV(w.at[j].cv)), "AUTOLOAD"))) set_autoload(aTHX_ r, way, w.at[j].cv, w.at[j].as);
