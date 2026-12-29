@@ -636,6 +636,7 @@ sub unsaid ($code) {
             my @turns = split /^real $line: *$/m, $said;
             shift @turns;
             splice @turns, 1 if $what =~ /^Argument isn't/;    # a constant then has its number
+            @turns = grep { /^on $line$/m } @turns if $lines[ $line - 1 ] =~ /"on "/;    # (a handler may die for the warning before it)
             push @unsaid, "line $line: certain, but perl does not say: $what" if grep { !/^$how\b.* in \Q$op\E at FILE line $line\b/m } @turns;
         }
     }

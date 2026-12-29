@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,732 lines in `t/`, and the random programs are 704 in `xt/random.t`.
+The tests are 3,732 lines in `t/`, and the random programs are 705 in `xt/random.t`.
 
 ### Why a case is not checked
 
