@@ -39,9 +39,10 @@ or a variable that gets its name by an assignment to a glob. Decision 0003 follo
 
 ## What this costs
 
-- A place that a handler writes is never narrower than what the handler gives it. It could be in
-  simple cases, where the last reference goes at one place in the text. But perl does not guarantee an order when several objects go
-  together, or at the end of the program. So no answer depends on an order.
+- A place that a handler writes is never narrower than what the handler gives it. It could be in simple cases: an object goes when the last
+  reference to it does (`perlobj`, "Destructors"). But that needs counting references, and this does not. `perlobj` also says that a
+  `DESTROY` can be called at any time, and that the order in the global destruction at the end is unpredictable. It promises no order for
+  several objects that go together. So no answer depends on an order.
 - A program with a handler is read at least twice.
 - Without `-c`, a program that loads files when it runs costs one more process.
 - An argument that does not fit moves from a line in the sub to a line at the call, so some answers of version 2 change. The report
