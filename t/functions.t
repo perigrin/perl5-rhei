@@ -413,5 +413,20 @@ is_types <<~'P', { 5 => 'Num', 6 => 'ArrayRef | False | Str | Undef', 8 => 'Int'
     if ($n && looks_like_number $y) { PROBE($y) }
     unless (looks_like_number($h{a})) { PROBE($h{a}) }
     P
+is_types <<~'P', { 3 => 'False | Int', 5 => 'ArrayRef | True', 7 => 'ArrayRef | True', 9 => 'Str' }, 'nor does it write to the other constants of perl';
+    use builtin 'true'; no warnings; my %none;
+    sub f { ($_[0]) = (6); PROBE($_[0]) }
+    f(3 == 4); f(!$ARGV[0]); f(defined $none{a}); f("a" =~ s/b//r eq "b");
+    for my $e (!!1) { ($e) = ([]); PROBE($e) }
+    my $r = \true; ($$r) = ([]);
+    PROBE($$r);
+    sub g { ($_[0]) = ('a');
+        PROBE($_[0]) }
+    g(scalar(keys %none));
+    P
+
+finds 'for my $e (!!1) { ($e) = (undef); my $n = "$e" }', 'possible: Use of uninitialized value $e in string at FILE line 2.', 'a write of undef that perl passes over';
+finds 'my $z; sub f { } f(substr($z, 0, 1)); for (substr($z, 0, 1)) { my $q = 1 }', '', 'a substr that waits until it is read';
+finds 'my $u; my %h; my $n = exists $h{$u};', 'certain: Use of uninitialized value $u in exists at FILE line 2.', 'exists with undef';
 
 done_testing;

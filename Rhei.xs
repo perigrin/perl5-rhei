@@ -205,6 +205,7 @@ typedef struct op_t {
     const char *says;               /* what is always wrong here, unless it is */
     const signature_t *sig;
     bool in_value;                  /* a test of an || or && whose value is used: known texts tell which way it goes */
+    OPCODE asked_by;                /* the exists or the delete of an element, which is a null op then */
     bool asks_number;               /* a call of looks_like_number */
     bool is_goto;                   /* a return that was `goto &f` */
     bool is_c;                      /* a call of a sub that is written in C */
@@ -1128,6 +1129,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
         to->first->type = OP_NULL;                  /* the test of an elsif, whose variables stay */
         to->first->was = OP_NULL;
     }
+    if ((o->op_type == OP_EXISTS || o->op_type == OP_DELETE) && to->first) to->first->asked_by = o->op_type;
     to->is_join = o->op_type == OP_STRINGIFY && o->op_folded;
     if ((o->op_type == OP_SORT && o->op_private & OPpSORT_INPLACE) || (o->op_type == OP_REVERSE && o->op_private & OPpREVERSE_INPLACE)) {
         op_t *array = to->first;
@@ -4598,6 +4600,7 @@ part_of_string(pTHX_ rhei *r, state *s, op_t *o)
     if (k || n < 2 || (n == 4 && !is_target(a[0])) || (n < 4 && o->flags & OPf_MOD && a[0]->type != OP_CONST && !is_target(a[0]))) { no_rule(aTHX_ r, o); return NOTHING; }
     for (i = 0; i < n; i++) {
         const bool is_number = i == 1 || i == 2;
+        if (!i && n < 4 && o->flags & OPf_MOD) continue;        /* perl reads the string when it reads the piece */
         taken(aTHX_ r, s, a[i], o, is[i], is_number ? NOT_A_NUMBER : NOT_A_STRING, is_number ? MAYBE_NUMBER : MAYBE_STRING);
         if (is_number) converted(aTHX_ r, s, is[i]);
     }
@@ -4663,13 +4666,18 @@ in_place(pTHX_ rhei *r, state *s, op_t *o)
     return is;
 }
 
-/* A list assignment passes over perl's own undef, which a call or a foreach may have led to. Any other constant makes it die. */
+/* A list assignment passes over perl's own undef, true, false and zero, which a call or a foreach may have led to.
+ * Any other constant makes it die. */
 static void
 write_listed(pTHX_ rhei *r, state *s, item *to, value_t v)
 {
     U32 i;
     atom a;
-    EACH(r, to->e.cells, i, a) if (a != ABSENT && r->atoms[a].fixed && content(aTHX_ r, s, a).type & UNDEFS) v.type |= UNDEF;
+    EACH(r, to->e.cells, i, a) if (a != ABSENT && r->atoms[a].fixed) {
+        const type_t held = content(aTHX_ r, s, a).type;
+        if (held & UNDEFS) v = with_type(aTHX_ r, v, UNDEF);
+        v = with_type(aTHX_ r, v, held & (BOOL_ | INT));
+    }
     write_item(aTHX_ r, s, to, v);
 }
 
@@ -9849,7 +9857,7 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain)
 {
     const char *name = k->taker->is_c ? "" : name_of(aTHX_ r, k);
     const char *how = is_certain ? "certain" : "possible", *space = *name ? " " : "";
-    const char *desc = PL_op_desc[k->taker->is_join ? OP_JOIN : k->taker->type == OP_MULTICONCAT && k->taker->private & OPpMULTICONCAT_FAKE ? OP_SPRINTF : k->taker->type];
+    const char *desc = PL_op_desc[k->taker->is_join ? OP_JOIN : k->taker->type == OP_MULTICONCAT && k->taker->private & OPpMULTICONCAT_FAKE ? OP_SPRINTF : k->taker->type == OP_NULL && k->taker->asked_by ? k->taker->asked_by : k->taker->type];
     SV *what = sv_newmortal();
     const OPCODE taker = k->taker->type;
     const char *kind = taker == OP_RV2AV ? "an ARRAY" : taker == OP_RV2HV ? "a HASH" : taker == OP_RV2SV ? "a SCALAR"

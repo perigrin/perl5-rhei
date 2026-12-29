@@ -18,9 +18,9 @@ purpose, or a file that the script loads while it runs. It is of use for small a
 
 | Check | Result |
 |---|---|
-| Shared cases | 444: 339 pass, 86 are not checked, 19 get a type that is right and wider than the case wants, or miss a "possible" |
+| Shared cases | 469: 366 pass, 86 are not checked, 17 get a type that is right and wider than the case wants, or miss a "possible" |
 | Random programs, on the final code | @RANDOM@ |
-| Independent reviews, one for each stage | 98 errors found, all reproduced; all are fixed with a test, or listed below as a limit |
+| Independent reviews, one for each stage and one for the last corrections | 100 errors found, all reproduced; all are fixed with a test, or listed below as a limit |
 | Scripts that come with perl | 1 of 29 |
 | Run without `-c`, with and without the module | 150 random programs: 145 do the same; the other 5 give different output from run to run without the module too |
 | `make test`, `make distcheck`, `make disttest` on perl 5.44.0 with threads | pass |
@@ -28,6 +28,7 @@ purpose, or a file that the script loads while it runs. It is of use for small a
 ## Stage by stage
 
 I sorted the shared cases into stages by a search for the features in their text, so a few may be counted one stage off.
+The shared cases were revised at the end of the work, which added 25; all of those pass.
 "Before" are the cases that need only what version 1 had. "Code" is the size of `Rhei.xs` when the stage was done.
 
 | Stage | Pass | Wider | Not checked | Errors a review found | Code (lines) |
@@ -35,11 +36,11 @@ I sorted the shared cases into stages by a search for the features in their text
 | Before | 30 | 0 | 2 | | 1,964 |
 | 1. Arrays and hashes | 127 | 5 | 6 | 19 | 5,712 |
 | 2. References and closures | 46 | 1 | 8 | 14 | 6,189 |
-| 3. Arguments | 50 | 2 | 3 | 11 | 6,649 |
+| 3. Arguments | 54 | 0 | 3 | 11 | 6,649 |
 | 4. Objects | 59 | 5 | 41 | 15 | 7,975 |
-| 5. Patterns | 9 | 3 | 5 | 11 | 8,590 |
-| 6. Modules, BEGIN | 18 | 3 | 21 | 28 | 9,998 |
-| All | 339 | 19 | 86 | 98 | |
+| 5. Patterns | 30 | 3 | 5 | 11 | 8,590 |
+| 6. Modules, BEGIN | 20 | 3 | 21 | 28 | 9,998 |
+| All | 366 | 17 | 86 | 98 | |
 
 The tests are 2,331 lines in `t/`, and the random programs are 458 in `xt/random.t`.
 
@@ -104,8 +105,13 @@ This is again the first cause only. I expect most of them to have more behind it
 - A reviewer that had not written the code tried to break each stage. **The number of errors did not go down from stage to stage.** The last
   review found the most, 28, as stage 6 has the most rules for single functions. So expect more there: a module
   function that writes one of its arguments, or gives undef in a rare case.
-- The corrections after the last review had no independent review. I tried about 200 more lines by hand, most of them calls of common functions, against perl, and found
-  one more error, which one of the corrections had made (`reductions` lost its first value). It is fixed. The random programs had not shown it.
+- The corrections after that review, and the rules that came with the revised cases, had a review of their own. It found two more errors: a list
+  assignment also passes over perl's own true, false and zero, and a `substr` that is an argument reads its string later. Both are fixed.
+- Before that, I tried about 350 lines by hand against perl, and the random programs ran on. They showed ten more errors in the types, all in rare corners:
+  a named capture as an argument, `goto &sub` after a match, `s///r` that finds nothing (perl gives the variable itself and no copy), `tr` on a string that has a number of its own,
+  the sum of a lone object. Each has a test.
+- **So the errors that are left are rare, and there will be some.** The random programs still found about one for each 1,800 programs in the last weeks of the work,
+  until the last run.
 
 ## Known limits
 
