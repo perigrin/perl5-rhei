@@ -347,7 +347,8 @@ sub checked () {
     my ( $l, $r ) = map { rand() < .7 ? place() : constant() } 1, 2;
     my $first = rand() < .5 ? "$l = " . pick( 'undef', '"w"', constant() ) . ";\n" : '';
     $first = '' if $l !~ /^\$/;
-    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)", "sum(1, $l)", "max($l, 1)", "maxstr($l)", "$l =~ m{w}", "\$b1 = ($l =~ m{w})", "($l =~ s{w}{b}r)" ) . ";\n";
+    my $on = "$l $r" =~ /\$\$|->|\{\$/ ? ' print STDERR "on ", __LINE__, "\n";' : '';    # an eval may keep what perl says
+    return $first . 'PROBE(); $z1 = ' . pick( $l . pick( ' + ', ' * ', ' . ', ' == ', ' eq ', ' <=> ' ) . $r, "-($l)", "join(\"\", $l)", "uc($l)", "int($l)", "sum(1, $l)", "max($l, 1)", "maxstr($l)", "$l =~ m{w}", "\$b1 = ($l =~ m{w})", "($l =~ s{w}{b}r)" ) . ";$on\n";
 }
 
 sub expr ( $left = 2 ) {
@@ -625,6 +626,7 @@ sub unsaid ($code) {
                 my @turns = split /^real $line: *$/m, $said;
                 shift @turns;
                 pop @turns if @turns && $turns[-1] !~ m{\S};      # perl itself was stopped there
+                @turns = grep { /^on $line$/m } @turns if $lines[ $line - 1 ] =~ /"on "/;
                 push @unsaid, "line $line: certain, but perl does not say: $what" if grep { index( $_, "$what at FILE line $line" ) < 0 && index( $_, "$what (perhaps" ) < 0 } @turns;
             }
             next;
