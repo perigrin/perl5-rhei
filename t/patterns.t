@@ -168,5 +168,21 @@ is_types <<~'P', { 3 => 'DualVar | Str', 4 => 'DualVar | Str' }, 'tr and chop le
     my $d = dualvar(5, ''); $d =~ tr/a-z//d; PROBE($d);
     my $e = dualvar(5, ''); chop $e; PROBE($e);
     P
+is_types <<~'P', { 4 => 'ArrayRef | Str', 6 => 'Str', 7 => 'Str' }, 's///r that finds nothing gives the variable itself';
+    no warnings;
+    my $x = 'abc'; for ($x =~ s/z//r) { $_ = [] }
+    PROBE($x);
+    my $y = 'abc'; $_ = [] for map { s/z//r } $y;
+    PROBE($y);
+    my $n = 5; my $m = $n =~ s/z//r; PROBE($m);
+    P
+
+is_types <<~'P', { 4 => 'Str | Undef', 5 => 'Str | Undef' }, 'a variable of a match may be written to itself';
+    no warnings; "a" =~ /(a)/;
+    sub f {
+        $_[0] = $_[0]; PROBE($_[0]);
+        $_[0] = $_[0] =~ s/z//r; PROBE($_[0]) }
+    f($1);
+    P
 
 done_testing;

@@ -4472,6 +4472,14 @@ assign_to(pTHX_ rhei *r, state *s, op_t *target, items from)
     is = target_of(aTHX_ r, s, target);
     LET_GO(r, p);
     if (s->dead || r->gave_up) return NOTHING;
+    {                               /* $1 = $1 does nothing, where any other write to $1 dies */
+        U32 i;
+        atom a;
+        if (r->sets[is.last->e.cells].n == 1) EACH(r, from.first->e.cells, i, a) if (r->atoms[a].how == BY_MATCH && r->atoms[r->sets[is.last->e.cells].at[0]].how == BY_MATCH) {
+            may_die(aTHX_ r, s);
+            return is;
+        }
+    }
     write_item(aTHX_ r, s, is.last, from.first->e.v);
     return is;
 }
@@ -8426,7 +8434,11 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     LET_GO(r, pinned);
     if (o->pat->keeps) {
         *won = value(aTHX_ r, STR);
-        *lost = one_value(aTHX_ r, was);
+        *lost = one_value(aTHX_ r, was);            /* the variable itself, and no copy */
+        if (is.last && is.last->kind == ONE && is.last->e.cells) {
+            lost->first->e.cells = is.last->e.cells;
+            lost->first->e.fixed = TRUE;
+        }
         return;
     }
     if (is.last && is.last->kind == ONE && is.last->e.cells) write_item(aTHX_ r, s, is.last, of_type(STR));
