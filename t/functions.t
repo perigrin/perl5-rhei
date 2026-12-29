@@ -385,5 +385,17 @@ is_types <<~'P', { 3 => 'Str | Undef', 6 => 'Str', 7 => 'Str' }, 'a piece of a s
     PROBE($x);
     cut($y, 0); PROBE($y);
     P
+is_types <<~'P', { 4 => 'Int | Undef, Int', 7 => 'Int | Undef', 9 => 'Str | Undef', 11 => 'Int' }, 'a list assignment passes over the undef that is a constant of perl';
+    my @odd = (1, 2, 3); my $n;
+    for my ($x, $y) (@odd) {
+        ($y, $n) = (5, 6); PROBE($y, $n);
+    }
+    sub f {
+        ($_[0]) = (3); PROBE($_[0]) }
+    f(undef); f(my $z);
+    for my ($x, $y) (@odd) { if (($y) = 'ab' =~ /(b)/) { PROBE($y) } }
+    my $w; for my $e ($w) {
+        ($e) = (4); PROBE($e) }
+    P
 
 done_testing;

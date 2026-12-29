@@ -4650,6 +4650,16 @@ in_place(pTHX_ rhei *r, state *s, op_t *o)
     return is;
 }
 
+/* A list assignment passes over perl's own undef, which a call or a foreach may have led to. Any other constant makes it die. */
+static void
+write_listed(pTHX_ rhei *r, state *s, item *to, value_t v)
+{
+    U32 i;
+    atom a;
+    EACH(r, to->e.cells, i, a) if (a != ABSENT && r->atoms[a].fixed && content(aTHX_ r, s, a).type & UNDEFS) v.type |= UNDEF;
+    write_item(aTHX_ r, s, to, v);
+}
+
 /* `got`, if wanted: the list that was assigned, and the first target if it is a scalar. */
 static items
 list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
@@ -4708,7 +4718,7 @@ list_assign(pTHX_ rhei *r, state *s, op_t *o, list_t **got, items *targets_got)
                     continue;
                 }
                 if (t->kind != ONE) { no_rule(aTHX_ r, o); break; }
-                if (t->e.cells) write_item(aTHX_ r, s, t, e.v);
+                if (t->e.cells) write_listed(aTHX_ r, s, t, e.v);
                 else ((item *)t)->e.v = e.v;        /* undef: the list has what would go there */
                 continue;
             }
@@ -5124,7 +5134,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no, items *if_ye
                 EACH(r, t->e.cells, k, a) if (has_atom(r, rest, a)) again = TRUE;
                 if (again) break;
                 const entry e = i < l->n ? l->at[i] : l->rest[(i - l->n) & 1];
-                write_item(aTHX_ r, s, t, e.v);
+                write_listed(aTHX_ r, s, t, e.v);
                 write_item(aTHX_ r, *no, t, of_type(UNDEF));
             }
         return;
