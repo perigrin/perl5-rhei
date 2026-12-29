@@ -38,10 +38,10 @@ I sorted the shared cases into stages by a search for the features in their text
 | 3. Arguments | 50 | 2 | 3 | 11 | 6,649 |
 | 4. Objects | 59 | 5 | 41 | 15 | 7,975 |
 | 5. Patterns | 9 | 3 | 5 | 11 | 8,590 |
-| 6. Modules, BEGIN | 18 | 3 | 21 | 28 | 9,999 |
+| 6. Modules, BEGIN | 18 | 3 | 21 | 28 | 9,998 |
 | All | 339 | 19 | 86 | 98 | |
 
-The tests are 2,324 lines in `t/`, and the random programs are 458 in `xt/random.t`.
+The tests are 2,331 lines in `t/`, and the random programs are 458 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -104,7 +104,8 @@ This is again the first cause only. I expect most of them to have more behind it
 - A reviewer that had not written the code tried to break each stage. **The number of errors did not go down from stage to stage.** The last
   review found the most, 28, as stage 6 has the most rules for single functions. So expect more there: a module
   function that writes one of its arguments, or gives undef in a rare case.
-- The corrections after the last review had tests and the random programs, but no review of their own.
+- The corrections after the last review had no independent review. I tried about 200 more lines by hand, most of them calls of common functions, against perl, and found
+  one more error, which one of the corrections had made (`reductions` lost its first value). It is fixed. The random programs had not shown it.
 
 ## Known limits
 

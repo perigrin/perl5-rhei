@@ -366,5 +366,16 @@ is_types <<~'P', { 3 => 'ArrayRef | Int | Undef' }, 'reductions starts with the 
 is_types <<~'P', { 2 => 'Str | Undef' }, 'substr of a constant, given to a sub';
     my $i = @ARGV; PROBE(substr("abc", $i, 1));
     P
+is_types <<~'P', { 4 => 'ArrayRef | HashRef | Undef', 6 => 'ArrayRef | HashRef | Undef' }, 'a block in a sub that calls itself';
+    use List::Util qw(first any);
+    sub walk ($t, $x) { my $w = $t->{x} ? {} : [];
+        return first { PROBE($x); ref } ($t->{k} ? walk($t->{k}, $w) : ()), $w }
+    my $r = walk({ k => { x => 1, k => { x => 0 } } }, undef);
+    PROBE($r);
+    P
+finds <<~'P', '', 'a block that never runs has nothing wrong';
+    use List::Util 'reduce';
+    say reduce { $a + $b } 5;
+    P
 
 done_testing;

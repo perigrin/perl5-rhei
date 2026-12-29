@@ -439,7 +439,7 @@ for my $seed ( $first .. $first + $programs - 1 ) {
     print $code if $ENV{RHEI_SHOW};
     if ( !ref $types ) {
         if ( $types =~ /not checked: (.*?) at/ ) { $why{$1}{count}++; $why{$1}{seed} = $seed }
-        elsif ( $types =~ /had compilation errors/ ) { $why{'no valid program'}{count}++; $why{'no valid program'}{seed} = $seed }    # (perl takes the `any` of sort((any { … for a sub)
+        elsif ( $types =~ /had compilation errors|^Can't "\w+" out of/m ) { $why{'no valid program'}{count}++; $why{'no valid program'}{seed} = $seed }    # (perl takes the `any` of sort((any { … for a sub)
         else { $wrong++; fail("seed $seed: no answer: $types") }
         next;
     }

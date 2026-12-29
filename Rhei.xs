@@ -6736,17 +6736,29 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         value_t fits;
         set_t code;
         items over = NOTHING;
+        atom by;
+        sub_t *block;
+        int n_seen;
         for (k = first, n = 0; k != last && k->type == OP_PUSHMARK; k = k->sibling, n++) NOOP;
         l = k != last ? list_of(aTHX_ r, is[n]) : NULL;
         if (!l || l->n != 1 || l->more) { give_up(aTHX_ r, "%s with code that is not known", c->name); return NOTHING; }
         code = led_to(aTHX_ r, scalar_of(aTHX_ r, s, is[n]), CODE, &fits);
-        if (r->sets[code].n != 1 || has_atom(r, code, WORLD) || r->sub_at[r->atoms[r->sets[code].at[0]].b]->by_args) {
+        for (i = 1; i < r->sets[code].n; i++) if (r->atoms[r->sets[code].at[i]].b != r->atoms[r->sets[code].at[0]].b) break;
+        if (!code || i < r->sets[code].n || has_atom(r, code, WORLD) || r->sub_at[r->atoms[r->sets[code].at[0]].b]->by_args) {
             give_up(aTHX_ r, "%s with code that is not known", c->name);
             return NOTHING;
         }
+        by = r->sets[code].at[0];
+        block = r->sub_at[r->atoms[by].b];
+        if (!SvCUR(block->name) || strEQ(SvPVX(block->name), "__ANON__")) block->was_read = TRUE;      /* if it never runs, there is nothing wrong in it */
+        for (n_seen = 0; r->sets[code].n > 1 && n_seen < block->nsees; n_seen++) {      /* made before by a call that is still running: it has the variables of both */
+            set_t seen = 0;
+            for (i = 0; i < r->sets[code].n; i++) seen = both(aTHX_ r, seen, name_now(s, atom_by(aTHX_ r, BY_PART, NAME, r->sets[code].at[i], block->sees[n_seen])));
+            if (seen) put_name(aTHX_ r, s, atom_by(aTHX_ r, BY_PART, NAME, by, block->sees[n_seen]), seen);
+        }
         for (k = k->sibling, n++; k != last; k = k->sibling, n++) append(&over, is[n]);
         if (c->how == 'r' || c->how == 'R') {
-            const value_t v = reduce_list(aTHX_ r, s, o, r->sets[code].at[0], over, c->how == 'R');
+            const value_t v = reduce_list(aTHX_ r, s, o, by, over, c->how == 'R');
             if (s->dead || r->gave_up) return NOTHING;
             return c->how == 'r' ? one_value(aTHX_ r, v) : want == G_LIST ? any_number(aTHX_ r, entry_of(v)) : one_value(aTHX_ r, with_type(aTHX_ r, v, INT | UNDEF));
         }
@@ -6755,7 +6767,7 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first, op_t *l
         lead(aTHX_ r, s, r->topic);
         give_cells(aTHX_ r, s, to, o);
         over = a_list(aTHX_ r, to);
-        run_for_each(aTHX_ r, s, r->sub_at[r->atoms[r->sets[code].at[0]].b]->tree, r->sets[code].at[0], &r->topic, 1, over, NO_ENTRY, o, NULL, &gave);
+        run_for_each(aTHX_ r, s, block->tree, by, &r->topic, 1, over, NO_ENTRY, o, NULL, &gave);
         if (s->dead || r->gave_up) return NOTHING;
         if (gives) return value(aTHX_ r, gives);
         one = list_any(aTHX_ r, list_of(aTHX_ r, over));
