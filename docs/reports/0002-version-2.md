@@ -102,6 +102,8 @@ This is again the first cause only. I expect most of them to have more behind it
 - `xt/random.t` writes programs with the features of all stages. It runs each one, twice, and compares each value at a probe with the
   type, and each "certain" line with perl's own warning.
 - 1,652 of the 7,000 random programs (24%) are not read. 1,568 of these stop at the limit for memory or for work.
+- Each stage has far more than 5,000 of these programs. In the 5,348 that were read, the statements chosen at random use arrays and hashes in 5,348,
+  references in 5,347, arguments in 5,337, objects in 5,319, patterns in 5,343, and modules or their functions in 5,336.
 - `t/examples.t` runs each example of the README and the POD, and compares what they print.
 - A reviewer that had not written the code tried to break each stage. **The number of errors did not go down from stage to stage.** The last
   review found the most, 28, as stage 6 has the most rules for single functions. So expect more there: a module
@@ -144,7 +146,21 @@ Those of the two tables above, and:
 
 ## Tests of version 1 that changed
 
-The three results and their exit statuses are the same. The types got narrower in some places, as decision 0003 says, because a sub is now read for each
+**The three results and their exit statuses are the same.** I ran the 237 programs that the tests of version 1 check, with both versions:
+
+| Version 1 | Version 2 | Programs |
+|---|---|---|
+| types OK, status 0 | the same | 113 |
+| a finding, status 1 | the same | 33 |
+| not checked, status 2 | the same | 19 |
+| not checked, status 2 | now read: 18 are OK, 1 has a finding | 19 |
+| does not compile, or ends before the check | the same status | 3 |
+| run without `-c` | the same output and status | 50 |
+
+**Not all tests of version 1 pass as they were written.** 64 of their 446 assertions fail with version 2: they say that a program is not checked
+which is now read, or they want a wider type, or in one case a second line. To keep them would mean not to read arguments, aliases and modules. So they are changed, as listed below.
+
+The types got narrower in some places, as decision 0003 says, because a sub is now read for each
 call. perl's values agree with each new type.
 
 | Test file | What changed |
