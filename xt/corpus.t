@@ -44,7 +44,7 @@ sub unsaid ( $code, $typed ) {
     while ( $typed =~ /^certain: (?!Reference)(.*) at FILE line (\d+)\.$/mg ) {
         my ( $what, $line ) = ( $1, $2 );
         next if $what =~ /^(?:Use|Arg|Odd)/ && $code =~ /__WARN__/;    # which then goes to the program
-        my $start = $what =~ /^(Use of uninitialized value|Argument)/ ? $1 : $what;
+        my $start = $what =~ /^(Use of uninitialized value|Argument|Can't call method)/ ? $1 : $what;
         for my $said (@Run::SAID) {
             next if $said !~ /^real @{[ $line - 1 ]}:/m;
             push @unsaid, ( ( split /\n/, $code )[ $line - 1 ] =~ /\?|&&|\|\||\/\/|\b(?:and|or|if|unless|for)\b/ ? 'LOOK' : 'WRONG' ) . ": line $line: certain, but perl does not say: $what" if $said !~ /^\Q$start\E.* at FILE line $line\b/m;

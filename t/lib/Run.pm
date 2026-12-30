@@ -54,7 +54,7 @@ sub missing ( $code, $types, $run = $code ) {
         my ( $out, $err ) = run_perl( $run, '-It/lib', '-MReal' );
         next if $err =~ /Out of memory/;    # perl then ends the program at any place, and runs its defer blocks
         push @SAID, $err;
-        for ( $err =~ /^(real \d+: .*)$/mg ) {
+        for ( $err =~ /^(real \d+: .*)\n/mg ) {    # (the last line may be cut)
             my ( $line, $kinds ) = /^real (\d+): (.*)$/;
             # caller gives the line of the `if` for a lone statement in its block, where a warning gives that of the statement
             $line++ while !$types->{$line} && grep { $_ > $line } keys %$types;

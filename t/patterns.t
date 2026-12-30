@@ -248,6 +248,6 @@ finds <<~'P', <<~'F', 's/// on what may be a constant';
     F
 
 # (Perl writes them when a pattern has such a verb.)
-gives_up "our \$$_ = []; say 1 if 'a' =~ /(*:seen)a/; PROBE(\$$_);", "a write to \\\$$_ at FILE line 2", "\$$_" for qw(REGMARK REGERROR);
+gives_up "package A; our \$$_ = []; say 1 if 'a' =~ /(*:seen)a/; PROBE(\$$_);", "a write to \\\$A::$_ at FILE line 2", "\$$_" for qw(REGMARK REGERROR);
 
 done_testing;

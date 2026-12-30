@@ -324,4 +324,19 @@ for my $version ( 'v5.10', '5.10.1', '5.010' ) {
     is $err, "FILE types OK\nFILE syntax OK\n", "require $version is no file";
 }
 
+# A name that only this file sees, as builtin::export_lexically gives it.
+file 'A/Lexical.pm', "package A::Lexical; use v5.44; no warnings;\nsub import { builtin::export_lexically( three => \\&three, '\$four' => \\my \$x ) }\nsub three (\$n = 3) { return \$n }\n1;\n";
+is_types <<~'P', { 3 => 'Int', 4 => 'Str', 5 => 'Int' }, 'a sub that a module exports to the scope of the file';
+    use A::Lexical;
+    PROBE(three());
+    PROBE(three('a'));
+    sub f { return three() } PROBE(f());
+    P
+
+file 'A/Inner.pm', "use v5.44; use experimental 'class'; class A::Inner { my sub three (\$n = 3) { return \$n } method get { return three() } }\n1;\n";
+is_types <<~'P', { 3 => 'Int' }, 'a `my sub` in a class of another file';
+    use A::Inner;
+    PROBE(A::Inner->new->get);
+    P
+
 done_testing;

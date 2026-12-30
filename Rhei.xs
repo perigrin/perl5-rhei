@@ -7319,6 +7319,13 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
     return gives;
 }
 
+static CV *
+state_sub(pTHX_ const var_t *v)
+{
+    SV *sv = PadARRAY(PadlistARRAY(CvPADLIST(v->outer))[1])[v->slot];
+    return sv && SvTYPE(sv) == SVt_PVCV ? (CV *)sv : NULL;
+}
+
 /* The sub that a `my sub` leads to. */
 static value_t
 my_sub(pTHX_ rhei *r, const state *s, int var)
@@ -7327,7 +7334,7 @@ my_sub(pTHX_ rhei *r, const state *s, int var)
     value_t f = refs_to(aTHX_ r, name_now(s, v->key));
     const sub_t *sub;
     if (f.set) return f;
-    sub = find_sub(r, v->is_state ? (CV *)PadARRAY(PadlistARRAY(CvPADLIST(v->outer))[1])[v->slot] : PadnamePROTOCV(v->pad));
+    sub = find_sub(r, v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad));
     if (!sub) { give_up(aTHX_ r, "%s, which cannot be found", v->name); return NOTHING_YET; }
     return ref_to(aTHX_ r, code_of(aTHX_ r, sub));
 }
@@ -11302,6 +11309,7 @@ reach_var(pTHX_ rhei *r, int var)
     var_t *v = &r->vars[var];
     if (v->reached) return;
     v->reached = TRUE;
+    if (!v->gv && v->name[0] == '&' && v->outer) reach(aTHX_ r, (SV *)(v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad)));     /* of a module, or from builtin::export_lexically */
     if (!v->gv) return;
     if (v->name[0] == '&') {
         CV *cv = GvCVGEN(v->gv) ? NULL : GvCV(v->gv);
@@ -12272,7 +12280,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
         if (v->gv) {
             name = GvNAME(v->gv);
             if (sv && is_tied(sv) && v->gv != PL_envgv && !is_config(sv) && !(sigil == '%' && GvSTASH(v->gv) == PL_defstash && (strEQ(name, "+") || strEQ(name, "-")))) give_up(aTHX_ r, "%s, which is tied", v->name);
-            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (((U8)name[0] < 128 && !isIDFIRST_A(name[0])) || strEQ(name, "REGMARK") || strEQ(name, "REGERROR"))) || (sv && (is_odd(sv) || is_perls(aTHX_ r, sv)) && v->gv != PL_envgv && i != r->sig_var));
+            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || strEQ(name, "REGMARK") || strEQ(name, "REGERROR") || (sv && (is_odd(sv) || is_perls(aTHX_ r, sv)) && v->gv != PL_envgv && i != r->sig_var));
             for (k = 0; k < i; k++)
                 if (r->vars[k].gv && r->vars[k].reached && r->vars[k].name[0] == sigil && GvGP(r->vars[k].gv) == GvGP(v->gv)) give_up(aTHX_ r, "%s, which has another name too", v->name);
         }

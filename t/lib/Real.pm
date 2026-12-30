@@ -26,6 +26,6 @@ sub kind ($value) {
 $SIG{__DIE__} = sub { print STDERR @_ } if $ENV{RHEI_SAY_ALL};
 
 no strict 'refs';
-*{'main::PROBE'} = sub { say STDERR 'real ', (caller)[2], ': ', join ', ', map { kind($_) } @_; return };
+*{'main::PROBE'} = sub { my $said = 'real ' . (caller)[2] . ': ' . join( ', ', map { kind($_) } @_ ) . "\n"; print STDERR $said; return };
 *{"${_}::PROBE"} = \&main::PROBE for qw(C1 C2 C3 Pt Kid);    # the classes of xt/random.t
 1;
