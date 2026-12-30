@@ -6,6 +6,7 @@ Revision history for Devel-Rhei
         - Reads larger programs: it frees what it needs no longer while it reads
         - A sub that is called often gets only what it can reach. What it cannot reach keeps its type
         - After a call that shares its reading with others: a value that was read before it, and that it writes, has both types
+        - Stops at a file that two packages read, if an import in it asks for its caller, where it could give a type that was too narrow
         - An argument is followed into a sub for 40 calls as before, but for 12 in a large program
 
 0.003   not released

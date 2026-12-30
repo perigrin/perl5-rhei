@@ -169,6 +169,21 @@ gives_up <<~'P', 'A/imports.pm, which uses the package that reads it at FILE lin
     package Other { sub in { require A::imports } }
     @ARGV ? Other::in() : require A::imports;
     P
+file 'A/into.pm', <<~'F';
+    package A::into; use v5.44; no strict 'refs';
+    sub import { my $c = caller; push @{ ${"${c}::list"}[0] }, 's' if @{"${c}::list"} }
+    1;
+    F
+file 'A/imports_into.pm', <<~'F';
+    use A::into; package A::imports_into; our $x = 5;
+    1;
+    F
+gives_up <<~'P', 'A/imports_into.pm, which uses the package that reads it at FILE line 4', 'and one that changes what an element of its reader refers to';
+    our $l; BEGIN { our @list = ([1]); $l = $list[0]; @Other::list = ([1]) }
+    package Other { sub in { require A::imports_into } }
+    @ARGV ? Other::in() : require A::imports_into;
+    print $l->[1];
+    P
 gives_up 'my $f = shift; require $f;', 'a file that is read when the program runs at FILE line 2', 'a name that is not known';
 gives_up "unshift \@INC, 'x';\nrequire A::One;", 'a file that is read when the program runs, which @INC may change at FILE line 3', '@INC changes';
 is_types <<~'P', { 3 => 'Int' }, 'a dot leaves @INC, which has none';

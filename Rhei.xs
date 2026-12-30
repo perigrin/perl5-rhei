@@ -18124,15 +18124,32 @@ note_op(pTHX_ rhei *r, const OP *o)
     }
 }
 
+/* A sub that its BEGIN blocks call, such as an import, asks who calls it. What
+ * it does then, it may do for the package that reads the file. */
+static void
+note_caller(pTHX_ file *f, SV *package)
+{
+    if (f && SvPOK(package)
+        && sv_eq(package, sv_2mortal(newSVhek(HvNAME_HEK(f->package)))))
+        f->in_package = TRUE;
+}
+
 /* As perl's own loop, but it looks at each op first. */
 static int
 run_and_note(pTHX)
 {
     dMY_CXT;
+    SSize_t at;
     while (PL_op) {
         if (MY_CXT.program && MY_CXT.program->compiling)
             note_op(aTHX_ MY_CXT.program, PL_op);
+        /* the place of what `caller` gives, which takes that of its argument */
+        at = PL_op->op_type != OP_CALLER ? -1
+                                         : PL_stack_sp - PL_stack_base
+                                               + !(PL_op->op_private & 1);
         PL_op = PL_op->op_ppaddr(aTHX);
+        if (at >= 0 && PL_stack_base + at <= PL_stack_sp && MY_CXT.program)
+            note_caller(aTHX_ MY_CXT.program->compiling, PL_stack_base[at]);
         PERL_ASYNC_CHECK();
     }
     TAINT_NOT;
@@ -18165,9 +18182,8 @@ scalar_now(pTHX_ const SV *sv)
 }
 
 /* A number for the names that a package has and what they lead to, without the
- * packages in it. shortcut: it does not see a change inside what an element
- * refers to, or in a package inside this one. Note the writes themselves once
- * a real file needs it */
+ * packages in it, or what is inside of what an element refers to. (Code that
+ * gets there by the name of the package has it from caller.) */
 static UV
 names_now(pTHX_ HV *stash)
 {
