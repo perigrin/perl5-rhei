@@ -1873,7 +1873,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             to->each = TAKE(&r->memory, MOST_LIST, value_t);
             for (U32 i = 0; i < to->count; i++) {
                 SV **at = av_fetch(list, i, 0);
-                all |= at && !SvROK(*at) ? type_of(aTHX_ * at)
+                all |= at && !SvROK(*at) ? type_of(aTHX_ *at)
                        : at              ? KNOWN
                                          : UNSET;
                 if (i < MOST_LIST && at && SvOK(*at) && !SvROK(*at))
@@ -2611,7 +2611,7 @@ static shape *
 new_shape(pTHX_ rhei *r, U32 n)
 {
     shape *s =
-        (shape *)take(aTHX_ & r->scratch, sizeof(shape) + n * sizeof(part_t));
+        (shape *)take(aTHX_ &r->scratch, sizeof(shape) + n * sizeof(part_t));
     s->n = n;
     return s;
 }
@@ -3515,11 +3515,15 @@ static set_t
 blur(pTHX_ rhei *r, set_t s)
 {
     U32 i;
-    set_t to = s;
-    for (i = 0; i < r->sets[s].n; i++)
-        to =
-            both(aTHX_ r, to, just(aTHX_ r, older(aTHX_ r, r->sets[s].at[i])));
-    return to;
+    pile to;
+    pile_start(&to);
+    pile_on(aTHX_ &to, r->sets[s].at, r->sets[s].n);
+    for (i = 0; i < r->sets[s].n; i++) {
+        const atom a = r->sets[s].at[i], old = older(aTHX_ r, a);
+        if (old != a)
+            pile_on(aTHX_ &to, &old, 1);
+    }
+    return pile_done(aTHX_ r, &to);
 }
 
 /* the thing, and the parts that it made */
@@ -3561,7 +3565,7 @@ aged_set(pTHX_ rhei *r, const aging *g, set_t s)
     pile_start(&to);
     for (i = 0; i < r->sets[s].n; i++) {
         const atom a = aged(aTHX_ r, g, r->sets[s].at[i]);
-        pile_on(aTHX_ & to, &a, 1);
+        pile_on(aTHX_ &to, &a, 1);
     }
     return pile_done(aTHX_ r, &to);
 }
@@ -4651,10 +4655,10 @@ cells_in(pTHX_ rhei *r, const state *s, atom holder)
     if (!h->n)
         return h->rest;
     pile_start(&all);
-    pile_on(aTHX_ & all, r->sets[h->rest].at, r->sets[h->rest].n);
+    pile_on(aTHX_ &all, r->sets[h->rest].at, r->sets[h->rest].n);
     for (i = 0; i < h->n; i++) {
         cells = h->at[i].cells;
-        pile_on(aTHX_ & all, r->sets[cells].at, r->sets[cells].n);
+        pile_on(aTHX_ &all, r->sets[cells].at, r->sets[cells].n);
     }
     for (i = 0; i < all.n; i++)
         if (all.at[i] == ABSENT)
@@ -5922,7 +5926,7 @@ led_to(pTHX_ rhei *r, value_t v, int kind, value_t *fits)
             give_up(aTHX_ r, "a use of the names of a package");
     EACH (r, v.set, i, a)
         if (r->atoms[a].kind == kind)
-            pile_on(aTHX_ & all, &a, 1);
+            pile_on(aTHX_ &all, &a, 1);
     to = pile_done(aTHX_ r, &all);
     *fits = refs_to(aTHX_ r, to);
     if (v.type & WILD) {
@@ -6821,10 +6825,10 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     mark_taken(r, all);
     pile_start(&cells);
     a = WORLD; /* (so a write adds) */
-    pile_on(aTHX_ & cells, &a, 1);
+    pile_on(aTHX_ &cells, &a, 1);
     EACH (r, all, i, a) {
         if (r->atoms[a].kind == CELL)
-            pile_on(aTHX_ & cells, &a, 1);
+            pile_on(aTHX_ &cells, &a, 1);
         else if (r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH) {
             lose_any(aTHX_ r, s, a);
             put_part(aTHX_ r, s, a, THE_REST, just(aTHX_ r, WORLD));
@@ -19536,7 +19540,7 @@ can_read(pTHX_ rhei *r, int *status)
         if (!in)
             break;
         fd = fileno(in);
-        if (!other_process(aTHX_ & ended)) {
+        if (!other_process(aTHX_ &ended)) {
             r->wanted = newAV();
             r->wants = fd;
             r->is_child = TRUE;
