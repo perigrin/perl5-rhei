@@ -27,7 +27,7 @@ parser of its own.
 **This is version 3, and it is not on CPAN.** It reads what real programs are made of: arrays, hashes, references, closures,
 signatures and `@_`, objects (`bless` and `class`), patterns, globs, handlers in `%SIG`, the subs of modules, and the files that a
 program loads while it runs. **It still cannot read most large programs.**
-When it finds something that it has no rule for, it says what and where, and gives no other answer. It reads 182 of perl's own 756 core
+When it finds something that it has no rule for, it says what and where, and gives no other answer. It reads 180 of perl's own 756 core
 modules that compile, and one of the 29 scripts that come with perl. [The report](https://github.com/perigrin/perl5-rhei/blob/main/docs/reports/0003-version-3.md)
 has the causes for each of the others.
 
