@@ -455,4 +455,13 @@ is_types <<~'P', { 5 => 'ArrayRef | Int, HashRef | Undef', 7 => 'ArrayRef | Int 
     $x = []; $x = 1 if @ARGV; PROBE($x);
     P
 
+# ---- the review of version 4
+
+is_types 'no warnings; sub f ($p = g(), $q = 1) { sub g { $q } PROBE($p) } f();', { 2 => 'Undef' }, 'a default that sees a later parameter';
+is_types 'no warnings; sub f ($p = 1) { PROBE($p) } f(); f(my $x);', { 2 => 'Int | Undef' }, 'a default and an argument that is undef';
+is_types <<~'P', { 3 => 'ArrayRef | Str | Undef, ArrayRef | Str | Undef' }, 'local of the last element, when the length changes';
+    our @a = (1); { local $a[-1] = []; push @a, "s" }
+    PROBE($a[0], $a[1]);
+    P
+
 done_testing;

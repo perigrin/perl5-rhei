@@ -12,6 +12,10 @@ Revision history for Devel-Rhei
         - Follows a method of any number of classes, where it stopped at more than 64
         - Says no longer that a parameter may be undefined because of an older call of the same sub
         - No longer crashes or stops where `local` changes an element of one of several hashes in subs that call each other
+        - Code that cannot be read may catch what a callback dies of, and may bless what it gets
+        - A sub that only a closure made in it calls is read with any arguments
+        - `local $a[-1]` puts the old value back at the end that the array has then
+        - A file that two packages read stops the check if one of its BEGIN blocks has code in the package that reads it
         - An argument is followed into a sub for 40 calls as before, but for 12 in a large program
 
 0.003   not released

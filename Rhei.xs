@@ -756,6 +756,8 @@ typedef struct {
     /* what goes into a call has the turn there, or 1 more: see hand_over */
     U32 *handed, handed_size, hand_turn;
     U32 *seen_sets, seen_sets_size;
+    atom some_class; /* what code that nobody can read may bless into */
+    HV *asks_for;    /* the globs of `defined &f` */
 } rhei;
 
 /* If all the causes are wanted, the one that was found joins the others, and
@@ -6977,6 +6979,8 @@ some_sub(const rhei *r, const char *name)
     return FALSE;
 }
 
+static void is_lost(pTHX_ rhei *r, op_t *o, bool is_certain, SV *what);
+
 /* An op follows what this kid gives as a reference. Strings and numbers lead
  * nowhere, but for the names of globs. */
 static set_t
@@ -7058,6 +7062,14 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v,
         if (!to || to == just(aTHX_ r, ABSENT)) {
             if (kind == CODE && to && o->type != OP_ENTERSUB)
                 return to;
+            if (kind == CODE && to && r->sets[globs].n == 1) {
+                const GV *gv =
+                    INT2PTR(GV *, r->atoms[r->sets[globs].at[0]].a);
+                is_lost(aTHX_ r, o, TRUE,
+                        Perl_newSVpvf(aTHX_
+                                      "Undefined subroutine &%s::%s called",
+                                      HvNAME(GvSTASH(gv)), GvNAME(gv)));
+            }
             s->dead = TRUE;
             return 0;
         }
@@ -7318,6 +7330,27 @@ static set_t methods_of_all(pTHX_ rhei *r, state *s, set_t things);
 static bool is_shared_now(const rhei *r, const sub_t *sub);
 static items call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want);
 
+/* Code that nobody can read calls this one, and may catch what it dies of. */
+static void
+call_and_catch(pTHX_ rhei *r, state **s, atom a, value_t any, const op_t *o)
+{
+    state *turn = copy_state(aTHX_ r, *s);
+    const items given = any_number(aTHX_ r, entry_of(any));
+    frame f;
+    Zero(&f, 1, frame);
+    f.kind = EVAL;
+    f.up = r->frame;
+    f.depth = DEPTH(turn);
+    r->frame = &f;
+    r->catching++;
+    r->share = TRUE;
+    call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
+    r->catching--;
+    r->frame = f.up;
+    meet(aTHX_ r, s, turn);
+    meet(aTHX_ r, s, f.dies);
+}
+
 /* Code that nobody can read runs. It may write all that it was given, and what
  * that leads to, and it may keep it. It may call the subs that are there. */
 static items
@@ -7340,6 +7373,15 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
     a = WORLD; /* (so a write adds) */
     pile_on(aTHX_ &cells, &a, 1);
     EACH (r, all, i, a) {
+        const leaf *l = r->atoms[a].kind == TEXT ? NULL : find(s->map, a);
+        if (l && a != WORLD && (!l->classes || has_atom(r, l->classes, ABSENT))
+            && !has_atom(r, l->classes, r->some_class)) {
+            leaf *new = new_leaf(aTHX_ r, s, a);
+            new->classes = both(
+                aTHX_ r, l->classes ? l->classes : just(aTHX_ r, ABSENT),
+                just(aTHX_ r, r->some_class));
+            put(aTHX_ r, s, new);
+        }
         if (r->atoms[a].kind == CELL)
             pile_on(aTHX_ &cells, &a, 1);
         else if (r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH) {
@@ -7365,21 +7407,11 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
         state *before = copy_state(aTHX_ r, s);
         grew = FALSE;
         EACH (r, all, i, a)
-            if (r->atoms[a].kind == CODE && !r->gave_up) {
-                state *turn = copy_state(aTHX_ r, s);
-                const items given = any_number(aTHX_ r, entry_of(any));
-                r->share = TRUE;
-                call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
-                meet(aTHX_ r, &s, turn);
-            }
+            if (r->atoms[a].kind == CODE && !r->gave_up)
+                call_and_catch(aTHX_ r, &s, a, any, o);
         EACH (r, methods, i, a)
-            if (!r->gave_up) {
-                state *turn = copy_state(aTHX_ r, s);
-                const items given = any_number(aTHX_ r, entry_of(any));
-                r->share = TRUE;
-                call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
-                meet(aTHX_ r, &s, turn);
-            }
+            if (!r->gave_up)
+                call_and_catch(aTHX_ r, &s, a, any, o);
         grew = meet_again(aTHX_ r, &before, s);
     } while (grew && !r->gave_up);
     may_die(aTHX_ r, s);
@@ -7805,8 +7837,14 @@ local_element(pTHX_ rhei *r, state *s, const op_t *o, const item *in,
     U32 i, k;
     atom h, t, new;
     set_t texts;
-    bool more = FALSE;
-    if (got.first->holder && !r->atoms[got.first->holder].many) {
+    bool more = FALSE, from_end = FALSE;
+    /* perl counts from the end again when it puts it back */
+    if (known_texts(aTHX_ r, index, &texts))
+        EACH (r, texts, i, t)
+            if (*SvPV_nolen(r->atoms[t].text) == '-')
+                from_end = TRUE;
+    if (got.first->holder && !r->atoms[got.first->holder].many
+        && !(from_end && r->atoms[got.first->holder].kind == ARRAY)) {
         undo *u = open_undo(aTHX_ r, s);
         new = at_op(aTHX_ r, o, CELL, which);
         u->by = o;
@@ -11331,11 +11369,16 @@ call_ref(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                     HvNAME(GvSTASH(gv)), GvNAME(gv));
             return NOTHING;
         }
+        if (r->sets[to].n == 1)
+            is_lost(aTHX_ r, o, TRUE,
+                    Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%s called",
+                                  HvNAME(GvSTASH(gv)), GvNAME(gv)));
     }
     EACH (r, to, i, a)
         if (a != ABSENT) {
             state *way = copy_state(aTHX_ r, s);
             items got;
+            o->found = TRUE;
             if (a == WORLD)
                 got = unseen(
                     aTHX_ r, way,
@@ -11410,8 +11453,12 @@ parameter(pTHX_ rhei *r, state *s, const op_t *o, int var, value_t v,
     open_my(aTHX_ r, s, o, var);
     r->written = was;
     cells = lead(aTHX_ r, s, var);
-    if (may_miss)
+    if (may_miss) { /* then another sub finds it empty until it has one */
+        if (v.type & UNSET)
+            v.type |= UNDEF;
+        v.type |= UNSET;
         v.set = both(aTHX_ r, v.set, just(aTHX_ r, ABSENT));
+    }
     write_cells(aTHX_ r, s, cells, v);
 }
 
@@ -11615,6 +11662,8 @@ default_value(pTHX_ rhei *r, state *s, op_t *o)
     v = contents(aTHX_ r, s, cells);
     missing = has_atom(r, v.set, ABSENT);
     v.set = without(aTHX_ r, v.set, ABSENT);
+    if (missing)
+        v = limit(aTHX_ r, v, ~(type_t)UNSET);
     has = v;
     if (o->private & OPpARG_IF_UNDEF)
         has = limit(aTHX_ r, v, ~(type_t)UNDEFS);
@@ -11962,6 +12011,22 @@ typedef struct {
 
 static items
 unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want);
+
+/* Is this package here, with a sub? main always is. */
+static bool
+has_subs(pTHX_ HV *stash)
+{
+    HE *e;
+    if (stash == PL_defstash)
+        return TRUE;
+    hv_iterinit(stash);
+    while ((e = hv_iternext(stash)))
+        if (isGV_with_GP(HeVAL(e))
+                ? GvCV((GV *)HeVAL(e)) && !GvCVGEN((GV *)HeVAL(e))
+                : SvROK(HeVAL(e)))
+            return TRUE;
+    return FALSE;
+}
 
 /* What perl says where there is no such method. It is not certain if that is
  * only so for one of several. */
@@ -12652,10 +12717,8 @@ call(pTHX_ rhei *r, state *s, op_t *o)
                                     : (CV *)what->callee;
     gv = cv ? CvGV(cv) : (GV *)what->callee;
 
-    if (changed_sub(aTHX_ r, s, what->callee)) {
-        o->found = TRUE;
+    if (changed_sub(aTHX_ r, s, what->callee))
         return call_ref(aTHX_ r, s, o, k, last);
-    }
     first = k;
     is = each_of(aTHX_ r, s, k, last);
     if (s->dead)
@@ -12729,9 +12792,26 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     }
     may_die(aTHX_ r, s);
     if (!found && (!cv || (!CvISXSUB(cv) && !CvROOT(cv)))) {
-        is_lost(aTHX_ r, o, TRUE,
-                Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%s called",
-                              HvNAME(GvSTASH(gv)), GvNAME(gv)));
+        const bool asks =
+            r->asks_for
+            && hv_exists(r->asks_for, (const char *)&gv, sizeof(gv));
+        const bool is_certain = !asks && has_subs(aTHX_ GvSTASH(gv));
+        o->found = o->found || asks;
+        if (!asks)
+            is_lost(aTHX_ r, o, is_certain,
+                    Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%s called",
+                                  HvNAME(GvSTASH(gv)), GvNAME(gv)));
+        if (!is_certain) /* other code may give it one */
+            return unseen(
+                aTHX_ r, s,
+                o->flags & OPf_STACKED
+                    ? all
+                    : cells_at(
+                          aTHX_ r,
+                          cells_in(aTHX_ r, s,
+                                   first_atom(r, lead(aTHX_ r, s, r->args))),
+                          0, 0),
+                o, want_of(r, o));
         s->dead = TRUE;
         return NOTHING;
     }
@@ -12852,7 +12932,7 @@ blessings(pTHX_ rhei *r, const state *s, value_t v)
             EACH (r, classes, k, c) {
                 if (c == ABSENT)
                     b.plain = TRUE;
-                else if (c == WORLD)
+                else if (c == WORLD || c == r->some_class)
                     b.any = TRUE;
                 else
                     b.names = both(aTHX_ r, b.names, just(aTHX_ r, c));
@@ -13188,7 +13268,7 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
     if (how == IS_KIND)
         return is_kind;
     EACH (r, classes, i, c) {
-        if (c == WORLD)
+        if (c == WORLD || c == r->some_class)
             says |= how == IS_OBJECT ? 1 : 3;
         else if (c == ABSENT)
             says |= how == IS_REF ? 1 : how == IS_NAMED ? is_kind : 2;
@@ -13351,7 +13431,9 @@ bless_all(pTHX_ rhei *r, state *s, set_t things, set_t classes)
     U32 i, k;
     atom a, c;
     EACH (r, classes, i, c)
-        look_at_class(aTHX_ r, s, c == WORLD ? NULL : r->atoms[c].text,
+        look_at_class(aTHX_ r, s,
+                      c == WORLD || c == r->some_class ? NULL
+                                                       : r->atoms[c].text,
                       texts_only(aTHX_ r, things, FALSE),
                       !things || has_atom(r, things, WORLD));
     if (r->gave_up)
@@ -13539,7 +13621,7 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
                     other = TRUE;
                 else
                     EACH (r, l->classes, j, c)
-                        if (c == WORLD || c == ABSENT)
+                        if (c == WORLD || c == ABSENT || c == r->some_class)
                             other = TRUE;
                         else
                             complain(
@@ -17212,6 +17294,15 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o, bool maybe)
                 hv_store(r->opens, (const char *)&k->callee, sizeof(k->callee),
                          newSV(0), 0);
             }
+    if (o->type == OP_DEFINED && (k = o->first) && k->type == OP_RV2CV
+        && (k = code_kid(k)) && k->type == OP_GV && k->callee) {
+        const GV *gv = isGV_with_GP(k->callee) ? (GV *)k->callee
+                                               : CvGV((CV *)k->callee);
+        if (!r->asks_for)
+            r->asks_for = (HV *)sv_2mortal((SV *)newHV());
+        (void)hv_store(r->asks_for, (const char *)&gv, sizeof(gv),
+                       newSV(0), 0);
+    }
     if ((o->type == OP_GV || o->type == OP_SORT) && o->callee) {
         CV *cv =
             isGV_with_GP(o->callee) ? GvCV((GV *)o->callee) : (CV *)o->callee;
@@ -18079,12 +18170,37 @@ aux_gv(pTHX_ const UNOP_AUX_item *at)
     return (GV *)sv;
 }
 
+/* A sub that its BEGIN blocks call, such as an import, asks who calls it. What
+ * it does then, it may do for the package that reads the file. */
+static void
+note_caller(pTHX_ file *f, SV *package)
+{
+    if (f && SvPOK(package)
+        && sv_eq(package, sv_2mortal(newSVhek(HvNAME_HEK(f->package)))))
+        f->in_package = TRUE;
+}
+
 /* What perl runs while it compiles a file: which variables and subs of others
  * does it use? */
 static void
 note_op(pTHX_ rhei *r, const OP *o)
 {
     switch (o->op_type) {
+    case OP_NEXTSTATE:
+    case OP_DBSTATE:
+        /* it runs in the package that reads the file. Of a `use` line, only
+         * the arguments can tell */
+        if (r->compiling && CopSTASH(cCOPx(o)) == r->compiling->package)
+            while ((o = o->op_next) && o->op_type != OP_NEXTSTATE
+                   && o->op_type != OP_DBSTATE && o->op_type != OP_LEAVESUB
+                   && o->op_type != OP_LEAVEEVAL)
+                if (o->op_type == OP_CONST)
+                    note_caller(aTHX_ r->compiling, cSVOPx_sv(o));
+                else if (o->op_type != OP_REQUIRE && o->op_type != OP_PUSHMARK
+                         && o->op_type != OP_METHOD_NAMED
+                         && o->op_type != OP_ENTERSUB)
+                    r->compiling->in_package = TRUE;
+        break;
     case OP_GVSV:
         touch(aTHX_ r, cGVOPx_gv(o), "$");
         break;
@@ -18243,16 +18359,6 @@ note_op(pTHX_ rhei *r, const OP *o)
     default:
         break;
     }
-}
-
-/* A sub that its BEGIN blocks call, such as an import, asks who calls it. What
- * it does then, it may do for the package that reads the file. */
-static void
-note_caller(pTHX_ file *f, SV *package)
-{
-    if (f && SvPOK(package)
-        && sv_eq(package, sv_2mortal(newSVhek(HvNAME_HEK(f->package)))))
-        f->in_package = TRUE;
 }
 
 /* As perl's own loop, but it looks at each op first. */
@@ -18533,6 +18639,8 @@ again:
         reach_var(aTHX_ r, inc = glob_var(aTHX_ r, PL_incgv, '%'));
     for (i = 0; r->opened && i < (int)av_count(r->opened); i++)
         open_glob(aTHX_ r, (GV *)AvARRAY(r->opened)[i]);
+    /* (no class has this name) */
+    r->some_class = atom_of_text(aTHX_ r, newSVpvs_flags("\0", SVs_TEMP));
     r->args = glob_var(aTHX_ r, PL_defgv, '@');
     r->topic = glob_var(aTHX_ r, PL_defgv, '$');
     r->argv = glob_var(
@@ -19708,6 +19816,23 @@ read_apart(pTHX_ rhei *r, const node *outside, chunk *top, size_t used)
     }
 }
 
+/* The subs that nothing has called are read in this order: those that no other
+ * calls by name, closures of what was read, the others, and other closures. A
+ * closure of a sub that was not read would find its variables empty. */
+static bool
+has_turn(pTHX_ rhei *r, const sub_t *sub, int pass)
+{
+    const bool is_closure =
+        !SvCUR(sub->name) || strEQ(SvPVX(sub->name), "__ANON__");
+    const sub_t *in;
+    if (sub->is_loose)
+        return TRUE;
+    if (!is_closure)
+        return pass == 0 ? !sub->is_named : pass >= 2 && !sub->was_read;
+    in = sub->cv ? find_sub(r, CvOUTSIDE(sub->cv)) : NULL;
+    return pass == 3 || (pass == 1 && (!in || in->was_read || in->is_main));
+}
+
 static void
 follow(pTHX_ rhei *r)
 {
@@ -19840,14 +19965,12 @@ follow(pTHX_ rhei *r)
                     sub->is_phase
                     || (sub->was_read && !sub->is_loose && !sub->is_main
                         && strNE(SvPVX(sub->name), "END"));
-            for (pass = 0; pass < 2;
-                 pass++) /* first those that no other calls by name */
+            for (pass = 0; pass < 4; pass++)
                 do {
                     r->ever_grew = r->shared_grew = FALSE;
                     for (sub = r->subs; sub && !r->gave_up; sub = sub->next)
                         if (!sub->is_main && !sub->is_done && !sub->is_module
-                            && (pass ? !sub->was_read || sub->is_loose
-                                     : !sub->is_named)) {
+                            && has_turn(aTHX_ r, sub, pass)) {
                             sub->is_loose = TRUE;
                             read_loose(aTHX_ r, sub);
                             (void)keep_cause(aTHX_ r);

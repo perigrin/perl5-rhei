@@ -296,4 +296,17 @@ finds join( "\n",
         . join( ' ', map {"in$_(\$c - 1) if \$c == $_;"} 1 .. 4 ) . ' } return $b->{fn}{x} }',
     'say go(3);' ), 'possible: Use of uninitialized value in say at FILE line 8.', 'and what such a `local` puts back is kept once';
 
+# ---- what the review of version 4 found
+
+finds 'our $g; sub f($o) { undef $g; $o->m(sub { $g = "s"; die 1 }); say "g=$g" }', 'possible: Use of uninitialized value $g in concatenation (.) or string at FILE line 2.',
+    'code that nobody can read may catch what a callback dies of';
+finds 'sub f($o) { my $h = {}; my $k = $h; $o->m($h); say $k->go }', '', 'and may bless what it gets';
+finds 'sub fetch { my ($url, $cb) = @_; my $again = sub { fetch($url, $cb) }; print "get $url\n"; return $again }', '',
+    'a sub that only a closure made in it calls';
+is_types 'sub f($o) { $o->a; $o->m(sub { f("s") }); PROBE($o) }', { 2 => 'Scalar' }, 'and what others may give it';
+finds 'if (defined &foo) { foo(1) } sub f { return if !defined &bar; bar(1) } f();', '', 'a sub that is not there, if the program asks for it';
+finds "my \$w = \$^O =~ /Win32/ ? Win32::GetCwd() : '/';", 'possible: Undefined subroutine &Win32::GetCwd called at FILE line 2.', 'or in a package that has none here';
+finds 'no strict "refs"; &{"nosuch"}(1);', 'certain: Undefined subroutine &main::nosuch called at FILE line 2.', 'a sub that is not there, by a text';
+finds 'sub foo { 1 } { no warnings; local *foo; foo(1) }', 'certain: Undefined subroutine &main::foo called at FILE line 2.', 'or behind a local glob';
+
 done_testing;

@@ -99,7 +99,7 @@ finds 'use List::Util "sum"; my $s = sum("a", 1);', q(certain: Argument isn't nu
 gives_up 'my $x; open my $fh, ">", \$x; print $fh "a"; PROBE($x);', 'open on a reference at FILE line 2', 'a file in a variable';
 gives_up 'our $x = 1; my $g = \*x; $$g = []; PROBE($x);', '\*x, which leads to a variable at FILE line 2', 'a glob that leads to a variable';
 is_types 'our $x = 1; my $g = \*x; ${*$g} = []; PROBE($x);', { 2 => 'ArrayRef' }, 'and the variable that it leads to';
-finds 'say "x"; Other::g(1); say 1 + undef;', 'certain: Undefined subroutine &Other::g called at FILE line 2.', 'a sub that is nowhere, and nothing runs after it';
+finds 'sub Other::f { 1 } say "x"; Other::g(1); say 1 + undef;', 'certain: Undefined subroutine &Other::g called at FILE line 2.', 'a sub that is nowhere, and nothing runs after it';
 finds 'sub g; if (@ARGV) { g(1) } say "x";', 'certain: Undefined subroutine &main::g called at FILE line 2.', 'one that is only declared';
 finds 'no strict "refs"; for my $n (1, 2) { say f() if $n == 2; *{"f"} = sub { 5 } }', 'possible: Undefined subroutine &main::f called at FILE line 2.', 'one that the program makes later';
 is_types 'my $x = 1; eval { $x = "a"; nosuch(); $x = []; }; PROBE($x);', { 2 => 'Str' }, 'what an eval does before it';

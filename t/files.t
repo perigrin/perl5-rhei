@@ -422,4 +422,13 @@ gives_up <<~'P', 'isa.pl, which uses the package that reads it at FILE line \d',
     @ARGV ? A1::r() : A2::r(); PROBE(scalar eval { A2->new });
     P
 
+# What only its BEGIN blocks do in the package that reads it
+file 'A/block.pm', "BEGIN { \$A::block::x = __PACKAGE__ eq 'main' ? 1 : [] } package A::block; 1;\n";
+file 'A/tells.pm', "package A::tells; sub import { \$A::tells::x = \$_[1] eq 'main' ? 1 : [] } 1;\n";
+file 'A/told.pm', "use A::tells __PACKAGE__; package A::told; 1;\n";
+gives_up <<~"P", "A/$_.pm, which uses the package that reads it at FILE line 3", "a file that two packages read: $_" for qw(block told);
+    package Other { sub in { require A::$_ } }
+    \@ARGV ? Other::in() : require A::$_;
+    P
+
 done_testing;

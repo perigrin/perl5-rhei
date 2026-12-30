@@ -290,6 +290,17 @@ What is wrong is then said at the operator in the sub.
 
 =item *
 
+Code that it cannot read, such as a method of an object that comes from outside, may change all that it was ever given, and call it. It may
+also give back what a callback of the program returned, so a finding about that is I<possible>. The check does not expect that such code
+writes to C<$_> or to a variable of the program by its name, or gives an object of the program another class.
+
+=item *
+
+A sub that is nowhere is no finding if the program asks for it somewhere with C<defined &name>. It is only I<possible> if its package has no
+sub here, as another file may bring the package.
+
+=item *
+
 If one line has two different complaints about the same call, it may give neither.
 
 =item *
