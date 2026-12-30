@@ -111,7 +111,7 @@ sub object_statement () {
     my $test = pick( "ref $it", "blessed $it", "defined blessed $it", "$it isa C1", "$it isa Pt", "ref($it) eq 'C1'", "reftype($it) eq 'ARRAY'", "blessed $it && $it->can('m2')", "blessed $it && $it->isa('C1')", "ref $it ne 'C2'" );
     return "if ($test) { PROBE($it, ref $it);\n" . statement() . "} else { PROBE($it);\n" . statement() . "}\n" if $way < 7;
     return pick( '$q->set', '$o->m1', '$p->m1' ) . '(' . items() . ");\n"          if $way == 7;
-    return 'PROBE(); $z1 = eval { ' . pick( an_object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . ") }; warn \$@ if \$@;\n" if $way == 8;
+    return 'PROBE(); $z1 = eval { my $got = ' . pick( an_object(), pick(@CLASSES) ) . '->' . pick(@METHODS) . '(' . pick( '', constant() ) . "); print STDERR \"on \", __LINE__, \"\\n\"; \$got }; warn \$@ if \$@;\n" if $way == 8;
     return 'PROBE($o, $p, $q, scalar($q->x), scalar($q->get), scalar($q->all), $o->{n}, $p->[0], ref $o, blessed $p, reftype $q);' . "\n";
 }
 
