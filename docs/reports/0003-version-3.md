@@ -12,7 +12,7 @@ covers:
 **The five stages are done, and the design holds.** The module now follows code that perl calls by itself, files that a program loads when it
 runs, globs, and names that are made at run time. It also says which call gives a sub an argument that does not fit.
 
-**It reads more modules, and still almost no script.** It reads 180 of the 756 core modules that compile; version 2 read 150. Of the 29
+**It reads more modules, and still almost no script.** It reads 179 of the 756 core modules that compile; version 2 read 150. Of the 29
 scripts it reads one, as before. Most of the others load large modules that use string `eval`, `tie`, C subs without a rule and names nobody can know before the run.
 One new rule will not make one of them readable.
 
@@ -22,7 +22,7 @@ One new rule will not make one of them readable.
 |---|---|
 | Shared cases | 472: 385 pass, 69 are not checked, 18 get a type that is right and wider than the case wants, or miss a "possible" |
 | Random programs, one run before the last changes. **It proves nothing yet**: see "How it is tested" | 15,000 made, 9,794 read: no type is too narrow, and perl agrees with each of the 5,730 "certain" lines that were tried |
-| Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 167 "types OK", 13 with findings |
+| Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 166 "types OK", 13 with findings |
 | Scripts that come with perl | 1 of 29, as before |
 | Independent reviews: one for each of stages 1 to 4, two for stage 5, one of the changes after them | 65 kinds of error found. All are fixed with a test, or listed below as a limit |
 | Run without `-c`, with and without the module | 150 random programs: 145 do the same. 5 do not do the same in two runs of perl alone, or change in the same way with another module loaded. None differs because of this module |
@@ -42,7 +42,7 @@ One new rule will not make one of them readable.
 | 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
 | 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
 | 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
-| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182; 167 + 13 = 180 after the check with other people's programs | 0 + 1 | 13,626 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182; 166 + 13 = 179 at the end | 0 + 1 | 13,627 |
 
 The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
 The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,945 lines in `t/`, and the random programs are 706 in `xt/random.t`.
+The tests are 3,946 lines in `t/`, and the random programs are 706 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -184,9 +184,9 @@ kinds of error that these did not.
 
 | Programs | Files | "types OK" | with findings | not checked | do not compile there | wrong |
 |---|---|---|---|---|---|---|
-| Chalk's audit programs | 25,900 | 23,011 | 1,959 | 808 | 122 | 0 |
+| Chalk's audit programs | 25,900 | 23,009 | 1,959 | 810 | 122 | 0 |
 | Chalk's other small programs | 276 | 217 | 25 | 5 | 29 | 0 |
-| pvm's test programs (PerlOnJava's unit tests too) | 3,601 | 1,593 | 293 | 1,102 | 613 | 0 |
+| pvm's test programs (PerlOnJava's unit tests too) | 3,601 | 1,591 | 293 | 1,104 | 613 | 0 |
 
 The test runs a copy in an empty directory, so a program that needs files next to it does not compile there. In one of Chalk's programs a "certain" line is on
 a line that perl does not get to in a run; I looked at it, and the line is right.
@@ -234,6 +234,7 @@ What the goal left out: `tie`, overloading, string `eval`, formats, threads, cod
 
 - names made of a counter or a range (`"n$i"`), or by `ucfirst` or `s/.*:://r` on `$AUTOLOAD`;
 - `local (*a, *b) = ...`, `(*x) = ...`, `local ${"x"}`, `Exporter->import` when the program runs, and a `sort` whose sub is replaced;
+- a `my sub` of a module that holds a variable (one core module is not read for it that was, and four of the programs of Chalk and pvm);
 - a list in an assignment that an lvalue sub gives, `undef &x`, and a method that is only declared;
 - a file without a `package` line of its own that code in two packages reads;
 - a class that gets, when the program runs, a parent that overloads;

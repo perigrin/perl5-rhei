@@ -228,6 +228,7 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
     P
     my ( undef, $err ) = Run::run_perl( "use v5.44; use experimental qw(defer class); no warnings; use feature 'try'; my %h; $large f1(\@ARGV);\n$places", '-c', '-MDevel::Rhei=-causes' );
     my %at = map { $_ => 1 } $err =~ /no rule for reset at FILE line (\d+)\.$/mg;
+    unlike $err, qr/no rule for (?!reset)/, 'and says nothing of a part of an op';
     is [ grep { !$at{ $_ + 2 } } 0 .. ( $places =~ tr/\n// ) - 1 ], [], 'it comes to each place in the code';
 }
 

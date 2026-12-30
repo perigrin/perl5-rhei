@@ -12781,12 +12781,13 @@ read_pieces(pTHX_ rhei *r, sub_t *sub, op_t *o, chunk *top, size_t used)
 {
     op_t *k;
     bool is_next = FALSE;
-    const bool is_branch = o->type == OP_AND || o->type == OP_OR || o->type == OP_DOR || o->type == OP_COND_EXPR || o->type == OP_ANDASSIGN || o->type == OP_ORASSIGN
-        || o->type == OP_DORASSIGN || o->type == OP_ONCE;
+    const bool is_assign = o->type == OP_ANDASSIGN || o->type == OP_ORASSIGN || o->type == OP_DORASSIGN;
+    const bool is_branch = is_assign || o->type == OP_AND || o->type == OP_OR || o->type == OP_DOR || o->type == OP_COND_EXPR || o->type == OP_ONCE;
     for (k = o->first; k; k = k->sibling) {
         const bool is_part = k->type == OP_ENTER || k->type == OP_UNSTACK || k->type == OP_NULL || k->type == OP_ENTERITER || k->type == OP_ITER
             || k->type == OP_RANGE || k->type == OP_FLOP;       /* no expression by itself */
-        if (!k->came && !is_part && (is_next || (is_branch && k != o->first))) {
+        op_t *const one = is_assign && k->type == OP_SASSIGN ? k->first : k;        /* only what it assigns stands there */
+        if (one && !one->came && !is_part && (is_next || (is_branch && k != o->first))) {
             state s = unknown_state(aTHX_ r, sub);
             frame f;
             int i;
@@ -12803,7 +12804,7 @@ read_pieces(pTHX_ rhei *r, sub_t *sub, op_t *o, chunk *top, size_t used)
             r->frame = &f;
             r->catching = 1;
             r->in_pieces = TRUE;
-            (void)op(aTHX_ r, &s, k);
+            (void)op(aTHX_ r, &s, one);
             r->in_pieces = FALSE;
             next_part(aTHX_ r, top, used);
         }
