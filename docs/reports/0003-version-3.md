@@ -12,7 +12,7 @@ covers:
 **The five stages are done, and the design holds.** The module now follows code that perl calls by itself, files that a program loads when it
 runs, globs, and names that are made at run time. It also says which call gives a sub an argument that does not fit.
 
-**It reads more modules, and still almost no script.** It reads 182 of the 756 core modules that compile; version 2 read 150. Of the 29
+**It reads more modules, and still almost no script.** It reads 180 of the 756 core modules that compile; version 2 read 150. Of the 29
 scripts it reads one, as before. Most of the others load large modules that use string `eval`, `tie`, C subs without a rule and names nobody can know before the run.
 One new rule will not make one of them readable.
 
