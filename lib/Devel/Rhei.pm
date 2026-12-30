@@ -297,7 +297,11 @@ writes to C<$_> or to a variable of the program by its name, or gives an object 
 =item *
 
 A sub that is nowhere is no finding if the program asks for it somewhere with C<defined &name>. It is only I<possible> if its package has no
-sub here, as another file may bring the package.
+sub here, as another file may bring the package, and that is said once for the package.
+
+=item *
+
+A reference to C<$#{[...]}> leads to undef once the array is gone. The type is still that of a number.
 
 =item *
 

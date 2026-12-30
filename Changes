@@ -16,6 +16,10 @@ Revision history for Devel-Rhei
         - A sub that only a closure made in it calls is read with any arguments
         - `local $a[-1]` puts the old value back at the end that the array has then
         - A file that two packages read stops the check if one of its BEGIN blocks has code in the package that reads it
+        - A call that shares its reading: finds an element that was removed before and is made again, a write that is no news for the
+          other calls, and keeps what it cannot reach where another call could reach it
+        - A list for a hash with a key that is not known makes a new element, also if something leads to the old one
+        - Says no longer that a file handle is no object
         - An argument is followed into a sub for 40 calls as before, but for 12 in a large program
 
 0.003   not released

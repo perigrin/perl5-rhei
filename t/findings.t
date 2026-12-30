@@ -306,7 +306,9 @@ finds 'sub fetch { my ($url, $cb) = @_; my $again = sub { fetch($url, $cb) }; pr
 is_types 'sub f($o) { $o->a; $o->m(sub { f("s") }); PROBE($o) }', { 2 => 'Scalar' }, 'and what others may give it';
 finds 'if (defined &foo) { foo(1) } sub f { return if !defined &bar; bar(1) } f();', '', 'a sub that is not there, if the program asks for it';
 finds "my \$w = \$^O =~ /Win32/ ? Win32::GetCwd() : '/';", 'possible: Undefined subroutine &Win32::GetCwd called at FILE line 2.', 'or in a package that has none here';
+finds "Win32::a(1); Win32::b(2);\nWin32::a(3);", 'possible: Undefined subroutine &Win32::a called at FILE line 2.', 'which is said once';
 finds 'no strict "refs"; &{"nosuch"}(1);', 'certain: Undefined subroutine &main::nosuch called at FILE line 2.', 'a sub that is not there, by a text';
 finds 'sub foo { 1 } { no warnings; local *foo; foo(1) }', 'certain: Undefined subroutine &main::foo called at FILE line 2.', 'or behind a local glob';
+finds 'open my $fh, "<", $0 or die; $fh->autoflush(1); (\*STDOUT)->autoflush(1);', '', 'a method of a file handle';
 
 done_testing;

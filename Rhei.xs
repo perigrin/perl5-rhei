@@ -758,6 +758,8 @@ typedef struct {
     U32 *seen_sets, seen_sets_size;
     atom some_class; /* what code that nobody can read may bless into */
     HV *asks_for;    /* the globs of `defined &f` */
+    /* packages without a sub here, and the first call of one of each */
+    HV *not_here;
 } rhei;
 
 /* If all the causes are wanted, the one that was found joins the others, and
@@ -3559,8 +3561,10 @@ put_value(pTHX_ rhei *r, state *s, atom cell, value_t v)
     const leaf *old = find(s->map, cell);
     if (r->atoms[cell].how == BY_MATCH)
         return;
-    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set)
+    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set) {
+        wrote(aTHX_ r, cell); /* it may be news for another call */
         return;
+    }
     if (cell != WORLD)
         v = tight(aTHX_ r, s, v);
     else {
@@ -3571,8 +3575,10 @@ put_value(pTHX_ rhei *r, state *s, atom cell, value_t v)
                 give_up(aTHX_ r, "a use of the names of a package");
         v = from_outside(aTHX_ r, v);
     }
-    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set)
+    if (!r->is_late && old && old->v.type == v.type && old->v.set == v.set) {
+        wrote(aTHX_ r, cell); /* it may be news for another call */
         return;
+    }
     l = new_leaf(aTHX_ r, s, cell);
     l->v = v;
     put(aTHX_ r, s, l);
@@ -5774,8 +5780,10 @@ put_pair(pTHX_ rhei *r, state *s, atom hash, value_t key, value_t v,
             if (!has_atom(r, was, cell)) {
                 leaf *l = new_leaf(aTHX_ r, NULL, cell);
                 l->v = NOTHING_YET;
-                if (!find(s->map, cell) || !r->atoms[cell].taken
-                    || !in_use(aTHX_ r, s, cell))
+                if (find(s->map, cell) && r->atoms[cell].taken
+                    && !r->atoms[cell].many && in_use(aTHX_ r, s, cell))
+                    age(aTHX_ r, s, cell);
+                if (!r->atoms[cell].many || !find(s->map, cell))
                     put(aTHX_ r, s, l);
             }
             put_part(aTHX_ r, s, hash, t,
@@ -10638,7 +10646,7 @@ come_back(pTHX_ rhei *r, const run *of, const node *had, const node *out)
     U32 i;
     for (i = 0; i < n; i++) {
         const atom a = younger(aTHX_ r, of->written[i]);
-        if (a && a < r->handed_size) {
+        if (a && IS_HANDED(r, a)) {
             r->handed[a] = r->hand_turn + 1;
             mask |= BIT_OF(a);
         }
@@ -10649,8 +10657,20 @@ come_back(pTHX_ rhei *r, const run *of, const node *had, const node *out)
     for (i = 0; i < n; i++) {
         const atom key = of->written[i];
         const leaf *was = find(had, key), *is = find(out, key);
-        if (key == KEPT || (was && !IS_HANDED(r, key)))
+        if (key == KEPT)
             continue;
+        if (was && !IS_HANDED(r, key)) {
+            /* it had no way in. If what it was a part of had one, it was
+             * removed before, and is made again now */
+            atom of = key;
+            while ((r->atoms[of].how == BY_PART || r->atoms[of].how == BY_OLD)
+                   && !IS_HANDED(r, of))
+                of = (atom)r->atoms[of].a;
+            if (!IS_HANDED(r, of))
+                continue;
+            if (is && r->atoms[key].many)
+                is = meet_leaves(aTHX_ r, was, is);
+        }
         wrote(aTHX_ r, key);
         if (!is)
             is = late_leaf(r, key);
@@ -12792,10 +12812,19 @@ call(pTHX_ rhei *r, state *s, op_t *o)
     }
     may_die(aTHX_ r, s);
     if (!found && (!cv || (!CvISXSUB(cv) && !CvROOT(cv)))) {
-        const bool asks =
-            r->asks_for
-            && hv_exists(r->asks_for, (const char *)&gv, sizeof(gv));
+        bool asks = r->asks_for
+                    && hv_exists(r->asks_for, (const char *)&gv, sizeof(gv));
         const bool is_certain = !asks && has_subs(aTHX_ GvSTASH(gv));
+        if (!asks && !is_certain) { /* it is said once for a package */
+            const HV *of = GvSTASH(gv);
+            SV **by;
+            if (!r->not_here)
+                r->not_here = (HV *)sv_2mortal((SV *)newHV());
+            by = hv_fetch(r->not_here, (const char *)&of, sizeof(of), 1);
+            if (!SvOK(*by))
+                sv_setuv(*by, PTR2UV(o));
+            asks = SvUV(*by) != PTR2UV(o);
+        }
         o->found = o->found || asks;
         if (!asks)
             is_lost(aTHX_ r, o, is_certain,
@@ -14182,7 +14211,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         b = blessings(aTHX_ r, s, v);
         const type_t is = look(r, s, v);
         takes(of, o, r->is_loose && is & OBJECT ? is & ~(type_t)PLAIN : is,
-              UNDEFS | PLAIN, 0);
+              UNDEFS | (PLAIN & ~GREF), 0);
         classes = b.names;
         any = b.any;
         /* a method of IO::File, which perl loads */
@@ -14284,11 +14313,14 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         else {
             set_t to = 0;
             EACH (r, v.set, i, c)
-                if (r->atoms[c].kind != TEXT && find(s->map, c)
-                    && find(s->map, c)->classes)
+                if (r->atoms[c].kind == GLOB_
+                    || (r->atoms[c].kind != TEXT && find(s->map, c)
+                        && (find(s->map, c)->classes
+                            || content(aTHX_ r, s, c).type & GLOB)))
                     to = both(aTHX_ r, to, just(aTHX_ r, c));
             fits = join(aTHX_ r,
-                        limit(aTHX_ r, v, ~(type_t)(UNDEFS | REF_ | PLAIN)),
+                        limit(aTHX_ r, v,
+                              ~(type_t)(UNDEFS | REF_ | (PLAIN & ~GREF))),
                         refs_to(aTHX_ r, to));
         }
         /* it had an object, if it comes back */
@@ -20596,7 +20628,7 @@ say_what(pTHX_ rhei *r, const op_t *k, type_t t, bool is_certain,
         sv_setpvf(what, k->bad & WILD ? "Attempt to bless into a reference"
                                       : "Can't bless non-reference value");
     else if (taker == OP_ENTERSUB && k->taker->method
-             && k->bad == (UNDEFS | PLAIN))
+             && k->bad == (UNDEFS | (PLAIN & ~GREF)))
         sv_setpvf(what, "Can't call method%s%s%s on %s",
                   SvCUR(k->taker->method) ? " \"" : "",
                   SvPV_nolen(k->taker->method),

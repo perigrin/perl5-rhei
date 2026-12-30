@@ -464,4 +464,23 @@ is_types <<~'P', { 3 => 'ArrayRef | Str | Undef, ArrayRef | Str | Undef' }, 'loc
     PROBE($a[0], $a[1]);
     P
 
+# (all calls of a method share one reading if the class is not known)
+is_types <<~'P', { 3 => 'Int' }, 'an element that was removed, and that a call makes again';
+    my %h; sub A::m { $h{a} = 5; return } my $o = bless {}, $ENV{NOPE} // "A";
+    %h = (a => []); %h = (); $o->m; PROBE($h{a});
+    P
+is_types <<~'P', { 3 => 'Int' }, 'a write in a call that is no news for the other calls';
+    my %h; sub A::f { %h = (($_[1] ? 'b' : 'a') => 5); return } my $o = bless {}, $ENV{NOPE} // "A"; my $r = \$h{a};
+    $h{a} = 5; $o->f(0); $h{a} = []; $o->f(0); if (exists $h{a}) { PROBE($h{a}) }
+    P
+is_types <<~'P', { 3 => 'Str | Undef' }, 'and one that splice makes';
+    my @a; sub A::f { splice @a, 1, 0, undef; return } my $o = bless {}, $ENV{NOPE} // "A";
+    @a = map { undef } 1..3; $o->f; @a = map { 's' } 1..3; $o->f; PROBE(@a);
+    P
+is_types <<~'P', { 3 => 'ArrayRef' }, 'what a call moves in one array is not moved in another';
+    my (@h, @g, @k); sub A::f { push @k, \$_[1][0]; shift @{$_[1]}; push @{$_[1]}, 5; return } my $o = bless {}, $ENV{NOPE} // "A";
+    @h = (1); @g = (1); $o->f(\@h); @h = ([]); $o->f(\@g); PROBE($h[0]);
+    P
+is_types 'my %h; $h{a} = "s"; my $r = \$h{a}; %h = ((@ARGV ? "b" : "a") => "x"); $h{a} = 1; PROBE($$r);', { 2 => 'Str' }, 'a list for a hash, with a key that is not known, and a reference to what was there';
+
 done_testing;
