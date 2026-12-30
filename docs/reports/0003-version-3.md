@@ -143,6 +143,42 @@ A cause is often in a module that the script loads, not in the script itself.
 - A reviewer that had not written the code tried to break each stage. The two reviews of stage 5 ran about 930 programs. After the last corrections I ran
   the 601 programs of the second one again: no answer is wrong, and what is left are warnings that version 2 does not find either.
 
+### Programs that other people wrote
+
+`xt/corpus.t` reads each program in a directory, puts probes after its statements, runs it, and compares the types and the "certain" lines with what perl does.
+`xt/lib/Test/More.pm` stands in for the real Test::More, which has string eval and cannot be read.
+
+| Programs | Files | "types OK" | with findings | not checked | do not compile there | wrong |
+|---|---|---|---|---|---|---|
+| Chalk's audit programs | 25,900 | 23,011 | 1,959 | 808 | 122 | 0 |
+| Chalk's other small programs | 276 | 217 | 25 | 5 | 29 | 0 |
+| pvm's test programs (PerlOnJava's unit tests too) | 3,601 | 1,593 | 293 | 1,102 | 613 | 0 |
+
+The test runs a copy in an empty directory, so a program that needs files next to it does not compile there. In one of Chalk's programs a "certain" line is on
+a line that perl does not get to in a run; I looked at it, and the line is right.
+
+`perl -MDevel::Rhei -c` on larger code, where nothing is run and only a crash or a wrong stop can be seen:
+
+- Chalk's own source, 256 files: 131 are "types OK", 15 have "possible" findings, 11 do not compile alone. 59 of the other 99 take too much time or memory:
+  such a file loads most of the compiler.
+- Chalk's own tests, each eighth of them (146): 7 are "types OK" and 2 have findings. 96 take too much memory, as each loads the whole compiler. For this I
+  changed one line in a copy of Chalk's test library, a variable whose name is made at run time, which stops the analysis.
+- The 620 files of perl's own `t/`: no crash. 57 are "types OK", 7 have findings. Most use string eval, `tie` or `t/test.pl`. Three "certain" lines are warnings
+  that perl gives with `-W`, and that these tests do not ask for.
+
+These programs found kinds of error that more than 14,000 random programs did not find. The first eight are fixed with a test; the last two were errors of `xt/corpus.t`:
+
+- `index(...) == -1` was an `Int`; perl gives a boolean (version 2 too);
+- a false "certain" for `s///` on an undef that cannot be changed (version 2 too);
+- `require v5.10` crashed perl (new in version 3);
+- in `foo { LIST } ARGS` the object is the first item, not the last (version 2 too);
+- a call by name of a sub that is not there was the end of the program, also where `AUTOLOAD` gets it;
+- the methods of a `:via` layer, `$REGMARK`, and `can("SUPER::f")` had no rule and did not stop the analysis (version 2 too);
+- the answer was lost when STDERR had an `:encoding` layer;
+- `ADJUST` blocks of another file, and subs from `builtin::export_lexically`, stopped the analysis for no reason;
+- a value that the test printed was mixed with the output of a child process, or cut at the limit;
+- the text of `Can't call method` is not the same when the name of the method is not known.
+
 ### Errors that version 2 has too
 
 The reviews and random programs also found errors in version 2. All are fixed:
