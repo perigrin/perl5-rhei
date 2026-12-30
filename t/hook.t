@@ -44,6 +44,7 @@ my %program = (
     'what is loaded'         => q{print join ' ', grep { !m{^Devel/Rhei} } sort keys %INC},
     'nothing at all'       => q{},
     'a sub alone'          => q{sub f { 1 }},
+    'an integer stays one' => q{use B; our $i; BEGIN { $i = 42 } print ref B::svref_2object( \$i )},
     'END and CHECK'        => q{use v5.44; END { say 'end' } CHECK { say 'check' } INIT { say 'init' } say 'run'},
     'an exit in BEGIN'     => q{sub f { 1 } BEGIN { print "a"; exit 4 }},
 );

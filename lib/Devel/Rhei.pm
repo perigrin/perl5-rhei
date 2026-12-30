@@ -3,7 +3,7 @@
 package Devel::Rhei;
 use v5.44;
 
-our $VERSION = '0.003';
+our $VERSION = '0.004';
 
 # XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
 {
@@ -162,7 +162,7 @@ convert, so the author has asked for it. The same holds for C<$x + 0>, C<$x - 0>
 
     perl -c -MDevel::Rhei=PROBE program.pl
 
-C<PROBE> is the name of any sub. For each call of a sub with that name, this prints the types that its
+C<PROBE> is the name of any sub, but not of a C<my sub>. For each call of a sub with that name, this prints the types that its
 arguments have there. The sub need not exist, and a call of it does nothing to the types:
 
     $ cat -n kinds.pl
