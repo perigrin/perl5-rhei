@@ -278,4 +278,14 @@ finds <<~'P', 'possible: Use of uninitialized value in join or string at FILE li
     f(3); g(3);
     P
 
+finds +( join '', map { "package K$_ { sub new { bless [], shift } sub part { " . ( $_ == 70 ? 'undef' : "'a'" ) . " } }\n" } 1 .. 150 )
+    . 'my $o = "K" . (1 + $#ARGV); eval { $o = $o->new }; print "x" . $o->part;',
+    'possible: Use of uninitialized value in concatenation (.) or string at FILE line 152.', 'a method that many classes have';
+
+# After some calls all of them share one reading of the code that nobody knows
+my $often = '$o->a; ' x 45;
+finds "sub f (\$o) { $often }", '', 'an object of any class, whose methods are called often';
+is_types "sub f (\$o) { my (\$x, \$y, \$z) = (1, 1, 1); $often \$o->a(\\\$x); \$o->a(sub { \$y = [] }); \$o->a; PROBE(\$x, \$y, \$z) }",
+    { 2 => 'Scalar, Scalar, Int' }, 'and what it is given only then';
+
 done_testing;

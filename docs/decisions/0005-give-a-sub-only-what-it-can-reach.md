@@ -57,6 +57,9 @@ Measured on Chalk's source, 221 files that compile alone, with the limits as the
 |---|---|---|
 | Version 3 | 142 | 57 |
 | All of point 1, and point 2 | 168 | 31 |
+| Point 3, and calls of a sub that is nowhere | 185 of 220 | 29 |
+
+(One of the 221 does not compile alone after all, so the total is 220 from then on.)
 
 No file that was read before is lost. In the 14 files that had findings before, one line is gone, and it was a false one.
 
@@ -67,6 +70,9 @@ No file that was read before is lost. In the 14 files that had findings before, 
   a small program 40 stays: with 12, six of 25,900 small programs got a false line or were not read.
 - **Where the time went** was the search for what is still in use, and the renaming of older things in large sets. Both now skip what
   cannot matter.
+- **Point 3 was needed.** In four files that stopped, nearly all work was in calls of methods of an object of any class. Code that is not
+  seen may call every sub that it can reach, and all of that was read again at each such call. Now that code counts as one sub, whose calls share a
+  reading under the same rule. It is read again only when it is given something new.
 - A program that stops at the limit of time may take longer than before to get there, as a step of work is now cheaper than what the limit counts.
 
 Wrong answers that this step found, all older than it, and all in calls that share a reading. They are corrected:
@@ -78,4 +84,4 @@ They showed when the module was built so that every call shares (`perl Makefile.
 tests, and in all programs of the three sets of real programs.
 
 Known limit: one name stands for all objects that one place in the program makes. If a call makes such an object, what was read from an older one
-before the call may get the type of the new one too. Four files of Chalk have a false "possible" line for this. Version 3 could not read them.
+before the call may get the type of the new one too. Some files of Chalk have a false "possible" line for this. Version 3 could not read them.

@@ -601,6 +601,7 @@ typedef struct {
     HV *methods;
     int nsubs;
     sub_t **sub_at; /* by their index */
+    sub_t *unseen;  /* stands for the code that nobody can read */
     var_t *vars;
     int nvars, cap;
     HV *var_index;
@@ -7257,30 +7258,22 @@ reached(pTHX_ rhei *r, const state *s, set_t from)
     return pile_done(aTHX_ r, &all);
 }
 
-/* Code that nobody can read runs with these arguments. It may write all that
- * they lead to, and all that it was given before, and it may keep it. It may
- * call the subs that are there. */
 static set_t methods_of_all(pTHX_ rhei *r, state *s, set_t things);
+static bool is_shared_now(const rhei *r, const sub_t *sub);
+static items call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want);
 
+/* Code that nobody can read runs. It may write all that it was given, and what
+ * that leads to, and it may keep it. It may call the subs that are there. */
 static items
-unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
+run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
 {
-    const list_t *l = list_of(aTHX_ r, args);
-    set_t all = content(aTHX_ r, s, WORLD).set;
+    set_t all = reached(aTHX_ r, s, content(aTHX_ r, s, WORLD).set);
     value_t any;
     U32 i;
     atom a;
     bool grew;
     set_t methods;
     pile cells;
-    for (i = 0; i < l->n + 2; i++) {
-        const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
-        all = both(
-            aTHX_ r, all,
-            both(aTHX_ r, e->cells,
-                 texts_only(aTHX_ r, read_entry(aTHX_ r, s, e).set, FALSE)));
-    }
-    all = reached(aTHX_ r, s, all);
     any.type = ANY | (all ? REF_ : NONE);
     any.set = all;
     put_value(aTHX_ r, s, WORLD,
@@ -7334,7 +7327,46 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
         grew = meet_again(aTHX_ r, &before, s);
     } while (grew && !r->gave_up);
     may_die(aTHX_ r, s);
-    if (want == G_VOID)
+    return NOTHING;
+}
+
+/* It is called with these arguments. As for a sub that is called often, there
+ * is one reading for all its calls after a while: most bring nothing new. */
+static items
+unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
+{
+    const list_t *l = list_of(aTHX_ r, args);
+    sub_t *const sub = r->unseen;
+    value_t any;
+    U32 i;
+    any.set = 0;
+    for (i = 0; i < l->n + 2; i++) {
+        const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
+        any.set = both(
+            aTHX_ r, any.set,
+            both(aTHX_ r, e->cells,
+                 texts_only(aTHX_ r, read_entry(aTHX_ r, s, e).set, FALSE)));
+    }
+    any.type = ANY | (any.set ? REF_ : NONE);
+    put_value(aTHX_ r, s, WORLD,
+              join(aTHX_ r, content(aTHX_ r, s, WORLD), any));
+    if (is_shared_now(r, sub)) {
+        const knowledge known = known_now(r, s);
+        op_t *const caller = r->caller;
+        if (r->enters)
+            r->enters[sub->index] = TRUE;
+        r->places = r->share = FALSE;
+        r->caller = NULL;
+        (void)call_shared(aTHX_ r, s, sub, G_VOID);
+        r->caller = caller;
+        if (!s->dead)
+            known_still(aTHX_ r, s, &known);
+    }
+    else {
+        sub->times++;
+        (void)run_unseen(aTHX_ r, s, o);
+    }
+    if (want == G_VOID || s->dead || r->gave_up)
         return NOTHING;
     any = content(aTHX_ r, s, WORLD);
     return want == G_LIST ? any_number(aTHX_ r, entry_of(any))
@@ -10712,6 +10744,8 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     return given_by(aTHX_ r, &of->f, of->want);
 }
 
+static items run_unseen(pTHX_ rhei *r, state *s, const op_t *o);
+
 /* Reads a sub once from the state that its run has now, and says if that gave
  * more than before. */
 static bool
@@ -10742,7 +10776,9 @@ read_once(pTHX_ rhei *r, sub_t *sub, run *now, frame *up)
     r->file = sub->file;
     r->label = NULL;
     leave_with(aTHX_ r, &now->f, turn,
-               statements(aTHX_ r, turn, first_of(sub)));
+               sub == r->unseen
+                   ? run_unseen(aTHX_ r, turn, sub->tree)
+                   : statements(aTHX_ r, turn, first_of(sub)));
     r->frame = was_up;
     r->want = was_want;
     r->here = here;
@@ -10877,6 +10913,14 @@ not_followed(pTHX_ rhei *r, state *s, const op_t *o, int want)
     return want == G_LIST ? anything(aTHX_ r) : value(aTHX_ r, ANY);
 }
 
+static bool
+is_shared_now(const rhei *r, const sub_t *sub)
+{
+    return sub->times >= MOST_TIMES
+           || (sub->times >= TIMES_IF_LARGE
+               && r->work - r->had_work > LARGE_WORK);
+}
+
 /* A call of what `code` stands for, with these arguments. args NULL: with the
  * @_ that is there. */
 static items
@@ -10906,9 +10950,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
         return not_followed(aTHX_ r, s, o, want);
     if (r->enters)
         r->enters[sub->index] = TRUE;
-    const bool is_shared = (sub->times >= MOST_TIMES
-                            || (sub->times >= TIMES_IF_LARGE
-                                && r->work - r->had_work > LARGE_WORK))
+    const bool is_shared = is_shared_now(r, sub)
                            || (r->share && !sub->is_main && !sub->is_done);
     items gives;
     /* no other call of it is open, so its variables are gone with it */
@@ -11298,10 +11340,13 @@ static void
 parameter(pTHX_ rhei *r, state *s, const op_t *o, int var, value_t v,
           bool may_miss)
 {
+    const op_t *const was = r->written;
     set_t cells;
     if (var < 0)
         return;
+    r->written = o; /* (its value comes at once) */
     open_my(aTHX_ r, s, o, var);
+    r->written = was;
     cells = lead(aTHX_ r, s, var);
     if (may_miss)
         v.set = both(aTHX_ r, v.set, just(aTHX_ r, ABSENT));
@@ -11855,6 +11900,19 @@ typedef struct {
 
 static items
 unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want);
+
+/* What perl says where there is no such method. It is not certain if that is
+ * only so for one of several. */
+static void
+is_lost(pTHX_ rhei *r, op_t *o, bool is_certain, SV *what)
+{
+    if (!is_certain || (o->lost && strNE(o->lost, SvPVX(what))))
+        o->found = TRUE;
+    if (!o->lost)
+        o->lost = SvPVX(keep_text(aTHX_ r, what));
+    else
+        SvREFCNT_dec(what);
+}
 
 /* gv: its name in the call, for one of Carp that is not read yet. */
 static void throw(pTHX_ rhei * r, value_t v);
@@ -12532,8 +12590,10 @@ call(pTHX_ rhei *r, state *s, op_t *o)
                                     : (CV *)what->callee;
     gv = cv ? CvGV(cv) : (GV *)what->callee;
 
-    if (changed_sub(aTHX_ r, s, what->callee))
+    if (changed_sub(aTHX_ r, s, what->callee)) {
+        o->found = TRUE;
         return call_ref(aTHX_ r, s, o, k, last);
+    }
     first = k;
     is = each_of(aTHX_ r, s, k, last);
     if (s->dead)
@@ -12586,7 +12646,7 @@ call(pTHX_ rhei *r, state *s, op_t *o)
                 sub_in(aTHX_ GvSTASH(gv), newSVpvs_flags("AUTOLOAD", SVs_TEMP),
                        &stub);
             found = find_sub(r, other);
-            if (found)
+            if (other)
                 cv = (CV *)other;
             if (found)
                 set_autoload(
@@ -12605,12 +12665,20 @@ call(pTHX_ rhei *r, state *s, op_t *o)
             LET_GO(r, p);
         }
     }
+    may_die(aTHX_ r, s);
+    if (!found && (!cv || (!CvISXSUB(cv) && !CvROOT(cv)))) {
+        is_lost(aTHX_ r, o, TRUE,
+                Perl_newSVpvf(aTHX_ "Undefined subroutine &%s::%s called",
+                              HvNAME(GvSTASH(gv)), GvNAME(gv)));
+        s->dead = TRUE;
+        return NOTHING;
+    }
     if (!found) {
         give_up(aTHX_ r, "a call of %s::%s, which is no sub of this program",
                 HvNAME(GvSTASH(gv)), GvNAME(gv));
         return NOTHING;
     }
-    may_die(aTHX_ r, s);
+    o->found = TRUE;
     if (o->flags & OPf_STACKED)
         hold(aTHX_ r, o, found, first, last, is);
     all = call_sub(aTHX_ r, s, code_for(aTHX_ r, cv, found),
@@ -12677,7 +12745,6 @@ call_c(pTHX_ rhei *r, state *s, const op_t *by, const CV *cv,
  * ABSENT if it may have none, WORLD if any. */
 
 #define MOST_KIN 64
-#define MOST_WAYS 64
 /* lacks: one has no package */
 typedef struct {
     HV *at[MOST_KIN];
@@ -12695,8 +12762,9 @@ typedef struct {
 /* late: there is one, or it is made later. stub: the class where it is only
  * declared */
 typedef struct {
-    way_in at[MOST_WAYS];
-    int n;
+    way_in *at;
+    way_in few[64]; /* at is this, until there are more */
+    int n, cap;
     bool misses, late;
     HV *stub;
 } ways_in;
@@ -12834,6 +12902,16 @@ kin_of(pTHX_ rhei *r, state *s, SV *name)
 }
 
 static void
+no_ways(ways_in *w)
+{
+    w->at = w->few;
+    w->cap = C_ARRAY_LENGTH(w->few);
+    w->n = 0;
+    w->stub = NULL;
+    w->misses = w->late = FALSE;
+}
+
+static void
 add_way(pTHX_ rhei *r, ways_in *w, const CV *cv, SV *as, atom code)
 {
     int i;
@@ -12842,9 +12920,11 @@ add_way(pTHX_ rhei *r, ways_in *w, const CV *cv, SV *as, atom code)
             && (w->at[i].as == as
                 || (as && w->at[i].as && sv_eq(as, w->at[i].as))))
             return;
-    if (w->n == MOST_WAYS) {
-        give_up(aTHX_ r, "a method of too many classes");
-        return;
+    if (w->n == w->cap) {
+        way_in *more = TAKE(&r->memory, w->cap * 2, way_in);
+        Copy(w->at, more, w->n, way_in);
+        w->at = more;
+        w->cap *= 2;
     }
     w->at[w->n].cv = cv;
     w->at[w->n].code = code;
@@ -13059,9 +13139,7 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
                               | derives(aTHX_ r, s, r->atoms[c].text, text);
         else if (how == CAN) {
             ways_in w;
-            w.n = 0;
-            w.stub = NULL;
-            w.misses = w.late = FALSE;
+            no_ways(&w);
             find_method(aTHX_ r, s, r->atoms[c].text, text, FALSE, FALSE, &w);
             says |= (w.n || w.stub ? 1 : 0) | (w.misses || w.late ? 2 : 0);
         }
@@ -13160,8 +13238,7 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any)
     /* may_be_any: its parents too may be other ones later */
     bool changes = !name, may_be_any = !stash;
     AV *kin = stash ? mro_get_linear_isa(stash) : NULL;
-    w.n = 0;
-    w.stub = NULL;
+    no_ways(&w);
     if (stash && Gv_AMG(stash)) {
         give_up(aTHX_ r, "an object of %s, which overloads operators",
                 SvPV_nolen(name));
@@ -13180,8 +13257,7 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any)
     if (changes) {
         ways_in all;
         bool stub;
-        all.n = 0;
-        all.stub = NULL;
+        no_ways(&all);
         add_named(aTHX_ r, s, PL_defstash,
                   newSVpvs_flags("AUTOLOAD", SVs_TEMP), &all, 0);
         for (i = 0; i < all.n; i++)
@@ -13797,9 +13873,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args,
             U32 k, n;
             atom c, t;
             bool any;
-            w.n = 0;
-            w.stub = NULL;
-            w.late = FALSE;
+            no_ways(&w);
             w.misses = b.plain || of.type & UNDEFS;
             if (!known_texts(aTHX_ r, which, &texts)) {
                 give_up(aTHX_ r, "a name that is made at run time");
@@ -13878,19 +13952,6 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args,
     return FALSE;
 }
 
-/* What perl says where there is no such method. It is not certain if that is
- * only so for one of several. */
-static void
-is_lost(pTHX_ rhei *r, op_t *o, bool is_certain, SV *what)
-{
-    if (!is_certain || (o->lost && strNE(o->lost, SvPVX(what))))
-        o->found = TRUE;
-    if (!o->lost)
-        o->lost = SvPVX(keep_text(aTHX_ r, what));
-    else
-        SvREFCNT_dec(what);
-}
-
 static items
 method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
 {
@@ -13961,9 +14022,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
             : newSVpvs_flags("", SVs_TEMP);
     if (!SvCUR(o->method))
         o->method = keep_text(aTHX_ r, newSVpvs(""));
-    w.n = 0;
-    w.stub = NULL;
-    w.misses = FALSE;
+    no_ways(&w);
     n = of == first ? 0 : 1;
     /* a block gives a list: the first is the object */
     if (each[n].first != each[n].last || !each[n].last
@@ -18143,7 +18202,7 @@ run_and_note(pTHX)
     while (PL_op) {
         if (MY_CXT.program && MY_CXT.program->compiling)
             note_op(aTHX_ MY_CXT.program, PL_op);
-        /* the place of what `caller` gives, which takes that of its argument */
+        /* the place of what `caller` gives: it takes that of its argument */
         at = PL_op->op_type != OP_CALLER ? -1
                                          : PL_stack_sp - PL_stack_base
                                                + !(PL_op->op_private & 1);
@@ -19595,6 +19654,13 @@ follow(pTHX_ rhei *r)
     int i, pass;
     file *f;
     Zero(&s, 1, state);
+    sub = r->unseen = TAKE(&r->memory, 1, sub_t);
+    sub->is_c = sub->is_module = sub->reached = TRUE;
+    sub->name = sub->full = keep_text(aTHX_ r, newSVpvs("(unseen)"));
+    sub->tree = TAKE(&r->memory, 1, op_t);
+    sub->tree->type = OP_LEAVESUB;
+    sub->tree->var = -1;
+    add_sub(r, sub);
     r->sub_at = TAKE(&r->memory, r->nsubs + 1, sub_t *);
     for (sub = r->subs; sub; sub = sub->next)
         r->sub_at[sub->index] = sub;
