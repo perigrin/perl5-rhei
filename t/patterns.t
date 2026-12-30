@@ -140,6 +140,7 @@ is_types <<~'P', { 3 => 'Str', 6 => 'Str | Undef' }, 'an empty pattern is the la
 
 finds 'my $u; my $m = $u =~ /a/;',      'certain: Use of uninitialized value $u in pattern match (m//) at FILE line 2.', 'a match of undef';
 finds 'my $u; $u =~ s/a/b/;',           'certain: Use of uninitialized value $u in substitution (s///) at FILE line 2.', 'a substitution in undef';
+is_types 'my $n = eval { $1 =~ tr/a/b/ }; my $m = eval { "ab" =~ /()/; $1 =~ tr/a/b/ }; PROBE($n, $m);', { 2 => 'Int | Undef, Int | Undef' }, 'tr of a $1 that is undef or empty does not die';
 finds 'my $u; my $n = $u =~ tr/a/b/;',  'certain: Use of uninitialized value $u in transliteration (tr///) at FILE line 2.', 'tr of undef';
 finds 'my $u; my @l = split /,/, $u;',  'certain: Use of uninitialized value $u in split at FILE line 2.', 'split of undef';
 finds 'my $u; my $m = "a" =~ /$u/;',    'certain: Use of uninitialized value $u in regexp compilation at FILE line 2.', 'a pattern with undef';

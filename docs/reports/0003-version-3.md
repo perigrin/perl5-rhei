@@ -21,7 +21,7 @@ One new rule will not make one of them readable.
 | Check | Result |
 |---|---|
 | Shared cases | 472: 385 pass, 69 are not checked, 18 get a type that is right and wider than the case wants, or miss a "possible" |
-| Random programs, on the final code, one run | 15,000 made, 9,794 read: no type is too narrow, and perl agrees with each of the 5,730 "certain" lines that were tried |
+| Random programs, one run before the last changes. **It proves nothing yet**: see "How it is tested" | 15,000 made, 9,794 read: no type is too narrow, and perl agrees with each of the 5,730 "certain" lines that were tried |
 | Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 167 "types OK", 13 with findings |
 | Scripts that come with perl | 1 of 29, as before |
 | Independent reviews: one for each of stages 1 to 4, two for stage 5 | 57 kinds of error found. All are fixed with a test, or listed below as a limit |
@@ -144,6 +144,18 @@ A cause is often in a module that the script loads, not in the script itself.
 - `t/examples.t` runs each example of the README and the POD.
 - A reviewer that had not written the code tried to break each stage. The two reviews of stage 5 ran about 930 programs. After the last corrections I ran
   the 601 programs of the second one again: no answer is wrong, and what is left are warnings that version 2 does not find either.
+
+### The random run proves nothing yet
+
+It says only that no error was seen in the programs that were read. It says nothing about how much real code the module can read, and that is
+where version 3 is weak: 99 of the 245 files of Chalk's source that compile alone are not read, and 28 of the 29 scripts. Real programs also found
+kinds of error that these did not.
+
+- So random programs are a last step, a "stage 6": polish, for when real code is read and everything else is thought to be right. Until then real programs come first.
+- perigrin accepted for version 3 the run above, which was made before the last changes in the code. Those are the causes behind a limit, only with `-causes`,
+  and the correction below. The goal had asked for a run on the final code.
+- A new run was stopped before it was half done, as it was not worth its time. One program in it had a type that was too narrow: `$1 =~ tr/a/b/` does not die
+  if `$1` is undef or empty, and the module took it that it always does. That is fixed, with a test.
 
 ### Programs that other people wrote
 

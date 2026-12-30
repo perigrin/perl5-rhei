@@ -10126,7 +10126,10 @@ transliterate(pTHX_ rhei *r, state *s, op_t *o)
     v = taken(aTHX_ r, s, o->first, o, is, NOT_A_STRING, MAYBE_STRING);
     v = of_type(STR | (v.type & (UNDEFS | FALSE_ | DUAL)));     /* an empty string stays as it is */
     if (o->type == OP_TRANSR) return one_value(aTHX_ r, v);
-    if (!(o->private & OPpTRANS_IDENTICAL) && is.last && is.last->kind == ONE && is.last->e.cells) write_item(aTHX_ r, s, is.last, v);
+    if (!(o->private & OPpTRANS_IDENTICAL) && is.last && is.last->kind == ONE && is.last->e.cells) {
+        const members m = r->sets[is.last->e.cells];
+        if (m.n != 1 || r->atoms[m.at[0]].how != BY_MATCH) write_item(aTHX_ r, s, is.last, v);       /* ($1 dies then, but not if it is empty) */
+    }
     return value(aTHX_ r, INT);
 }
 

@@ -8,6 +8,8 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
     RHEI_CORPUS=/path/to/programs make test TEST_FILES=xt/corpus.t    # programs that other people wrote; it runs them
 
 - Each source file starts with two `# ABOUTME:` lines.
+- Real programs come first. Random programs are the last step, when everything else is thought to be right: until then a run
+  of them proves nothing.
 - Write the failing test first. A test is a small program and the types it must have.
 - When a rule is not sure, it must give the wider answer. An op without a rule gives up on the program.
 - **This repository is public and the specification is private.** Do not copy its text, its cases
