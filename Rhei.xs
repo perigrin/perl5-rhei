@@ -220,6 +220,7 @@ typedef struct op_t {
     bool is_join;                   /* a stringify that was a join of one scalar */
     bool fine;                      /* on some way */
     bool is_unread;                 /* it was a cause, and all of them are wanted */
+    bool came;                      /* it was read apart */
     const void *calls;              /* a gv: what its sub does, while a file is compiled */
     bool body_first;                /* do { } while: the null around the test and the body */
     bool asked;                     /* it is a call that is asked about */
@@ -345,6 +346,11 @@ typedef struct {
     bool in_module;                 /* what is copied is no part of the program */
     bool following;                 /* the reading of the program has started */
     bool over;                      /* a limit was reached, so it cannot go on */
+    bool apart;                     /* so each sub is read by itself, for the causes in it: see read_apart */
+    bool in_pieces;                 /* and now one statement of it, with nothing around it */
+    const struct node *outside;     /* what there was then, of which nothing is known */
+    size_t had_scratch, had_memory; /* and how much of the limits was gone */
+    UV had_work;
     file *files, **last_file;       /* those that the program reads when it runs */
     HV *had;                        /* and what %INC had before they were read */
     sub_t *compiled;                /* the code of the file that was compiled last */
@@ -907,6 +913,7 @@ true_glob(const SV *sv)
  * Join the states that leave with the same blocks to run when a real program comes to this. */
 #define MOST_SCRATCH ((size_t)512 << 20)
 #define MOST_WORK ((UV)1 << 30)          /* some seconds */
+#define PART_OF_LIMITS 32               /* for what is read apart: there may be a thousand subs */
 #define DEEPEST 1000    /* the copy and the rules call themselves for each level of the program */
 
 /* Behind the digits that a pattern has here, maybe with a sign, or NULL. \d means more than 0 to 9 without /a. */
@@ -1981,6 +1988,7 @@ content(pTHX_ rhei *r, const state *s, atom cell)
 {
     const leaf *l;
     if (cell == ABSENT) return of_type(UNDEF);
+    if (r->apart && find(r->outside, cell)) return of_type(ANY);
     if (r->atoms[cell].how == BY_MATCH) return captured(aTHX_ r, s, r->atoms[cell].b);
     l = find(s->map, cell);
     if (r->atoms[cell].how == BY_WRITE) {       /* what is there now, as another argument may have put something there */
@@ -2011,6 +2019,7 @@ note(pTHX_ rhei *r, const leaf *l)
 {
     const atom key = l->node.key;
     const bool grew = r->grew, widen = r->widen;
+    if (r->apart) return;
     if (key >= r->cap_ever) {
         const U32 was = r->cap_ever;
         r->cap_ever = key * 2 + 512;
@@ -7219,6 +7228,15 @@ call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want)
 
 static items call_c(pTHX_ rhei *r, state *s, const op_t *o, const CV *cv, const items *args);
 
+/* A call in what is read apart. */
+static items
+not_followed(pTHX_ rhei *r, state *s, const op_t *o, int want)
+{
+    may_die(aTHX_ r, s);
+    if (o->flags & OPf_MOD) return cells_at(aTHX_ r, just(aTHX_ r, WORLD), 0, 0);
+    return want == G_LIST ? anything(aTHX_ r) : value(aTHX_ r, ANY);
+}
+
 /* A call of what `code` stands for, with these arguments. args NULL: with the @_ that is there. */
 static items
 call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, int want)
@@ -7237,6 +7255,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, i
         s->dead = TRUE;
         return NOTHING;
     }
+    if (r->apart && (r->depth || r->in_pieces)) return not_followed(aTHX_ r, s, o, want);
     if (r->enters) r->enters[sub->index] = TRUE;
     const bool is_shared = sub->times >= MOST_TIMES || (r->share && !sub->is_main && !sub->is_done);
     items gives;
@@ -8410,6 +8429,7 @@ add_kin(pTHX_ rhei *r, state *s, SV *name, kin *k)
         U32 n;
         atom t;
         if (!v.type) continue;
+        if (!known_texts(aTHX_ r, v, &texts) && r->apart) { k->sure = FALSE; return; }
         if (!known_texts(aTHX_ r, v, &texts)) { give_up(aTHX_ r, "%s, of which it is not known what is in it", r->vars[var].name); return; }
         if (i >= l->always || r->sets[texts].n != 1) k->sure = FALSE;
         EACH(r, texts, n, t) add_kin(aTHX_ r, s, r->atoms[t].text, k);
@@ -9251,6 +9271,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         }
     }
     may_die(aTHX_ r, s);
+    if (r->apart && any) return not_followed(aTHX_ r, s, o, want);
     if (w.n || codes || outside) o->found = TRUE;
     EACH(r, codes, i, c) {
         state *way = copy_state(aTHX_ r, s);
@@ -10769,6 +10790,11 @@ try_rule(pTHX_ rhei *r, state *s, op_t *o)
     U8 *const enters = r->enters;
     const bool share = r->share, widen = r->widen;
     const int want = r->want, catching = r->catching, leaving = r->leaving, depth = r->depth;
+    if (r->in_pieces && (o->type == OP_NEXT || o->type == OP_LAST || o->type == OP_REDO || o->type == OP_RETURN)) {     /* what it leaves is not there */
+        (void)unread(aTHX_ r, s, o);
+        s->dead = TRUE;
+        return NOTHING;
+    }
     if (!o->is_unread) {
         const items is = rule(aTHX_ r, s, o);
         if (!keep_cause(aTHX_ r)) return is;
@@ -11133,10 +11159,12 @@ op(pTHX_ rhei *r, state *s, op_t *o)
 {
     items is = NOTHING;
     const bool is_plain = o && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);     /* (one that follows a reference says itself where it dies) */
-    if ((r->scratch && r->scratch->all > MOST_SCRATCH) || (r->memory && r->memory->all > MOST_SCRATCH)) too_much(aTHX_ r, "it takes too much memory to read");
-    if (r->work > MOST_WORK) too_much(aTHX_ r, "it takes too long to read");
+    const int part = r->apart ? PART_OF_LIMITS : 1;
+    if ((r->scratch && r->scratch->all > r->had_scratch + MOST_SCRATCH / part) || (r->memory && r->memory->all > r->had_memory + MOST_SCRATCH / part)) too_much(aTHX_ r, "it takes too much memory to read");
+    if (r->work > r->had_work + MOST_WORK / part) too_much(aTHX_ r, "it takes too long to read");
     if (r->gave_up) s->dead = TRUE;
     if (s->dead || !o) return is;
+    o->came = r->apart;
     if (o->line) { r->line = o->line; r->file = o->file; }
     if (r->may_end || (!is_plain && !is_safe(o->type))) may_die(aTHX_ r, s);
     is = r->causes ? try_rule(aTHX_ r, s, o) : rule(aTHX_ r, s, o);
@@ -11231,7 +11259,11 @@ static void
 reach(pTHX_ rhei *r, SV *sv)
 {
     if (!sv || sv == &PL_sv_undef || r->gave_up || hv_exists(r->data_at, (const char *)&sv, sizeof(sv))) return;
-    if (r->ndata == MOST_DATA) { too_much(aTHX_ r, "too much data that was there before the program ran"); return; }
+    if (r->ndata == MOST_DATA) {
+        if (!r->causes) { too_much(aTHX_ r, "too much data that was there before the program ran"); return; }
+        give_up(aTHX_ r, "too much data that was there before the program ran");
+        (void)keep_cause(aTHX_ r);
+    }
     if (r->ndata == r->cap_data) {
         r->cap_data = r->cap_data ? r->cap_data * 2 : 256;
         Renew(r->data, r->cap_data, SV *);
@@ -12104,6 +12136,7 @@ value_before(pTHX_ rhei *r, SV *sv, const char *name)
 {
     value_t v = NOTHING_YET;
     if (!sv || !SvOK(sv)) return of_type(UNDEF);
+    if (r->ndata > MOST_DATA) return of_type(ANY);              /* the subs will be read apart, where nothing asks for it */
     if (is_odd(sv) || is_version(sv)) return of_type(ANY);
     if (SvROK(sv)) {
         const atom a = atom_of(aTHX_ r, SvRV(sv));
@@ -12388,10 +12421,30 @@ any_time(pTHX_ rhei *r, const sub_t *sub)
     return s;
 }
 
+/* For a sub that is read apart: what there was before it is still there, but it may have any value. */
+static state
+unknown_state(pTHX_ rhei *r, const sub_t *sub)
+{
+    state s;
+    int i;
+    Zero(&s, 1, state);
+    s.map = r->outside;
+    put_value(aTHX_ r, &s, WORLD, of_type(ANY));
+    for (i = 0; i < sub->nsees; i++) {
+        const var_t *v = &r->vars[sub->sees[i]];
+        if (!name_now(&s, v->key)) {
+            if (!find(s.map, v->own)) make(aTHX_ r, &s, v->own);
+            if (r->atoms[v->own].kind == CELL) put_value(aTHX_ r, &s, v->own, of_type(ANY));
+            put_name(aTHX_ r, &s, v->key, just(aTHX_ r, v->own));
+        }
+    }
+    return s;
+}
+
 static void
 read_loose(pTHX_ rhei *r, sub_t *sub)
 {
-    state s = any_time(aTHX_ r, sub);
+    state s = r->apart ? unknown_state(aTHX_ r, sub) : any_time(aTHX_ r, sub);
     items args = any_number(aTHX_ r, entry_of(content(aTHX_ r, &s, WORLD)));
     sub->any_want = TRUE;
     r->here = sub;
@@ -12653,6 +12706,103 @@ read_all_shared(pTHX_ rhei *r)
     }
 }
 
+/* A limit for one sub or statement is no cause: the pieces of it come next. */
+static void
+next_part(pTHX_ rhei *r, chunk *top, size_t used)
+{
+    if (!keep_cause(aTHX_ r) && r->gave_up) {
+        SvREFCNT_dec(r->gave_up);
+        r->gave_up = NULL;
+    }
+    while (r->scratch != top) {
+        chunk *b = r->scratch;
+        r->scratch = b->next;
+        Safefree(b);
+    }
+    if (top) {
+        Zero((char *)top + used, top->used - used, char);       /* (take gives empty memory) */
+        top->used = used;
+    }
+    r->over = r->is_loose = r->is_late = r->share = r->widen = FALSE;
+    r->had_scratch = top ? top->all : 0;
+    r->had_memory = r->memory ? r->memory->all : 0;
+    r->had_work = r->work;
+    r->frame = NULL;
+    r->pins = NULL;
+    r->enters = NULL;
+    r->caller = NULL;
+    r->written = NULL;
+    r->raw = NULL;
+    r->label = NULL;
+    r->depth = r->leaving = r->catching = 0;
+}
+
+/* The statements in it that were not read with the whole of their sub, and what comes after && and the like. */
+static void
+read_pieces(pTHX_ rhei *r, sub_t *sub, op_t *o, chunk *top, size_t used)
+{
+    op_t *k;
+    bool is_next = FALSE;
+    const bool is_branch = o->type == OP_AND || o->type == OP_OR || o->type == OP_DOR || o->type == OP_COND_EXPR;
+    for (k = o->first; k; k = k->sibling) {
+        const bool is_part = k->type == OP_ENTER || k->type == OP_UNSTACK || k->type == OP_NULL || k->type == OP_ENTERITER || k->type == OP_ITER
+            || k->type == OP_RANGE || k->type == OP_FLOP;       /* no expression by itself */
+        if (!k->came && !is_part && (is_next || (is_branch && k != o->first))) {
+            state s = unknown_state(aTHX_ r, sub);
+            frame f;
+            int i;
+            for (i = 0; i < sub->nowns; i++) {
+                const var_t *v = &r->vars[sub->owns[i]];
+                make(aTHX_ r, &s, v->own);
+                if (r->atoms[v->own].kind == CELL) put_value(aTHX_ r, &s, v->own, of_type(ANY));
+                put_name(aTHX_ r, &s, v->key, just(aTHX_ r, v->own));
+            }
+            Zero(&f, 1, frame);
+            f.kind = EVAL;
+            r->here = sub;
+            r->want = G_LIST;
+            r->frame = &f;
+            r->catching = 1;
+            r->in_pieces = TRUE;
+            (void)op(aTHX_ r, &s, k);
+            r->in_pieces = FALSE;
+            next_part(aTHX_ r, top, used);
+        }
+        is_next = IS_STATEMENT(k);
+        read_pieces(aTHX_ r, sub, k, top, used);
+    }
+}
+
+/* A limit was reached, and all the causes are wanted. So each sub is read once more, by itself: its calls are not followed, and
+ * what comes from outside may be anything. That takes little, and comes to all the code that there is. */
+static void
+read_apart(pTHX_ rhei *r, const node *outside, chunk *top, size_t used)
+{
+    sub_t *sub;
+    if (r->gave_up) av_push(r->causes, r->gave_up);
+    r->gave_up = NULL;
+    r->outside = outside;
+    r->apart = TRUE;
+    r->cap_ever = r->cap_late = 0;          /* their memory goes now */
+    next_part(aTHX_ r, top, used);
+    for (sub = r->subs; sub; sub = sub->next) {
+        sub->run = sub->shared = NULL;
+        sub->times = 0;
+        sub->is_done = FALSE;
+    }
+    for (sub = r->subs; sub; sub = sub->next) {
+        if (sub->is_c || sub->cannot || !sub->tree) continue;
+        if (sub->is_main) {
+            state s = unknown_state(aTHX_ r, sub);
+            (void)read_sub(aTHX_ r, &s, sub, G_VOID);
+        }
+        else read_loose(aTHX_ r, sub);
+        sub->run = NULL;
+        next_part(aTHX_ r, top, used);
+        read_pieces(aTHX_ r, sub, sub->tree, top, used);
+    }
+}
+
 static void
 follow(pTHX_ rhei *r)
 {
@@ -12709,7 +12859,10 @@ follow(pTHX_ rhei *r)
             put_name(aTHX_ r, &s, atom_by(aTHX_ r, BY_PART, NAME, code_of(aTHX_ r, sub), sub->sees[i]), to);
         }
     }
-    do {
+    chunk *const top = r->scratch;
+    const size_t used = top ? top->used : 0;
+    if (r->ndata > MOST_DATA) r->over = TRUE;       /* (all the causes are wanted) */
+    if (!r->over) do {
         r->late_grew = FALSE;
         do {
             state now = s;
@@ -12744,7 +12897,9 @@ follow(pTHX_ rhei *r)
                 (void)keep_cause(aTHX_ r);
             } while ((r->ever_grew || r->shared_grew) && !r->gave_up);
     } while (r->late_grew && !r->gave_up);
-    find_overloads(aTHX_ r);
+    if (r->wanted && av_count(r->wanted)) return;               /* another turn comes, with more files */
+    if (r->over && r->causes) read_apart(aTHX_ r, s.map, top, used);
+    else find_overloads(aTHX_ r);
     r->is_late = FALSE;
 }
 

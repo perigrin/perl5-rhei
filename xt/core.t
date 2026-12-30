@@ -32,7 +32,7 @@ sub answers ( $options, @files ) {
             open STDERR, '>&', \*STDOUT or die $!;
             open STDIN, '<', '/dev/null' or die $!;
             $ENV{PERL_HASH_SEED} = 0;    # so that the first cause is always the same one
-            alarm( $options ? 1500 : 300 );
+            alarm( $options ? 3000 : 300 );
             exec $^X, ( map {"-I$_"} grep { !ref } @INC ), "-MDevel::Rhei$options", '-c', $files[$i];
         }
         $running{$pid} = $i;

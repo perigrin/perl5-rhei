@@ -199,8 +199,11 @@ The answer C<types not checked> gives the first cause only. The option C<-causes
     sum.pl types not checked: no rule for reset at sum.pl line 3.
 
 What cannot be read is then taken for something that gives any value, so nothing else is said about the program. Each
-operator gives one cause at most. It does not show causes in code that it cannot find because of another cause, or
-after it came to the limit of its time or memory.
+operator gives one cause at most. It does not show causes in code that it cannot find because of another cause.
+
+If the reading comes to the limit of its time or memory, that is one more cause, and then each sub is read once more, by
+itself. It does not follow the calls in it, and takes what comes from outside the sub for any value. So it comes to all
+the code, but a few of the causes that it then shows may not be there in a full reading, as with a name that is made at run time.
 
 =head1 LIMITS
 

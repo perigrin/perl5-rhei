@@ -177,6 +177,18 @@ causes "/a(?{ 1 })/;\nreset 'z';", [ 'code in a pattern at FILE line 2', 'no rul
 causes "sub f :lvalue { my \$x }\nsub g { reset 'z' }\neval '1';", [ 'no rule for entereval at FILE line 4', 'no rule for reset at FILE line 3' ], 'a sub that cannot be read at all, and what follows';
 causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is made at run time at FILE line 4'], 'a call has one cause';
 
+# Past a limit each sub is read by itself.
+causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint \@a;",
+    [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 3' ], 'too much data, and what follows';
+{
+    my $large = join '', map {
+        my ( $n, $next, $other ) = ( $_, $_ % 60 + 1, $_ * 7 % 60 + 1 );
+        "sub f$n { my (\$x, \$y) = \@_; \$h{\$x}{\$y} = [f$next(\$h{\$y}, \$x)] if \$x; for (\@_) { \$h{\$_} = {a => \\\$y, b => \$x}; f$other(\$_, \$y, \$h{\$_}) } return (\\%h, \@_) } "
+    } 1 .. 60;
+    causes "our \@a; my %h; $large\nf1(\@ARGV);\nsub g { if (\$_[0]) { die 'x';\nreset 'z' }\nfor my \$i (1 .. \$_[1]) { next if \$i;\neval \$i } }\nsub k { g(1); no strict 'refs';\n\$h{a}->(); my \$n = '1'; return eval \$n }",
+        [ 'it takes too much memory to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'too much memory, and what follows';
+}
+
 finds "open my \$f, '<', 'x';\nread \$f, my \$b, 10;\nprint 1 if \$b =~ /a/;", '', 'read makes a string of its variable, also where it fails';
 
 # ---- what a review found: calls that share a state, and variables that keep what the last call left
