@@ -57,9 +57,10 @@ Measured on Chalk's source, 221 files that compile alone, with the limits as the
 |---|---|---|
 | Version 3 | 142 | 57 |
 | All of point 1, and point 2 | 168 | 31 |
-| Point 3, and calls of a sub that is nowhere | 185 of 220 | 29 |
+| Point 3, and calls of a sub that is nowhere | 184 of 220 | 32 |
 
-(One of the 221 does not compile alone after all, so the total is 220 from then on.)
+(One of the 221 does not compile alone after all, so the total is 220 from then on. More files stop at a limit in the last row than in the one
+before, as files that stopped early for another reason now get that far.)
 
 No file that was read before is lost. In the 14 files that had findings before, one line is gone, and it was a false one.
 

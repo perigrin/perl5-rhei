@@ -288,4 +288,12 @@ finds "sub f (\$o) { $often }", '', 'an object of any class, whose methods are c
 is_types "sub f (\$o) { my (\$x, \$y, \$z) = (1, 1, 1); $often \$o->a(\\\$x); \$o->a(sub { \$y = [] }); \$o->a; PROBE(\$x, \$y, \$z) }",
     { 2 => 'Scalar, Scalar, Int' }, 'and what it is given only then';
 
+# A `local` where the hash may be any of several, in subs that call each other
+finds join( "\n",
+    'my $b = { fn => {} };',
+    ( map {"sub in$_ (\$c) { local \$b->{fn} = { m$_ => \$c }; return go(\$c) }"} 1 .. 4 ),
+    'sub go ($c) { local $b->{fn}{x} = $c; for my $i (1, 2) { local $b->{fn}{y} = $i; next if $c < 1; '
+        . join( ' ', map {"in$_(\$c - 1) if \$c == $_;"} 1 .. 4 ) . ' } return $b->{fn}{x} }',
+    'say go(3);' ), 'possible: Use of uninitialized value in say at FILE line 8.', 'and what such a `local` puts back is kept once';
+
 done_testing;

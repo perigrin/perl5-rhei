@@ -2551,7 +2551,12 @@ typedef struct leaf {
 
 typedef struct undo {
     struct undo *next; /* the one opened before it */
-    int depth;         /* how many there are, with this one */
+    /* how many there are, with this one. All that one `local` of a part opened
+     * count as one: by is its op, and more says that the next is of it too.
+     * They are in order, the last holder and part first. */
+    int depth;
+    const op_t *by;
+    bool more;
     /* a name that leads to `was` again. Nothing: it leads nowhere */
     atom name;
     /* or a part of a container that has `was` again */
@@ -3946,6 +3951,8 @@ age_leaves(pTHX_ rhei *r, const aging *g, const node *n, leaf **moved)
     }
 }
 
+static void undo_in_order(pTHX_ rhei *r, undo *u);
+
 /* What was a, as far as it is still in use, is an older one from here on. */
 static void
 age(pTHX_ rhei *r, state *s, atom a)
@@ -3994,6 +4001,7 @@ age(pTHX_ rhei *r, state *s, atom a)
         *last = new;
         last = &new->next;
     }
+    undo_in_order(aTHX_ r, copy);
     s->undo = copy;
     for (p = r->pins; p;
          p = p->up) /* another way may come here too, where it is not old */
@@ -4342,6 +4350,13 @@ at_op(pTHX_ rhei *r, const op_t *o, int kind, U32 which)
 
 /* -- the states of two ways */
 
+/* Does a come before b, of the same `local`? */
+static bool
+is_later(const undo *a, const undo *b)
+{
+    return a->holder != b->holder ? a->holder > b->holder : a->part > b->part;
+}
+
 /* What is undone later, on either way. A name that only one of them opened is
  * cleared, if it was. */
 static undo *
@@ -4349,10 +4364,11 @@ meet_undo(pTHX_ rhei *r, undo *a, undo *b)
 {
     undo *u, *from = a;
     set_t was;
-    bool maybe;
+    bool maybe, is_one, more;
     if (a == b)
         return a;
-    if (a && b && a->depth == b->depth && a->name == b->name
+    is_one = a && b && a->depth == b->depth && a->by && a->by == b->by;
+    if (a && b && a->depth == b->depth && a->name == b->name && a->by == b->by
         && a->block == b->block && a->part == b->part
         && a->holder == b->holder) {
         undo *next = meet_undo(aTHX_ r, a->next, b->next);
@@ -4361,34 +4377,74 @@ meet_undo(pTHX_ rhei *r, undo *a, undo *b)
                   : both(aTHX_ r, a->was ? a->was : just(aTHX_ r, ABSENT),
                          b->was ? b->was : just(aTHX_ r, ABSENT));
         maybe = a->maybe || b->maybe;
-        if (next == a->next && was == a->was && maybe == a->maybe)
+        more = a->more || b->more;
+        if (next == a->next && was == a->was && maybe == a->maybe
+            && more == a->more)
             return a;
         u = TAKE(&r->scratch, 1, undo);
         *u = *a;
         u->next = next;
-        u->depth = (next ? next->depth : 0) + 1;
+        u->more = more;
+        u->depth = (next ? next->depth : 0) + !more;
         u->was = was;
         u->maybe = maybe;
         r->grew = TRUE;
         return u;
     }
-    if (!a || (b && b->depth > a->depth))
+    if (!a || (b && b->depth > a->depth) || (is_one && is_later(b, a)))
         from = b;
     if (from->block) {
         give_up(aTHX_ r, "a defer that only one way comes to");
         return a;
     }
+    more = is_one || from->more;
     u = TAKE(&r->scratch, 1, undo);
     *u = *from;
     u->next = from == a ? meet_undo(aTHX_ r, a->next, b)
                         : meet_undo(aTHX_ r, a, b->next);
-    u->depth = (u->next ? u->next->depth : 0) + 1;
+    u->more = more;
+    u->depth = (u->next ? u->next->depth : 0) + !more;
     u->maybe = TRUE;
-    if (from == b || !from->maybe || u->next != from->next)
+    if (from == b || !from->maybe || u->next != from->next
+        || more != from->more)
         r->grew = TRUE;
     else
         return a;
     return u;
+}
+
+/* Some holders have another number now, so the parts of each `local` are put
+ * in order again. The entries are nobody else's yet. */
+static void
+undo_in_order(pTHX_ rhei *r, undo *u)
+{
+    for (; u; u = u->next)
+        while (u->more) { /* the last of the rest comes here */
+            undo *v = u, *last = u, *before = NULL;
+            while (v->more) {
+                if (is_later(v->next, last))
+                    last = v->next;
+                v = v->next;
+            }
+            if (last != u) {
+                const undo is = *u;
+                u->holder = last->holder, u->part = last->part;
+                u->was = last->was, u->maybe = last->maybe;
+                last->holder = is.holder, last->part = is.part;
+                last->was = is.was, last->maybe = is.maybe;
+            }
+            for (v = u; v->more && !before; v = v->next)
+                if (v->next->holder == u->holder && v->next->part == u->part)
+                    before = v;
+            if (!before)
+                break;
+            v = before->next;
+            u->was = both(aTHX_ r, u->was ? u->was : just(aTHX_ r, ABSENT),
+                          v->was ? v->was : just(aTHX_ r, ABSENT));
+            u->maybe = TRUE;
+            before->more = v->more;
+            before->next = v->next;
+        }
 }
 
 static const fact *
@@ -7749,9 +7805,11 @@ local_element(pTHX_ rhei *r, state *s, const op_t *o, const item *in,
     U32 i, k;
     atom h, t, new;
     set_t texts;
+    bool more = FALSE;
     if (got.first->holder && !r->atoms[got.first->holder].many) {
         undo *u = open_undo(aTHX_ r, s);
         new = at_op(aTHX_ r, o, CELL, which);
+        u->by = o;
         u->holder = got.first->holder;
         u->part = got.first->part;
         u->was = got.first->e.cells;
@@ -7787,6 +7845,10 @@ local_element(pTHX_ rhei *r, state *s, const op_t *o, const item *in,
             t = known        ? r->sets[texts].at[k]
                 : k < was->n ? was->at[k].part
                              : THE_REST;
+            u->by = o;
+            u->more = more;
+            u->depth -= more;
+            more = TRUE;
             u->holder = h;
             u->part = t;
             u->was =
