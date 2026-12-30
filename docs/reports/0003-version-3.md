@@ -21,7 +21,7 @@ One new rule will not make one of them readable.
 | Check | Result |
 |---|---|
 | Shared cases | 472: 385 pass, 69 are not checked, 18 get a type that is right and wider than the case wants, or miss a "possible" |
-| Random programs, on the final code, one run | (this run is not finished yet) |
+| Random programs, on the final code, one run | 15,000 made, 9,794 read: no type is too narrow, and perl agrees with each of the 5,730 "certain" lines that were tried |
 | Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 167 "types OK", 13 with findings |
 | Scripts that come with perl | 1 of 29, as before |
 | Independent reviews: one for each of stages 1 to 4, two for stage 5 | 57 kinds of error found. All are fixed with a test, or listed below as a limit |
@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,861 lines in `t/`, and the random programs are 705 in `xt/random.t`.
+The tests are 3,861 lines in `t/`, and the random programs are 706 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -136,7 +136,10 @@ A cause is often in a module that the script loads, not in the script itself.
 
 - `xt/random.t` writes programs with the features of all stages, also of the new ones. It runs each one twice with perl, and compares each value at a probe with
   the type, and each "certain" line with perl's own warning.
-- (this run is not finished yet)
+- The last run is seeds 130000000 to 130014999. The programs that were read use the features of stage 1 in 5,136, stage 2 in 7,270, stage 3 in 6,205,
+  stage 4 in 6,412 and stage 5 in 6,822; 1,084 "certain" lines about arguments were tried. Two programs failed at first, and both were errors of the test:
+  a `__DIE__` handler that died put its own message in place of perl's, and a nested call printed its trace first. The correction only takes away false
+  alarms of the test. Those two groups of 40 programs were run again with it, and the last 1,000 programs ran with it. The module did not change.
 - `xt/core.t` checks each core module and each script, and counts the results and the causes. `RHEI_ALL=1` prints each finding and all causes of each script.
 - `t/examples.t` runs each example of the README and the POD.
 - A reviewer that had not written the code tried to break each stage. The two reviews of stage 5 ran about 930 programs. After the last corrections I ran
