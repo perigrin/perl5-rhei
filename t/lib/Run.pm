@@ -24,6 +24,7 @@ sub run_perl ( $code, @options ) {
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
     local $ENV{PERL_USE_UNSAFE_INC} = 0;    # prove puts a dot into @INC
+    local $ENV{PERL5LIB};                 # what is in it is in @INC here, and -I gives it that
     open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f $size; exec "\$@" </dev/null}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
     read $out, my $printed, 512 * $size;    # (perl stops at the next print)
     $printed //= '';

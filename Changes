@@ -2,6 +2,7 @@ Revision history for Devel-Rhei
 
 0.004   not released
         - Compares a string of the program as a whole, also if it has a NUL in it, or a name that is not ASCII
+        - Reads larger programs: it makes fewer copies, and does not work out again what a set becomes in a call
 
 0.003   not released
         - Says nothing about a value that comes from outside, also if the program gave it away before

@@ -40,6 +40,15 @@ take(pTHX_ chunk **pool, size_t size)
 }
 #define TAKE(pool, n, type) ((type *)take(aTHX_(pool), (n) * sizeof(type)))
 
+/* Gives back what was taken last. (take gives empty memory.) */
+static void
+untake(chunk *b, void *last)
+{
+    const size_t size = (char *)b + b->used - (char *)last;
+    Zero(last, size, char);
+    b->used -= size;
+}
+
 static void
 give_back(chunk **pool)
 {
@@ -277,6 +286,9 @@ typedef struct {
     U32 n, texts;
     const atom *at;
     bool shown;
+    /* what blur() and aged_set() gave for it, and in which turn */
+    set_t blurred, aged;
+    U32 blurred_in, aged_in;
 } members;
 
 typedef struct {
@@ -634,6 +646,9 @@ typedef struct {
     struct {
         set_t a, b, both;
     } unions[4096];
+    /* the answers of blur() hold as long as no atom comes to stand for many,
+     * and those of aged_set() for one thing that grows old */
+    U32 many_turn, aging_turn;
     /* while copying, and while following: */
     const char *file, *label;
     line_t line;
@@ -888,6 +903,15 @@ hash_of_set(const rhei *r, U32 i)
     return h;
 }
 
+/* It stands for any number of things from here on. */
+static bool
+now_many(rhei *r, atom a)
+{
+    if (!r->atoms[a].many)
+        r->many_turn++;
+    return r->atoms[a].many = TRUE;
+}
+
 /* The set of n atoms, which are in order. */
 static set_t
 set_of(pTHX_ rhei *r, const atom *at, U32 n)
@@ -919,6 +943,7 @@ set_of(pTHX_ rhei *r, const atom *at, U32 n)
     }
     r->sets[r->nsets].texts = 0;
     r->sets[r->nsets].shown = FALSE;
+    r->sets[r->nsets].blurred_in = r->sets[r->nsets].aged_in = 0;
     for (n = r->sets[r->nsets].n; n--;)
         r->sets[r->nsets].texts += r->atoms[at[n]].kind == TEXT;
     return r->set_index[i] = r->nsets++;
@@ -2285,7 +2310,7 @@ names_of(pTHX_ rhei *r, sub_t *sub, CV *cv)
         }
         if (r->vars[var].is_state) { /* it stays from call to call */
             if (CvCLONE(cv) && !PadnameOUTER(name))
-                r->atoms[r->vars[var].own].many = TRUE;
+                (void)now_many(r, r->vars[var].own);
             continue;
         }
         /* it gets them from its object */
@@ -2606,6 +2631,23 @@ with_leaf(pTHX_ rhei *r, const node *n, const leaf *l)
                            with_leaf(aTHX_ r, n->kid[0], l), n->kid[1]);
 }
 
+static bool
+same_shape(const shape *a, const shape *b)
+{
+    return a == b
+           || (a && b && a->n == b->n && a->rest == b->rest
+               && memEQ(a->at, b->at, a->n * sizeof(part_t)));
+}
+
+static bool
+same_leaf(const leaf *a, const leaf *b)
+{
+    return a == b
+           || (a->v.type == b->v.type && a->v.set == b->v.set
+               && a->classes == b->classes && a->bound == b->bound
+               && same_shape(a->shape, b->shape));
+}
+
 static const node *
 without_leaf(pTHX_ rhei *r, const node *n, atom key)
 {
@@ -2667,7 +2709,11 @@ meet_arrays(pTHX_ rhei *r, const shape *a, const shape *b)
         else
             to->rest = both(aTHX_ r, to->rest, without(aTHX_ r, all, ABSENT));
     }
-    return same && to->rest == a->rest ? a : to;
+    if (same && to->rest == a->rest) { /* it is so most of the time */
+        untake(r->scratch, to);
+        return a;
+    }
+    return to;
 }
 
 static const shape *
@@ -2701,7 +2747,11 @@ meet_hashes(pTHX_ rhei *r, const shape *a, const shape *b)
         to->at[n++] = p;
     }
     to->n = n;
-    return same && to->rest == a->rest ? a : to;
+    if (same && to->rest == a->rest) { /* it is so most of the time */
+        untake(r->scratch, to);
+        return a;
+    }
+    return to;
 }
 
 static set_t
@@ -3224,7 +3274,11 @@ put(pTHX_ rhei *r, state *s, const leaf *l)
     }
     if (r->nlate)
         l = with_late(aTHX_ r, l);
-    s->map = with_leaf(aTHX_ r, s->map, l);
+    {
+        const leaf *old = find(s->map, key);
+        if (!old || !same_leaf(old, l))
+            s->map = with_leaf(aTHX_ r, s->map, l);
+    }
     if (!r->quiet)
         note(aTHX_ r, l);
 }
@@ -3535,6 +3589,11 @@ blur(pTHX_ rhei *r, set_t s)
 {
     U32 i;
     pile to;
+    set_t was;
+    if (!s)
+        return 0;
+    if (r->sets[s].blurred_in == r->many_turn)
+        return r->sets[s].blurred;
     pile_start(&to);
     pile_on(aTHX_ &to, r->sets[s].at, r->sets[s].n);
     for (i = 0; i < r->sets[s].n; i++) {
@@ -3542,7 +3601,10 @@ blur(pTHX_ rhei *r, set_t s)
         if (old != a)
             pile_on(aTHX_ &to, &old, 1);
     }
-    return pile_done(aTHX_ r, &to);
+    was = pile_done(aTHX_ r, &to);
+    r->sets[s].blurred = was;
+    r->sets[s].blurred_in = r->many_turn;
+    return was;
 }
 
 /* the thing, and the parts that it made */
@@ -3577,16 +3639,24 @@ aged_set(pTHX_ rhei *r, const aging *g, set_t s)
     U32 i;
     pile to;
     bool some = FALSE;
+    set_t is = s;
+    if (!s)
+        return 0;
+    if (r->sets[s].aged_in == r->aging_turn)
+        return r->sets[s].aged;
     for (i = 0; i < r->sets[s].n && !some; i++)
         some = aged(aTHX_ r, g, r->sets[s].at[i]) != r->sets[s].at[i];
-    if (!some)
-        return s;
-    pile_start(&to);
-    for (i = 0; i < r->sets[s].n; i++) {
-        const atom a = aged(aTHX_ r, g, r->sets[s].at[i]);
-        pile_on(aTHX_ &to, &a, 1);
+    if (some) {
+        pile_start(&to);
+        for (i = 0; i < r->sets[s].n; i++) {
+            const atom a = aged(aTHX_ r, g, r->sets[s].at[i]);
+            pile_on(aTHX_ &to, &a, 1);
+        }
+        is = pile_done(aTHX_ r, &to);
     }
-    return pile_done(aTHX_ r, &to);
+    r->sets[s].aged = is;
+    r->sets[s].aged_in = r->aging_turn;
+    return is;
 }
 
 static const node *
@@ -3681,6 +3751,7 @@ age(pTHX_ rhei *r, state *s, atom a)
             g.own = both(aTHX_ r, g.own, just(aTHX_ r, k));
     all = both(aTHX_ r, g.own, just(aTHX_ r, a));
     map = s->map;
+    r->aging_turn++;
     s->map = age_leaves(aTHX_ r, &g, map, &moved);
     while (moved) {
         leaf *it = moved;
@@ -3689,6 +3760,7 @@ age(pTHX_ rhei *r, state *s, atom a)
         it->node.kid[0] = NULL;
         put(aTHX_ r, s, old ? meet_leaves(aTHX_ r, old, it) : it);
     }
+    r->aging_turn++; /* put() may have shown one of them to all */
     for (u = s->undo, last = &copy, copy = NULL; u; u = u->next) {
         undo *new = TAKE(&r->scratch, 1, undo);
         *new = *u;
@@ -5127,7 +5199,7 @@ alias_of(pTHX_ rhei *r, state *s, const entry *e, const op_t *o, U32 which,
         const value_t v = may_lack ? with_type(aTHX_ r, e->v, UNDEF) : e->v;
         const atom cell = at_op(aTHX_ r, o, CELL, which);
         if (many)
-            r->atoms[cell].many = TRUE;
+            (void)now_many(r, cell);
         if (which >= 1 << 8)
             r->atoms[cell].passed = !r->atoms[cell].leaked;
         r->quiet = TRUE;
@@ -6417,7 +6489,8 @@ part_of_glob(pTHX_ rhei *r, state *s, op_t *o)
         }
         if (!sigil) {
             v = with_type(aTHX_ r, v,
-                          text_is(aTHX_ what, "IO") || text_is(aTHX_ what, "FILEHANDLE")
+                          text_is(aTHX_ what, "IO")
+                                  || text_is(aTHX_ what, "FILEHANDLE")
                                   || text_is(aTHX_ what, "FORMAT")
                               ? WILD | UNDEF
                               : UNDEF);
@@ -7297,7 +7370,7 @@ local_element(pTHX_ rhei *r, state *s, const op_t *o, const item *in,
     /* from now on each that it can be may be this one, and later the old one
      * again */
     new = at_op(aTHX_ r, o, CELL, LOCAL_ANY);
-    r->atoms[new].many = r->atoms[new].taken = TRUE;
+    r->atoms[new].taken = now_many(r, new);
     make(aTHX_ r, s, new);
     put_value(aTHX_ r, s, new,
               with_type(aTHX_ r, content(aTHX_ r, s, new), UNSET));
@@ -11626,7 +11699,7 @@ run_c_sub(pTHX_ rhei *r, state *s, op_t *o, const c_sub *c, op_t *first,
         leaf *with;
         if (!to->n && !to->more)
             return want == G_LIST ? NOTHING : value(aTHX_ r, UNDEF);
-        r->atoms[pair].many = r->atoms[pair].taken = TRUE;
+        r->atoms[pair].taken = now_many(r, pair);
         make(aTHX_ r, s, pair);
         push_value(aTHX_ r, s, pair, key, TRUE);
         push_value(aTHX_ r, s, pair, with_type(aTHX_ r, v, UNDEF), TRUE);
@@ -16300,7 +16373,10 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o, bool maybe)
         r->vars[o->var].stays = TRUE;
     if (o->type == OP_ONCE) {
         const atom flag = at_op(aTHX_ r, o, CELL, 0);
-        r->atoms[flag].many = o->in_many;
+        if (r->atoms[flag].many != o->in_many) {
+            r->atoms[flag].many = o->in_many;
+            r->many_turn++;
+        }
         make(aTHX_ r, s, flag);
         put_value(aTHX_ r, s, flag,
                   of_type(sub->cv && CvPADLIST(sub->cv) && !CvCLONE(sub->cv)
@@ -17535,6 +17611,7 @@ compile(pTHX_ rhei *r, file *f)
     MY_CXT.program = NULL;
     r->compiling = NULL;
     r->compiles = -1;
+    r->many_turn = 1;
     /* nothing is left of what perl was doing */
     if (ret) {
         r->line = f->asked_line;
@@ -17724,7 +17801,7 @@ atom_of(pTHX_ rhei *r, SV *sv)
         r->atoms[a].is_stash = TRUE;
     /* a write to it dies, so it keeps what it had */
     if (SvREADONLY(sv))
-        r->atoms[a].many = TRUE;
+        (void)now_many(r, a);
     sv_setuv(*known, a);
     return a;
 }
@@ -17855,7 +17932,7 @@ shape_before(pTHX_ rhei *r, SV *sv, atom a)
 static void
 config_of(pTHX_ rhei *r, state *s, atom a)
 {
-    r->atoms[a].many = r->atoms[a].taken = TRUE;
+    r->atoms[a].taken = now_many(r, a);
     put_shape(aTHX_ r, s, a, new_shape(aTHX_ r, 0));
     put_pair(aTHX_ r, s, a, of_type(STR), of_type(STR | INT | BOOL_ | UNDEF),
              FALSE);
@@ -17916,7 +17993,7 @@ load(pTHX_ rhei *r, state *s)
                        ? of_type(ANY)
                        : value_before(aTHX_ r, sv, "a variable");
         if (r->atoms[a].kind == CELL && is_perls(aTHX_ r, sv))
-            r->atoms[a].many = TRUE;
+            (void)now_many(r, a);
         if (SvTYPE(sv) == SVt_REGEXP
             && RX_EXTFLAGS((REGEXP *)sv) & RXf_EVAL_SEEN)
             give_up(aTHX_ r, "code in a pattern");
@@ -18018,12 +18095,12 @@ look_at_vars(pTHX_ rhei *r, state *s)
                 r->atoms[SvUVX(*known)].is_stash = TRUE;
             /* a write to it dies */
             if (SvREADONLY(sv))
-                r->atoms[SvUVX(*known)].many = TRUE;
+                (void)now_many(r, SvUVX(*known));
             put_name(aTHX_ r, s, v->key, just(aTHX_ r, (atom)SvUVX(*known)));
             r->atoms[SvUVX(*known)].taken = TRUE;
             v->is_set = TRUE;
             if (v->in_loop && !v->gv)
-                r->atoms[SvUVX(*known)].many = TRUE;
+                (void)now_many(r, SvUVX(*known));
             continue;
         }
         l = new_leaf(aTHX_ r, NULL, v->own);
@@ -18041,7 +18118,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
         put_name(aTHX_ r, s, v->key, just(aTHX_ r, v->own));
         if (i == r->sig_var) {
             r->sig = v->own;
-            r->atoms[v->own].many = r->atoms[v->own].taken = TRUE;
+            r->atoms[v->own].taken = now_many(r, v->own);
             put_pair(aTHX_ r, s, v->own, of_type(STR), of_type(UNDEF), FALSE);
             put_pair(aTHX_ r, s, v->own, of_type(STR),
                      of_text(aTHX_ r, newSVpvs_flags("IGNORE", SVs_TEMP)),
@@ -18064,7 +18141,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
             continue;
         }
         if (v->perls) {
-            r->atoms[v->own].many = TRUE;
+            (void)now_many(r, v->own);
             continue;
         }
         if (i == r->args || !sv || is_config(sv))
@@ -18087,7 +18164,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
         if (v->gv == PL_argvgv && sigil == '@')
             push_value(aTHX_ r, s, v->own, of_type(STR), FALSE);
         if (v->gv == PL_envgv && sigil == '%') {
-            r->atoms[v->own].many = TRUE;
+            (void)now_many(r, v->own);
             put_pair(aTHX_ r, s, v->own, of_type(STR), of_type(STR), FALSE);
         }
     }
@@ -18292,7 +18369,7 @@ all_many(rhei *r)
             continue;
         if (it->how == BY_OP || (it->how == BY_PART && r->atoms[it->a].many)
             || (it->how == BY_VAR && r->vars[it->a].of_sub))
-            it->many = r->late_grew = TRUE;
+            r->late_grew = now_many(r, a);
     }
 }
 
@@ -18308,7 +18385,7 @@ last_of(pTHX_ rhei *r, state *s, const call_by_perl *c, atom a)
     U32 i, k;
     if (!of)
         return ABSENT;
-    r->atoms[object].many = r->atoms[object].taken = TRUE;
+    r->atoms[object].taken = now_many(r, object);
     l = new_leaf(aTHX_ r, NULL, object);
     *l = *of;
     l->node.key = object;
@@ -19820,6 +19897,7 @@ import(const char *class, ...)
     r->last_sub = &r->subs;
     r->last_file = &r->files;
     r->compiles = -1;
+    r->many_turn = 1;
     r->keep = newAV();
     r->asked = newAV();
     r->texts = newHV();
