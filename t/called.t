@@ -164,4 +164,10 @@ finds <<~'P', '', 'a DESTROY that takes a part of its own object away';
     my $m = M->new; print $m->hi;
     P
 
+gives_up <<~'P', 'a layer for files that is written in Perl.*', 'perl calls the methods of a layer';
+    our @seen; package Up { sub PUSHED { return bless [] } sub WRITE { push @main::seen, 'a'; return length $_[1] } }
+    open my $out, '>:via(Up)', '/dev/null' or die; print $out 'x'; close $out;
+    PROBE(@seen);
+    P
+
 done_testing;

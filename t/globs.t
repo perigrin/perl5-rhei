@@ -286,4 +286,11 @@ is_types <<~'P', { 4 => 'Undef' }, 'and one that is local';
     PROBE($d);
     P
 
+# A sub that is only declared, or not there at all: perl calls the AUTOLOAD of its package.
+for my $name (qw(foo bar)) { for my $how ( '&$n()', '$n->()', 'sub { goto &$n }->()' ) {
+    gives_up "package A { sub foo; our \$AUTOLOAD; sub AUTOLOAD { return \$AUTOLOAD } } no strict 'refs';\nmy \$n = 'A::$name'; say $how; PROBE(1);",
+    'a call of a sub that is not there, which AUTOLOAD may get at FILE line 3', "$how of A::$name";
+} }
+gives_up "package A { sub foo; }\nmy \$c = *A::foo{CODE}; say 1 if \$c;", 'a reference to a sub that is not of this program at FILE line 3', '*f{CODE} of a sub that is only declared';
+
 done_testing;

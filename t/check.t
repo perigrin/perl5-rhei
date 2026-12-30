@@ -150,4 +150,9 @@ is( ( run_perl( 'PROBE(1)', '-c', '-MDevel::Rhei', '-MDevel::Rhei=PROBE' ) )[1],
     like $err, qr/^certain: /, 'after the answer';
 }
 
+{
+    my ( undef, $err ) = run_perl( qq{BEGIN { binmode STDERR, ":encoding(UTF-8)" }\nmy \$x = 1; PROBE(\$x);\n}, '-c', '-MDevel::Rhei=PROBE' );
+    is $err, "PROBE(Int) at FILE line 2.\nFILE types OK\nFILE syntax OK\n", 'STDERR with an encoding: all is said';
+}
+
 done_testing;

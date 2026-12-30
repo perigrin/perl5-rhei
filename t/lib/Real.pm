@@ -6,6 +6,7 @@ use builtin qw(is_bool created_as_number);
 no warnings 'experimental::builtin';
 
 sub kind ($value) {
+    local $SIG{__WARN__} = sub { };     # (-W)
     return 'Undef' if !defined $value;
     return $value ? 'True|Int|Num|Str' : 'False|DualVar' if is_bool($value);
     if ( defined reftype $value ) {     # (a class may be named 0)

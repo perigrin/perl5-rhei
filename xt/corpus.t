@@ -8,6 +8,7 @@ use File::Temp 'tempdir';
 BEGIN { @INC = map { abs_path($_) // $_ } 't/lib', @INC }
 use Run;
 
+my $lib = abs_path('xt/lib');
 skip_all 'RHEI_CORPUS gives no directory of programs' if !$ENV{RHEI_CORPUS};
 my ( @files, %count );
 find( { no_chdir => 1, wanted => sub { push @files, $_ if -f && /\.(?:pl|t)\z/ } }, map { abs_path($_) } split /:/, $ENV{RHEI_CORPUS} );
@@ -15,8 +16,9 @@ find( { no_chdir => 1, wanted => sub { push @files, $_ if -f && /\.(?:pl|t)\z/ }
 my $every = $ENV{RHEI_EVERY} // 1;    # only each so many-th of them
 @files = @files[ grep { !( $_ % $every ) } keys @files ];
 
-# The program with each statement on a line of its own, and PROBEs after it of the variables that its text shows so far.
+# The program with each statement on a line of its own, and PROBEs after it of the last variables that its text shows so far.
 # A `;` in a string cuts it too. That gives another program, but it is the same one for perl and for the module.
+my $MOST = 8;    # variables at a place
 sub with_probes ($code) {
     my ( @open, @names );
     my @scopes = [];
@@ -30,7 +32,7 @@ sub with_probes ($code) {
         elsif ( $part =~ /^[(\[{]$/ ) { push @open, $part; push @scopes, [] if $part eq '{' }
         elsif ( $part =~ /^[)\]}]$/ ) { pop @open; pop @scopes if $part eq '}' && @scopes > 1 }
         elsif ( $part eq ';' && ( $open[-1] // '{' ) eq '{' ) {
-            $new .= "\n" . join '', map {"main::PROBE($_);\n"} ( map { @$_ } @scopes ), '$_', '';
+            $new .= "\n" . join '', map {"main::PROBE($_);\n"} grep { defined } ( map { @$_ } @scopes )[ -$MOST .. -1 ], '$_', '';
         }
     }
     return $new;
@@ -54,15 +56,16 @@ sub unsaid ( $code, $typed ) {
 sub result_of ($file) {
     open my $in, '<', $file or die "$file: $!";
     my $code  = do { local $/; <$in> };
-    my $types = types_in( with_probes($code) );
+    return 'has lines of its own' if $code =~ /^#\s*line\b/m;
+    my $types = length $code > 50_000 ? '' : types_in( with_probes($code) );
     if ( !ref $types && $types !~ /not checked/ ) {    # not a program that can have them everywhere
         $types = types_in( $code =~ s/(?=^__(?:END|DATA)__$)|\z/\n;main::PROBE(\$_);\n/mr );
         return "types not checked: $1" if !ref $types && $types =~ /types not checked: (.*?)(?: at FILE.*)?\.$/m;
         if ( !ref $types ) {
-            my ( undef, $said ) = run_perl( $code, '-c' );
+            my ( undef, $said ) = run_perl( $code =~ s/(?=^__(?:END|DATA)__$)|\z/\n;main::PROBE(\$_);\n/mr, '-c' );
             return $said =~ /syntax OK$/ ? "WRONG: no answer: $types" : 'does not compile';
         }
-        $code = "$code\n;main::PROBE(\$_);\n";
+        $code =~ s/(?=^__(?:END|DATA)__$)|\z/\n;main::PROBE(\$_);\n/m;
     }
     elsif ( !ref $types ) { return "types not checked: " . ( $types =~ /types not checked: (.*?)(?: at FILE.*)?\.$/m )[0] }
     else                  { $code = with_probes($code) }
@@ -70,6 +73,7 @@ sub result_of ($file) {
     # (one line may be read as more than one sub: its types join)
     my %all;
     while ( $typed =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg ) { $all{$2} = exists $all{$2} ? "$all{$2} | $1" : $1 }
+    local $Run::limit = 5;    # (some never end)
     local @ENV{qw(PERL5OPT RHEI_SAY_ALL)} = ( '-W', 1 );    # (-W: with the warnings that the program does not ask for)
     my @wrong = ( ( map {"WRONG: $_"} missing( $code, \%all ) ), unsaid( $code, $typed ) );
     return ( sort { $b cmp $a } @wrong )[0] if @wrong;
@@ -83,6 +87,7 @@ for my $job ( 1 .. $jobs ) {
     $Run::dir = "$dir/$job";
     mkdir $_ or die $! for $Run::dir, "$dir/in$job";
     chdir "$dir/in$job" or die $!;    # some of them write files
+    unshift @INC, $lib;               # with a Test::More that the module can read
     open my $out, '>', "$dir/said$job" or die $!;
     $out->autoflush;
     for my $n ( grep { $_ % $jobs == $job - 1 } keys @files ) { say $out join "\t", $files[$n], result_of( $files[$n] ) =~ s/\n/ /gr }

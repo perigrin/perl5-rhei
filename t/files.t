@@ -318,4 +318,10 @@ is_types <<~'P', { 3 => 'Int | Undef' }, 'a class that nothing uses, and an ADJU
     method y { PROBE($self->x); return } }
     P
 
+# (before any text of the program, so without `use v5.44`)
+for my $version ( 'v5.10', '5.10.1', '5.010' ) {
+    my ( $out, $err, $status ) = run_perl( "my \$y = require $version;", '-c', '-MDevel::Rhei' );
+    is $err, "FILE types OK\nFILE syntax OK\n", "require $version is no file";
+}
+
 done_testing;

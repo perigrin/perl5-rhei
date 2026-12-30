@@ -245,4 +245,15 @@ is_types <<~'P', { 4 => 'Undef', 6 => 'Blessed[Ref]', 7 => 'Int', 10 => 'Int' },
     PROBE($n);
     P
 
+# foo { LIST } ARGUMENTS: the object is the first that the block gives.
+is_types <<~'P', { 3 => 'Str', 4 => 'Int' }, 'an object from a block';
+    use feature 'indirect'; package Dog { sub new { return $_[1] } } package main;
+    PROBE(scalar(new { 'Dog', 'a' } 2));
+    PROBE(scalar(new { 'Dog' } 2));
+    P
+gives_up <<~'P', 'a method of what a list gives at FILE line 3', 'and from one that may give nothing';
+    use feature 'indirect'; package Dog { sub new { return $_[1] } } package main;
+    my @l = ('Dog') x @ARGV; new { @l } 'Dog', 2;
+    P
+
 done_testing;

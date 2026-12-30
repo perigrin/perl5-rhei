@@ -4611,12 +4611,21 @@ part_of_glob(pTHX_ rhei *r, state *s, op_t *o)
             if (var < 0) { v = with_type(aTHX_ r, v, WILD | UNDEF); continue; }
             if (r->vars[var].perls || var == r->sig_var || r->vars[var].gv == PL_envgv) { give_up(aTHX_ r, "%s, which gets another name", r->vars[var].name); return NOTHING; }
             to = slot_now(aTHX_ r, s, var);
+            if (sigil == '&' && has_atom(r, to, ABSENT) && GvCV(r->vars[var].gv)) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return NOTHING; }      /* sub f; */
             v = join(aTHX_ r, v, refs_to(aTHX_ r, to));
             EACH(r, to, m, b)           /* perl may not have made it yet */
                 if (sigil != '$' && (b == ABSENT || (b == r->vars[var].own && !r->vars[var].sv) || (r->atoms[b].how == BY_OP && (INT2PTR(const op_t *, r->atoms[b].a))->type == OP_RV2GV))) v = with_type(aTHX_ r, v, UNDEF);
         }
     }
     return one_value(aTHX_ r, v);
+}
+
+static bool
+some_sub(const rhei *r, const char *name)
+{
+    const sub_t *sub;
+    for (sub = r->subs; sub; sub = sub->next) if (strEQ(SvPVX(sub->name), name)) return TRUE;
+    return FALSE;
 }
 
 /* An op follows what this kid gives as a reference. Strings and numbers lead nowhere, but for the names of globs. */
@@ -4655,6 +4664,7 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v, int kin
             if (var >= 0 && r->vars[var].perls) { give_up(aTHX_ r, "%s, which gets another name", r->vars[var].name); return 0; }
             to = both(aTHX_ r, to, var < 0 ? just(aTHX_ r, WORLD) : slot_now(aTHX_ r, s, var));
         }
+        if (kind == CODE && has_atom(r, to, ABSENT) && o->type != OP_RV2CV && some_sub(r, "AUTOLOAD")) { give_up(aTHX_ r, "a call of a sub that is not there, which AUTOLOAD may get"); return 0; }
         may_die(aTHX_ r, s);
         if (!to || to == just(aTHX_ r, ABSENT)) {
             if (kind == CODE && to && o->type != OP_ENTERSUB) return to;
@@ -9071,8 +9081,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
             if (any) EACH(r, texts, n, t) add_named(aTHX_ r, s, PL_defstash, r->atoms[t].text, &w, 0);
             EACH(r, classes, k, c) EACH(r, texts, n, t) find_method(aTHX_ r, s, r->atoms[c].text, r->atoms[t].text, FALSE, FALSE, &w);
             if (w.stub) {                               /* a call of it dies, or perl calls an AUTOLOAD */
-                const sub_t *sub;
-                for (sub = r->subs; sub; sub = sub->next) if (strEQ(SvPV_nolen(sub->name), "AUTOLOAD")) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
+                if (some_sub(r, "AUTOLOAD")) { give_up(aTHX_ r, "a reference to a sub that is not of this program"); return TRUE; }
                 any = TRUE;
             }
             for (i = 0; i < w.n; i++) {
@@ -9153,7 +9162,12 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
     w.n = 0;
     w.stub = NULL;
     w.misses = FALSE;
-    v = scalar_of(aTHX_ r, s, each[of == first ? 0 : 1]);
+    n = of == first ? 0 : 1;
+    if (each[n].first != each[n].last || !each[n].last || each[n].last->kind != ONE) {      /* a block gives a list: the first is the object */
+        if (!each[n].first || each[n].first->kind != ONE) { give_up(aTHX_ r, "a method of what a list gives"); return NOTHING; }
+        each[n] = one_entry(aTHX_ r, each[n].first->e);
+    }
+    v = scalar_of(aTHX_ r, s, each[n]);
     if (names) {
         b = blessings(aTHX_ r, s, v);
         const type_t is = look(r, s, v);
@@ -11401,7 +11415,7 @@ reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
         const int want = o->type == OP_REQUIRE ? 0 : o->flags & OPf_WANT;
         r->line = o->line;
         r->file = o->file;
-        if (o->first && o->first->type == OP_CONST && r->sets[o->first->constant.set].n == 1 && (o->type == OP_REQUIRE || want))
+        if (o->first && o->first->type == OP_CONST && o->first->constant.set && r->sets[o->first->constant.set].n == 1 && (o->type == OP_REQUIRE || want))
             (void)file_of(aTHX_ r, r->atoms[r->sets[o->first->constant.set].at[0]].text, want == G_VOID ? G_SCALAR : want, o->stash ? o->stash : PL_defstash);
         else r->asks = TRUE;
     }
@@ -12050,6 +12064,7 @@ gather(pTHX_ rhei *r)
         while (done < r->ndata && !r->gave_up) reach_through(aTHX_ r, r->data[done++]);
     }
     if (!r->gave_up && read_files(aTHX_ r)) { done = 0; goto again; }
+    if (!r->gave_up && some_sub(r, "PUSHED")) give_up(aTHX_ r, "a layer for files that is written in Perl");      /* open(..., ':via(Class)') */
 }
 
 /* What stands for a thing in memory. */
@@ -13230,6 +13245,7 @@ answer(pTHX_ rhei *r)
         for (sub = r->subs; sub; sub = sub->next) if (!sub->is_module || sub->was_read) n += answer_for(aTHX_ r, sub->tree, sub->is_module);
         if (!n) PerlIO_printf(Perl_error_log, "%s types OK\n", PL_origfilename);
     }
+    PerlIO_flush(Perl_error_log);           /* it may have a layer, such as :encoding, that perl does not flush at its end */
     n = r->gave_up ? 2 : n ? 1 : 0;
     FREETMPS;
     LEAVE;
