@@ -3,6 +3,10 @@ Revision history for Devel-Rhei
 0.004   not released
         - Compares a string of the program as a whole, also if it has a NUL in it, or a name that is not ASCII
         - Reads larger programs: it makes fewer copies, and does not work out again what a set becomes in a call
+        - Reads larger programs: it frees what it needs no longer while it reads
+        - A sub that is called often gets only what it can reach. What it cannot reach keeps its type
+        - After a call that shares its reading with others: a value that was read before it, and that it writes, has both types
+        - An argument is followed into a sub for 40 calls as before, but for 12 in a large program
 
 0.003   not released
         - Says nothing about a value that comes from outside, also if the program gave it away before

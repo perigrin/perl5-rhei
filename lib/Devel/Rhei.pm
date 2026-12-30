@@ -285,7 +285,7 @@ so the program is then not checked.
 
 =item *
 
-An argument is no longer followed if the sub writes to the variable that holds it, changes the order of C<@_>, or was read for more than 40 calls.
+An argument is no longer followed if the sub writes to the variable that holds it, changes the order of C<@_>, or was read for more than 40 calls, or 12 in a large program.
 What is wrong is then said at the operator in the sub.
 
 =item *

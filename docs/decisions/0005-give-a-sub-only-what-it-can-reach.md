@@ -48,3 +48,34 @@ After each step the files of Chalk's source are counted again.
 - To find what a sub can reach takes time at each call.
 - A sub that reaches everything, by a name made at run time or through an object that holds the whole program, gains nothing from point 2. How many of
   the 64 files are like that is not known.
+
+## What came of it
+
+Measured on Chalk's source, 221 files that compile alone, with the limits as they were:
+
+| Step | Files read | Stop at a limit of time or memory |
+|---|---|---|
+| Version 3 | 142 | 57 |
+| All of point 1, and point 2 | 168 | 31 |
+
+No file that was read before is lost. In the 14 files that had findings before, one line is gone, and it was a false one.
+
+- **What a sub can reach is not the small part that was hoped for.** It was 7% to 52% of the state in six files. So the state is not only cut on the
+  way in. On the way back only what the sub, or what it calls, may have written is put into the state of the caller. That is found while the sub is
+  read.
+- **In a large program a sub shares its calls after 12 of them, where it was 40.** With 40 a sub cost more before it shared than after. In
+  a small program 40 stays: with 12, six of 25,900 small programs got a false line or were not read.
+- **Where the time went** was the search for what is still in use, and the renaming of older things in large sets. Both now skip what
+  cannot matter.
+- A program that stops at the limit of time may take longer than before to get there, as a step of work is now cheaper than what the limit counts.
+
+Wrong answers that this step found, all older than it, and all in calls that share a reading. They are corrected:
+
+- a value that was read before the call and used after it did not get what the call wrote;
+- a sub that no call had run yet lost what another sub had put in its variables.
+
+They showed when the module was built so that every call shares (`perl Makefile.PL DEFINE=-DMOST_TIMES=0`). Built like that, it now agrees with perl in all
+tests, and in all programs of the three sets of real programs.
+
+Known limit: one name stands for all objects that one place in the program makes. If a call makes such an object, what was read from an older one
+before the call may get the type of the new one too. Four files of Chalk have a false "possible" line for this. Version 3 could not read them.

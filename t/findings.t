@@ -193,7 +193,7 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
         "sub f$n { my (\$x, \$y) = \@_; \$h{\$x}{\$y} = [f$next(\$h{\$y}, \$x)] if \$x; for (\@_) { \$h{\$_} = {a => \\\$y, b => \$x}; f$other(\$_, \$y, \$h{\$_}) } return (\\%h, \@_) } "
     } 1 .. 60;
     causes "our \@a; my %h; $large\nf1(\@ARGV);\nsub g { if (\$_[0]) { die 'x';\nreset 'z' }\nfor my \$i (1 .. \$_[1]) { next if \$i;\neval \$i } }\nsub k { g(1); no strict 'refs';\n\$h{a}->(); my \$n = '1'; return eval \$n }",
-        [ 'it takes too much memory to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'too much memory, and what follows';
+        [ 'it takes too long to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'a limit, and what follows';
 
     # An op without a rule in every line, also in code that perl never comes to.
     my $places = <<~'P';
@@ -245,5 +245,37 @@ finds "our \$g; my \$z; \$g = \\\$z; sub set { \$\$g = 5; return } $often\nsub f
 finds "sub h { my \$x if \$_[0];\nprint \"a\$x\";\n\$x = 1; return }", q{possible: Use of uninitialized value $x in concatenation (.) or string at FILE line 3.}, 'a my that may not run';
 finds "sub h { \$_[0] and my \$x = 1;\nprint \"a\$x\";\n\$x = 5; return }", q{possible: Use of uninitialized value $x in concatenation (.) or string at FILE line 3.}, 'and one with a value';
 finds 'sub mk { my $h = {}; bless $h, "P"; return $h } sub P::noop { return } ' . 'mk()->noop; ' x 41 . 'my $o = mk(); my $p = mk(); $o->noop;', '', 'two objects of a constructor that is called often';
+
+# ---- a call that shares a state gets what it can reach, and the rest stays as it is
+
+is_types <<~'P' . 'one(); set(); ' x 41, { map( { $_ => 'Int' } 3, 6, 7 ), map { $_ => 'Str' } 4, 5 }, 'what a sub that is called often cannot reach';
+    our $g; sub set { $$g = 's' if $g; return } sub one { return }
+    sub f { my @a = (1); one(); PROBE($a[0]);
+     $a[0] = 'x'; one(); PROBE($a[0]);
+     my @b = (1); $g = \$b[0]; set(); PROBE($b[0]);
+     $b[0] = 5; one(); PROBE($b[0]);
+     my @c = (1); push @c, 'x'; one(); my $d = [\@c]; set(); PROBE($c[0]); return }
+    f();
+    P
+
+is_types 'sub h { f() if $_[0]; return }' . 'h(0); ' x 41 . <<~'P', { 3 => 'ArrayRef | Str | Undef' }, 'what another sub wrote before the first call of a sub that it is in';
+    our $z; sub f { my $y; sub g { $y = 's'; return } sub r { return $y } $y = []; $z = r(); return }
+    g(); h(1); PROBE($z);
+    P
+is_types 'our %h = (a => 1); sub n { $_ = undef for values %h; return "z" }' . 'n(); ' x 41 . <<~'P', { 3 => 'Int | Undef' }, 'what is read before the place that it goes to, and written in a call that shares';
+    %h = (a => 1, b => 1); my $k = @ARGV ? 'a' : 'b'; my %g;
+    if (defined $h{$k}) { $g{n()} = $h{$k}; PROBE($g{z}) }
+    P
+is_types 'our ($x, $n); sub same { $x = $ARGV[0] ? undef : 1; return 1 } sub other { $n++; return 5 }' . 'same(); other(); ' x 41 . <<~'P', { 2 => 'Int | Undef', 3 => 'Int' }, 'a test holds after a call that does not write it, and not after one that does';
+    if (defined $x) { same(); PROBE($x) }
+    if (defined $x && other() > $x) { PROBE($x) }
+    P
+
+finds <<~'P', 'possible: Use of uninitialized value in join or string at FILE line 4.', 'what is read before a sub calls itself, and only the sub that writes it says so';
+    my ($x, $y) = @ARGV ? (1, 1) : ();
+    sub f ($n) { return 'a' if !$n; my $s = join '|', ($x // ()), f($n - 1); return $s }
+    sub g ($n) { return 'a' if !$n; my $s = join '|', ($y // ()), g($n - 1); $y = undef; return $s }
+    f(3); g(3);
+    P
 
 done_testing;
