@@ -10795,6 +10795,7 @@ try_rule(pTHX_ rhei *r, state *s, op_t *o)
         s->dead = TRUE;
         return NOTHING;
     }
+    if (o->type == OP_ENTERITER || o->type == OP_ITER || o->type == OP_FLOP || o->type == OP_RANGE) return unread(aTHX_ r, s, o);     /* a part of what is a cause */
     if (!o->is_unread) {
         const items is = rule(aTHX_ r, s, o);
         if (!keep_cause(aTHX_ r)) return is;

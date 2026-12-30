@@ -177,6 +177,9 @@ causes "/a(?{ 1 })/;\nreset 'z';", [ 'code in a pattern at FILE line 2', 'no rul
 causes "sub f :lvalue { my \$x }\nsub g { reset 'z' }\neval '1';", [ 'no rule for entereval at FILE line 4', 'no rule for reset at FILE line 3' ], 'a sub that cannot be read at all, and what follows';
 causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is made at run time at FILE line 4'], 'a call has one cause';
 
+causes "no strict 'refs';\nfor (\@{\"a\$ARGV[0]\"}) { reset 'z' }", [ 'a name that is made at run time at FILE line 3', 'no rule for reset at FILE line 3' ], 'the list of a loop, and its body';
+causes "if (\$ARGV[0] .. \$ARGV[1]) { }", ['no rule for flip at FILE line 2'], 'a flip-flop is one cause';
+
 # Past a limit each sub is read by itself.
 causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint \@a;",
     [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 3' ], 'too much data, and what follows';
