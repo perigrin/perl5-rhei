@@ -352,6 +352,19 @@ is_types <<~'P', { 5 => 'Str', 6 => 'ArrayRef', 9 => 'Str' }, 'closures that are
     $sc = "q";
     PROBE(inc());
     P
+is_types <<~'P', { 4 => 'Int', 6 => 'Int, Str', 7 => 'Int' }, 'a `my sub` of the program itself that holds a variable';
+    my $x = 1;
+    my sub in { return $x }
+    PROBE(in());
+    sub f ($n) { my sub in { return $n } return in() }
+    PROBE(f(1), f('a'));
+    my @l; { my sub add { push @l, 1 } add(); } PROBE($l[0]);
+    P
+gives_up <<~'P', '&in, which holds variables of a closure at FILE line \d', 'a state sub that holds a variable of a closure';
+    sub mk { my $v = shift; return sub { state sub in { return $v } return in() } }
+    my $a = mk(1); my $b = mk([]);
+    PROBE($b->());
+    P
 file 'own.pl', "package Own; our \$x = 1; 1;\n";
 is_types "use utf8; no warnings;\npackage Caf\xc3\xa9 { require 'own.pl' }\nPROBE(\$Own::x);", { 4 => 'Int' }, 'a file for a package whose name is in Latin-1';
 file 'same.pl', "no warnings; sub same () { 'from file' } package Xx; 1;\n";
@@ -359,6 +372,32 @@ gives_up <<~'P', 'same.pl, which uses the package that reads it at FILE line \d'
     package A1 { sub same { [] } sub r { require "same.pl" } }
     package A2 { sub same { [] } sub r { require "same.pl" } }
     @ARGV ? A1::r() : A2::r(); PROBE(A1::same(), A2::same());
+    P
+file 'A/Imp.pm', <<~'F';
+    package A::Imp; no strict 'refs';
+    sub import {
+        my $p = caller;
+        if ($_[1] eq 'isa') { @{"${p}::ISA"} = 'Other' } elsif ($_[1] eq 'glob') { *{"${p}::x"} = \my $y }
+        elsif ($_[1] eq 'value') { ${"${p}::x"} = 'new' } else { ${"${p}::x"}[0] = 'new' }
+    }
+    1;
+    F
+for my $how (qw(isa glob value element)) {
+    file "imp_$how.pl", "use A::Imp '$how'; package Xx; 1;\n";
+    gives_up <<~"P", "imp_$how.pl, which uses the package that reads it at FILE line \\d", "a file whose import changes its caller: $how";
+        package Bse { sub new { return 1 } } package Other { sub new { return [] } }
+        package A1 { BEGIN { our \@ISA = 'Bse'; our \$x; our \@x = 1 } sub r { require "imp_$how.pl" } }
+        package A2 { BEGIN { our \@ISA = 'Bse'; our \$x; our \@x = 1 } sub r { require "imp_$how.pl" } }
+        \@ARGV ? A1::r() : A2::r(); PROBE(A1->new, \$A1::x, \$A1::x[0], \$A2::x, \$A2::x[0]);
+        P
+}
+file 'gone.pl', "BEGIN { delete \$main::{'A1::'} } 1;\n";
+gives_up 'package A1 { sub r { require "gone.pl" } } A1::r();', 'gone.pl, which removes the package that reads it at FILE line 2', 'a file that removes the package that reads it';
+file 'inherits.pl', "package Xx; our \$x; BEGIN { \$x = A2->new } 1;\n";
+gives_up <<~'P', 'inherits.pl, .* at FILE line \d', 'a file that calls a method that the program gave to a class';
+    package Bse { sub new { return 1 } }
+    package A2 { our @ISA; @ISA = 'Bse'; require 'inherits.pl' }
+    PROBE($Xx::x);
     P
 file 'isa.pl', "use parent -norequire, 'Bse'; package Xx; 1;\n";
 gives_up <<~'P', 'isa.pl, which uses the package that reads it at FILE line \d', 'and one that gives it a parent';

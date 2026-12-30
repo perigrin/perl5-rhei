@@ -94,7 +94,7 @@ sub gives_up ( $code, $why, $name ) {
 # The findings in a program, without the names of the types.
 sub finds ( $code, $want, $name ) {
     my ( undef, $err ) = run_perl( "use v5.44;\n$code", '-c', '-MDevel::Rhei' );
-    Test2::V0::is( [ $err =~ /^((?:certain|possible): .*)$/mg ], [ split /\n/, $want ], $name );
+    Test2::V0::is( [ $err =~ /^((?:certain|possible): .*|FILE types not checked: .*)$/mg ], [ split /\n/, $want ], $name );
 }
 
 1;

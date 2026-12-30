@@ -929,7 +929,12 @@ skip_digits(const char *c, const char *end, bool is_ascii)
     else if (end - c > 2 && *c == '{' && isDIGIT_A(c[1]) && c[1] != '0') {
         const char *to = c + 1;
         while (to < end && isDIGIT_A(*to)) to++;
-        if (to < end && *to == ',') for (to++; to < end && isDIGIT_A(*to); to++) NOOP;
+        while (to < end && isBLANK_A(*to)) to++;
+        if (to < end && *to == ',') {
+            for (to++; to < end && isBLANK_A(*to); to++) NOOP;
+            while (to < end && isDIGIT_A(*to)) to++;
+            while (to < end && isBLANK_A(*to)) to++;
+        }
         if (to < end && *to == '}') c = to + 1;     /* (else the { is a text) */
     }
     return c;
@@ -7356,6 +7361,16 @@ state_sub(pTHX_ const var_t *v)
 /* The sub that a `my sub` leads to. */
 static atom atom_of(pTHX_ rhei *r, SV *sv);
 
+static const sub_t *
+own_sub(pTHX_ rhei *r, const var_t *v, CV **cv)
+{
+    CV *its = v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad);
+    const sub_t *sub = find_sub(r, its);
+    if (!sub) give_up(aTHX_ r, "%s, which cannot be found", v->name);
+    if (cv) *cv = its;
+    return sub;
+}
+
 static value_t
 my_sub(pTHX_ rhei *r, const state *s, int var)
 {
@@ -7365,10 +7380,12 @@ my_sub(pTHX_ rhei *r, const state *s, int var)
     CV *cv;
     atom a;
     if (f.set) return f;
-    cv = v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad);
-    sub = find_sub(r, cv);
-    if (!sub) { give_up(aTHX_ r, "%s, which cannot be found", v->name); return NOTHING_YET; }
-    if (!v->is_state && sub->nsees) { give_up(aTHX_ r, "%s, which holds variables that were there before the program ran", v->name); return NOTHING_YET; }
+    sub = own_sub(aTHX_ r, v, &cv);
+    if (!sub) return NOTHING_YET;
+    if (sub->nsees && (!v->is_state || CvCLONE(v->outer) || CvCLONED(v->outer))) {
+        give_up(aTHX_ r, v->is_state ? "%s, which holds variables of a closure" : "%s, which holds variables that were there before the program ran", v->name);
+        return NOTHING_YET;
+    }
     a = atom_of(aTHX_ r, (SV *)cv);             /* (a closure has variables of its own) */
     return ref_to(aTHX_ r, a == ABSENT ? code_of(aTHX_ r, sub) : a);
 }
@@ -10388,12 +10405,9 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
         return NOTHING;
     case OP_CLONECV: {
         const atom name = r->vars[o->var].key;
-        const set_t was = name_now(s, name);
-        put_name(aTHX_ r, s, name, 0);
-        v = my_sub(aTHX_ r, s, o->var);
-        if (r->gave_up) return NOTHING;
-        put_name(aTHX_ r, s, name, was);
-        v = made_here(aTHX_ r, s, at_op(aTHX_ r, o, CODE, r->atoms[r->sets[v.set].at[0]].b), FALSE);
+        const sub_t *sub = own_sub(aTHX_ r, &r->vars[o->var], NULL);
+        if (!sub) return NOTHING;
+        v = made_here(aTHX_ r, s, at_op(aTHX_ r, o, CODE, sub->index), FALSE);
         put_name(aTHX_ r, s, name, both(aTHX_ r, name_now(s, name), v.set));    /* (a sub that is still about has the older one) */
         return NOTHING;
     }
@@ -10981,6 +10995,7 @@ run_file(pTHX_ rhei *r, state *s, op_t *o, file *f, int want)
     if (f->how == IS_USED) return anything(aTHX_ r);
     if (f->how != IS_LOST && !f->sub) { give_up(aTHX_ r, "a file that is read when the program runs"); return NOTHING; }       /* (another cause was in its way) */
     if (f->how == IS_LOST) {
+        if (!is_as_compiled(aTHX_ r, s, f)) return NOTHING;
         write_cells(aTHX_ r, s, just(aTHX_ r, WORLD), of_type(STR));
         may_die(aTHX_ r, s);
         s->dead = TRUE;
@@ -11862,6 +11877,18 @@ note_op(pTHX_ rhei *r, const OP *o)
     case OP_RV2CV:
         touch_sv(aTHX_ r, *PL_stack_sp, "&");
         break;
+    case OP_METHOD: case OP_METHOD_NAMED: case OP_METHOD_SUPER: case OP_METHOD_REDIR: case OP_METHOD_REDIR_SUPER: {
+        SV *in = PL_stack_base[TOPMARK + 1];
+        HV *stash = SvROK(in) ? (SvOBJECT(SvRV(in)) ? SvSTASH(SvRV(in)) : NULL) : SvPOK(in) ? gv_stashsv(in, 0) : NULL;
+        const AV *classes = stash && HvHasNAME(stash) ? mro_get_linear_isa(stash) : NULL;
+        SSize_t i;
+        for (i = 0; classes && i <= AvFILLp(classes); i++) {
+            HV *of = gv_stashsv(AvARRAY(classes)[i], 0);
+            GV **at = of ? (GV **)hv_fetchs(of, "ISA", 0) : NULL;
+            if (at) touch(aTHX_ r, *at, "@");
+        }
+        break;
+    }
     case OP_REQUIRE:
         if (SvPOK(*PL_stack_sp) && !SvVOK(*PL_stack_sp) && !SvNIOK(*PL_stack_sp) && hv_exists_ent(GvHVn(PL_incgv), *PL_stack_sp, 0)) {
             const file *f;
@@ -11956,7 +11983,30 @@ run_and_note(pTHX)
     return 0;
 }
 
-/* A number for the names that a package has and what they lead to, without the packages in it. */
+/* A number for what a scalar has, without what it leads to. */
+static UV
+scalar_now(pTHX_ const SV *sv)
+{
+    UV n = PTR2UV(sv);
+    if (!sv || SvTYPE(sv) >= SVt_PVAV) return n;
+    if (SvROK(sv)) return n + 3 * PTR2UV(SvRV(sv));
+    if (SvPOK(sv)) {
+        U32 hash;
+        PERL_HASH(hash, SvPVX_const(sv), SvCUR(sv));
+        return n + 5 * (UV)hash + 7;
+    }
+    if (SvIOK(sv)) return n + 11 * SvUVX(sv) + 13;
+    if (SvNOK(sv)) {
+        U32 hash;
+        const NV nv = SvNVX(sv);
+        PERL_HASH(hash, (const char *)&nv, sizeof(double));
+        return n + 17 * (UV)hash + 19;
+    }
+    return n + (SvOK(sv) ? 1 : 0);
+}
+
+/* A number for the names that a package has and what they lead to, without the packages in it.
+ * shortcut: it does not see a change inside what an element refers to, or in a package inside this one. Note the writes themselves once a real file needs it */
 static UV
 names_now(pTHX_ HV *stash)
 {
@@ -11968,15 +12018,24 @@ names_now(pTHX_ HV *stash)
         const char *key = HePV(e, len);
         const SV *sv = HeVAL(e);
         UV one = 1;
+        SSize_t i;
         if (!isIDFIRST(*key) || strnEQ(key, "_<", 2) || strEQ(key, "BEGIN") || (len > 1 && strEQ(key + len - 2, "::"))) continue;
-        if (isGV_with_GP(sv) && !(stash == PL_defstash && strEQ(key, "INC"))) {
+        if (stash == PL_defstash && (strEQ(key, "INC") || strEQ(key, "_") || strEQ(key, "ENV"))) continue;      /* (perl's own) */
+        if (isGV_with_GP(sv)) {
             const GV *gv = (const GV *)sv;
             const CV *cv = GvCVGEN(gv) ? NULL : GvCV(gv);
             const AV *av = GvAV(gv);
-            const HV *hv = GvHV(gv);
+            HV *hv = GvHV(gv);
+            if (GvSV(gv)) one += 19 * scalar_now(aTHX_ GvSV(gv));
             if (cv) one += PTR2UV(cv) + 3 * (CvISXSUB(cv) ? PTR2UV(CvXSUBANY(cv).any_ptr) : PTR2UV(CvROOT(cv)));     /* a sub that is made again keeps its place */
             if (av) one += 5 * PTR2UV(av) + 7 * (UV)(AvFILLp(av) + 1);
-            if (hv) one += 11 * PTR2UV(hv) + 13 * (UV)HvUSEDKEYS((HV *)hv);
+            if (av && !is_tied((SV *)av)) for (i = 0; i <= AvFILLp(av); i++) one += (2 * (UV)i + 3) * scalar_now(aTHX_ AvARRAY(av)[i]);
+            if (hv) one += 11 * PTR2UV(hv) + 13 * (UV)HvUSEDKEYS(hv);
+            if (hv && !is_tied((SV *)hv) && HvTOTALKEYS(hv)) {
+                STRLEN at;
+                const HE *he;
+                for (at = 0; at <= HvMAX(hv); at++) for (he = HvARRAY(hv)[at]; he; he = HeNEXT(he)) one += (2 * (UV)HeHASH(he) + 1) * scalar_now(aTHX_ HeVAL(he));
+            }
             one += 17 * PTR2UV(GvIOp(gv));
         }
         else if (SvROK(sv)) one += PTR2UV(SvRV(sv));
@@ -12004,6 +12063,7 @@ compile(pTHX_ rhei *r, file *f)
         if (!is_utf8_invariant_string((const U8 *)SvPVX(f->name), SvCUR(f->name))) { give_up(aTHX_ r, "%s, which is read in a package whose name is not ASCII", SvPV_nolen(f->name)); return; }
         sv_utf8_upgrade(code);
     }
+    av_push(r->keep, SvREFCNT_inc_simple_NN((SV *)f->package));
     r->compiled = NULL;
     names = names_now(aTHX_ f->package);
     JMPENV_PUSH(ret);
@@ -12049,6 +12109,7 @@ compile(pTHX_ rhei *r, file *f)
         my_exit(2);
     }
     SvREFCNT_dec(code);
+    if (!r->gave_up && !HvENAME_HEK(f->package)) give_up(aTHX_ r, "%s, which removes the package that reads it", SvPV_nolen(f->name));
     if (r->gave_up || f->how == IS_LOST) return;
     if (names_now(aTHX_ f->package) != names) f->in_package = TRUE;
     f->sub = r->compiled;
