@@ -430,4 +430,13 @@ finds 'for my $e (!!1) { ($e) = (undef); my $n = "$e" }', 'possible: Use of unin
 finds 'my $z; sub f { } f(substr($z, 0, 1)); for (substr($z, 0, 1)) { my $q = 1 }', '', 'a substr that waits until it is read';
 finds 'my $u; my %h; my $n = exists $h{$u};', 'certain: Use of uninitialized value $u in exists at FILE line 2.', 'exists with undef';
 
+# perl makes one operator of index and a comparison with -1.
+is_types <<~'P', { 3 => 'False | True', 4 => 'False | True', 5 => 'False | True', 6 => 'Int' }, 'index and rindex, compared';
+    my $s = 'abc';
+    PROBE(scalar(index($s, 'a') == -1));
+    PROBE(scalar(index($s, 'a') != -1));
+    PROBE(scalar(rindex($s, 'a') >= 0));
+    PROBE(index($s, 'a'));
+    P
+
 done_testing;

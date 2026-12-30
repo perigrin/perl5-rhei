@@ -9817,7 +9817,7 @@ simply(pTHX_ rhei *r, state *s, op_t *o, const simple *rule)
     op_t *k = o->first;
     items *is;
     const char *what = rule->takes;
-    type_t gives = rule->gives;
+    type_t gives = (o->type == OP_INDEX || o->type == OP_RINDEX) && o->private & OPpTRUEBOOL ? BOOL_ : rule->gives;      /* with a comparison in it */
     const items *first;
     const bool is_assign = o->flags & OPf_STACKED && k && k->flags & OPf_MOD;       /* |= and so on */
     const bool by_kind = o->type == OP_BIT_AND || o->type == OP_BIT_OR || o->type == OP_BIT_XOR || o->type == OP_COMPLEMENT;       /* of strings, if all are */
@@ -9964,6 +9964,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     value_t was, new = of_type(STR);
     pin pinned, pinned2;
     U32 i;
+    atom a;
     *won = *lost = NOTHING;
     for (k = string->sibling; k; k = k->sibling) {
         if (k->type == OP_SUBSTCONT) code = k;
@@ -9975,6 +9976,8 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
     HOLD(r, pinned2, &to, 1);
     ids = s->dead || r->gave_up ? 0 : patterns_of(aTHX_ r, s, o);
     was = s->dead || r->gave_up ? NOTHING_YET : taken(aTHX_ r, s, string, o, is, NOT_A_STRING, MAYBE_STRING);
+    if (o->type == OP_SUBST && !o->pat->keeps && is.last && is.last->kind == ONE)       /* perl dies first if it may not write there */
+        EACH(r, is.last->e.cells, i, a) if (a != ABSENT && r->atoms[a].fixed) string->has |= DUAL;
     *no = copy_state(aTHX_ r, s);
     if (s->dead || r->gave_up) { LET_GO(r, pinned2); LET_GO(r, pinned); return; }
     o->matched = both(aTHX_ r, o->matched, ids);
@@ -9984,7 +9987,6 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won, items *los
         value_t filled = limit(aTHX_ r, was, is_number ? (NUMBER & ~FALSE_) | STR | DUAL : ~(type_t)(UNDEFS | FALSE_));
         if (is_number && filled.type & STR) filled.type |= CLEAN;
         bool of_match = FALSE;              /* $1 =~ ... writes $1 */
-        atom a;
         EACH(r, is.last->e.cells, i, a) if (r->atoms[a].how == BY_MATCH) of_match = TRUE;
         if (!filled.type) s->dead = TRUE;
         else if (!of_match && filled.type != was.type) {
@@ -12039,6 +12041,7 @@ gather(pTHX_ rhei *r)
         reach_from(aTHX_ r, sub->tree, !sub->is_main && !sub->is_once);
         r->here = NULL;
         reach_destroy(aTHX_ r, sub->stash);
+        if (sub->is_method && HvSTASH_IS_CLASS(sub->stash)) reach_class(aTHX_ r, sub->stash);       /* (see read_loose) */
         for (i = 0; i < sub->nslots; i++) r->vars[sub->slots[2 * i + 1]].reached = TRUE;
         while (done < r->ndata && !r->gave_up) reach_through(aTHX_ r, r->data[done++]);
     }

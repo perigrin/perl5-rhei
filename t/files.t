@@ -311,4 +311,11 @@ is_types <<~'P', { 4 => 'ArrayRef | Int' }, 'can, before a file has the sub';
     PROBE($z);
     P
 
+# Nothing makes an object of the class here, so the module does, with what the class has from another file.
+file 'A/Block.pm', "use v5.44; use experimental 'class'; class A::Block { field \$x; ADJUST { \$x = 1 } method x { return \$x } }\n1;\n";
+is_types <<~'P', { 3 => 'Int | Undef' }, 'a class that nothing uses, and an ADJUST block of its parent';
+    use experimental 'class'; use A::Block; class Kid :isa(A::Block) {
+    method y { PROBE($self->x); return } }
+    P
+
 done_testing;

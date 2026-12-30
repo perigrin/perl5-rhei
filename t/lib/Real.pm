@@ -21,6 +21,9 @@ sub kind ($value) {
     return int($value) == $value ? 'Int|Num|Str' : 'Num|Str';
 }
 
+# For xt/corpus.t: say each error, one that an eval catches too.
+$SIG{__DIE__} = sub { print STDERR @_ } if $ENV{RHEI_SAY_ALL};
+
 no strict 'refs';
 *{'main::PROBE'} = sub { say STDERR 'real ', (caller)[2], ': ', join ', ', map { kind($_) } @_; return };
 *{"${_}::PROBE"} = \&main::PROBE for qw(C1 C2 C3 Pt Kid);    # the classes of xt/random.t

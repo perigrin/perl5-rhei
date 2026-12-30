@@ -238,4 +238,13 @@ is_types <<~'P', { 3 => 'Str', 5 => 'Str', 7 => 'Str', 9 => 'Int' }, 'what the r
     my $y = $x =~ s/5/PROBE($x); 'b'/er;
     P
 
+# A constant in a foreach may not be written, so perl dies before it says that it is undef.
+finds <<~'P', <<~'F', 's/// on what may be a constant';
+    for my $x (undef) { eval { $x =~ s/1/X/ } }
+    my $u; for my $x ($u) { $x =~ s/1/X/ }
+    P
+    possible: Use of uninitialized value $x in substitution (s///) at FILE line 2.
+    certain: Use of uninitialized value $x in substitution (s///) at FILE line 3.
+    F
+
 done_testing;
