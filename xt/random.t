@@ -653,8 +653,9 @@ sub unsaid ($code) {
             pop @turns if @turns && $turns[-1] !~ /\n.*\n/;                    # perl itself was stopped there
             splice @turns, 1 if $what =~ /^Argument/;
             for (@turns) {
+                next if !$how && $what !~ /^Reference/ && $code =~ /__DIE__/ && /^ran.* $tag $/m;    # it died there, and a handler may have died of something else
                 my $kind = ( split /, /, /^real \d+: (.*)/ ? $1 : '' )[ $n - 1 ] // 'Undef';
-                next if $what =~ /^Reference/ ? $kind =~ /Ref/ && ( !/^ran(.*)$/m || " $1 " =~ / $tag / ) : $how ? /^$how\b.* in \Q$op\E at FILE line $line\b/m : ( !/^ran/m || /^\Q$what\E(?: while "strict refs" in use)? at FILE line $line\b/m || ( $what =~ /^(Can't use )a (string )(.*)/ && /^$1$2\(.*\) \Q$3\E .*at FILE line $line\b/m ) );
+                next if $what =~ /^Reference/ ? $kind =~ /Ref/ && ( !/^ran/m || /^ran.* $tag /m ) : $how ? /^$how\b.* in \Q$op\E at FILE line $line\b/m : ( !/^ran/m || /^\Q$what\E(?: while "strict refs" in use)? at FILE line $line\b/m || ( $what =~ /^(Can't use )a (string )(.*)/ && /^$1$2\(.*\) \Q$3\E .*at FILE line $line\b/m ) );
                 push @unsaid, "line $call: certain for argument $n, but perl does not say: $what (line $line)";
             }
         }
