@@ -143,8 +143,8 @@ What is used as a reference: undef, or a string under C<strict refs>.
 
 =item *
 
-Calls: too few or too many arguments for a signature, named parameters that are missing or not known, a method that no
-class of the object has, a method of undef.
+Calls: too few or too many arguments for a signature, named parameters that are missing or not known, a sub that is
+nowhere, a method that no class of the object has, a method of undef.
 
 =item *
 
