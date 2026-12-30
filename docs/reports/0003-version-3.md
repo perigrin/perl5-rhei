@@ -24,7 +24,7 @@ One new rule will not make one of them readable.
 | Random programs, one run before the last changes. **It proves nothing yet**: see "How it is tested" | 15,000 made, 9,794 read: no type is too narrow, and perl agrees with each of the 5,730 "certain" lines that were tried |
 | Core modules | version 2: 113 "types OK", 37 with findings. Version 3: 167 "types OK", 13 with findings |
 | Scripts that come with perl | 1 of 29, as before |
-| Independent reviews: one for each of stages 1 to 4, two for stage 5 | 57 kinds of error found. All are fixed with a test, or listed below as a limit |
+| Independent reviews: one for each of stages 1 to 4, two for stage 5, one of the changes after them | 65 kinds of error found. All are fixed with a test, or listed below as a limit |
 | Run without `-c`, with and without the module | 150 random programs: 145 do the same. 5 do not do the same in two runs of perl alone, or change in the same way with another module loaded. None differs because of this module |
 | Tests of version 2 | pass, except those listed at the end, which had to change |
 | `make test`, `make distcheck`, `make disttest` on perl 5.44.0 with threads | pass |
@@ -42,7 +42,7 @@ One new rule will not make one of them readable.
 | 2. Code that perl calls | 8 | 0 | 5 | 148 + 8 = 156 | 0 + 1 | 11,006 |
 | 3. Files read at run time | 0 | 1 wider | 7 | 156 + 11 = 167 | 0 + 1 | 11,672 |
 | 4. Globs and names | 8 | 1 wider, 1 not checked | 14 | 170 + 12 = 182 | 0 + 1 | 12,691 |
-| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182; 167 + 13 = 180 after the check with other people's programs | 0 + 1 | 13,591 |
+| 5. Arguments | 1 | 0 | 18, then 10 | 168 + 14 = 182; 167 + 13 = 180 after the check with other people's programs | 0 + 1 | 13,626 |
 
 The new one of stage 5 is from the revised cases: a call that may run the same match again. It is a rule for `$1`, not for arguments.
 The shared cases have none that is about where a finding is said, so stage 5 rests on its own tests, the random programs and the two reviews.
@@ -57,7 +57,7 @@ The shared cases have none that is about where a finding is said, so stage 5 res
 - **Two rules of the revised paper came last.** `0 + $x`, `1 * $x` and `"" . $x` ask for a conversion, so they are no finding any more, although perl warns.
   And a pattern that only a number matches, such as `/^\d+$/a`, proves that a text is a number.
 
-The tests are 3,910 lines in `t/`, and the random programs are 706 in `xt/random.t`.
+The tests are 3,945 lines in `t/`, and the random programs are 706 in `xt/random.t`.
 
 ### Why a case is not checked
 
@@ -100,6 +100,7 @@ From `xt/core.t`, which runs `perl -c -MDevel::Rhei=-causes` on each script. Cau
 comes to one, it reads each sub once more, by itself, and says each cause in it. `t/findings.t` holds it to this with a program that is too large and has an op
 without a rule in 26 lines, some in code that perl never comes to: each line is found. What such a reading cannot know:
 
+- It misses a cause that only the call of a sub shows, such as the list that an lvalue sub gives in an assignment, and what stands after a `die` or `exit` in one expression.
 - It does not follow calls and takes what comes from outside a sub for any value. So a few causes may not be there in a full reading, such as "names made at run time".
 - Code that the script gets only when it runs is not there: string `eval`, and files whose name is not known. These are causes themselves.
 
@@ -150,6 +151,19 @@ A cause is often in a module that the script loads, not in the script itself.
 - `t/examples.t` runs each example of the README and the POD.
 - A reviewer that had not written the code tried to break each stage. The two reviews of stage 5 ran about 930 programs. After the last corrections I ran
   the 601 programs of the second one again: no answer is wrong, and what is left are warnings that version 2 does not find either.
+
+### The review of the last changes
+
+A last review of what changed after stage 5 tried about 355 programs. It found eight kinds of error, six of them with a wrong type or a missed cause. None
+had been found by the random run or by the programs of Chalk and pvm:
+
+- a `my sub` of a module that holds a variable: the variable was undef, with a false "certain". It now stops the analysis;
+- closures from `builtin::export_lexically`: their variables were undef or not the shared ones;
+- a file read in a package with a Latin-1 name was taken for one that is not there;
+- a file that replaces a sub, or adds to `@ISA`, in each package that reads it;
+- `{1a}` in a pattern was taken for a count;
+- behind a limit, `-causes` missed the right side of `&&=`, `||=`, `//=` and of a `state` variable, and gave two causes that are not there
+  for a value that is not known. Causes that only a call shows are still missed, as said above.
 
 ### The random run proves nothing yet
 

@@ -926,7 +926,12 @@ skip_digits(const char *c, const char *end, bool is_ascii)
     else if (end - c > 5 && strnEQ(c, "[0-9]", 5)) c += 5;
     else return NULL;
     if (c < end && *c == '+') c++;
-    else if (end - c > 2 && *c == '{' && isDIGIT_A(c[1]) && c[1] != '0') while (c < end && *c++ != '}') NOOP;
+    else if (end - c > 2 && *c == '{' && isDIGIT_A(c[1]) && c[1] != '0') {
+        const char *to = c + 1;
+        while (to < end && isDIGIT_A(*to)) to++;
+        if (to < end && *to == ',') for (to++; to < end && isDIGIT_A(*to); to++) NOOP;
+        if (to < end && *to == '}') c = to + 1;     /* (else the { is a text) */
+    }
     return c;
 }
 
@@ -4405,7 +4410,10 @@ held_globs(pTHX_ rhei *r, const state *s, value_t v)
     value_t held = NOTHING_YET;
     U32 i;
     atom a;
-    EACH(r, v.set, i, a) if (r->atoms[a].kind == CELL && !is_qr(r, a)) held = join(aTHX_ r, held, limit(aTHX_ r, content(aTHX_ r, s, a), GLOB));
+    EACH(r, v.set, i, a) if (r->atoms[a].kind == CELL && !is_qr(r, a)) {
+        const value_t has = content(aTHX_ r, s, a);
+        if (!r->apart || (has.type & ANY) != ANY) held = join(aTHX_ r, held, limit(aTHX_ r, has, GLOB));
+    }
     return held;
 }
 
@@ -4427,7 +4435,7 @@ globs_at(pTHX_ rhei *r, state *s, op_t *o)
     is = op(aTHX_ r, s, k);
     if (s->dead || r->gave_up) return 0;
     v = scalar_of(aTHX_ r, s, is);
-    if (v.type & UNDEFS && (!strict || makes_ref(k) || o->flags & OPf_MOD)) { give_up(aTHX_ r, "undef as a glob"); return 0; }
+    if (v.type & UNDEFS && !(r->apart && (v.type & ANY) == ANY) && (!strict || makes_ref(k) || o->flags & OPf_MOD)) { give_up(aTHX_ r, "undef as a glob"); return 0; }
     to = globs_of(aTHX_ r, o, v, strict);
     if (!r->gave_up) {
         const value_t held = held_globs(aTHX_ r, s, v);
@@ -7346,16 +7354,23 @@ state_sub(pTHX_ const var_t *v)
 }
 
 /* The sub that a `my sub` leads to. */
+static atom atom_of(pTHX_ rhei *r, SV *sv);
+
 static value_t
 my_sub(pTHX_ rhei *r, const state *s, int var)
 {
     const var_t *v = &r->vars[var];
     value_t f = refs_to(aTHX_ r, name_now(s, v->key));
     const sub_t *sub;
+    CV *cv;
+    atom a;
     if (f.set) return f;
-    sub = find_sub(r, v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad));
+    cv = v->is_state ? state_sub(aTHX_ v) : PadnamePROTOCV(v->pad);
+    sub = find_sub(r, cv);
     if (!sub) { give_up(aTHX_ r, "%s, which cannot be found", v->name); return NOTHING_YET; }
-    return ref_to(aTHX_ r, code_of(aTHX_ r, sub));
+    if (!v->is_state && sub->nsees) { give_up(aTHX_ r, "%s, which holds variables that were there before the program ran", v->name); return NOTHING_YET; }
+    a = atom_of(aTHX_ r, (SV *)cv);             /* (a closure has variables of its own) */
+    return ref_to(aTHX_ r, a == ABSENT ? code_of(aTHX_ r, sub) : a);
 }
 
 /* What a rv2cv is for. */
@@ -11941,19 +11956,33 @@ run_and_note(pTHX)
     return 0;
 }
 
-/* How many names a package has, without the packages in it. */
-static U32
-count_names(pTHX_ HV *stash)
+/* A number for the names that a package has and what they lead to, without the packages in it. */
+static UV
+names_now(pTHX_ HV *stash)
 {
-    U32 n = 0;
+    UV all = 0;
     HE *e;
     hv_iterinit(stash);
     while ((e = hv_iternext(stash))) {
         STRLEN len;
         const char *key = HePV(e, len);
-        if (isIDFIRST(*key) && !strnEQ(key, "_<", 2) && strNE(key, "BEGIN") && (len < 2 || strNE(key + len - 2, "::"))) n++;
+        const SV *sv = HeVAL(e);
+        UV one = 1;
+        if (!isIDFIRST(*key) || strnEQ(key, "_<", 2) || strEQ(key, "BEGIN") || (len > 1 && strEQ(key + len - 2, "::"))) continue;
+        if (isGV_with_GP(sv) && !(stash == PL_defstash && strEQ(key, "INC"))) {
+            const GV *gv = (const GV *)sv;
+            const CV *cv = GvCVGEN(gv) ? NULL : GvCV(gv);
+            const AV *av = GvAV(gv);
+            const HV *hv = GvHV(gv);
+            if (cv) one += PTR2UV(cv) + 3 * (CvISXSUB(cv) ? PTR2UV(CvXSUBANY(cv).any_ptr) : PTR2UV(CvROOT(cv)));     /* a sub that is made again keeps its place */
+            if (av) one += 5 * PTR2UV(av) + 7 * (UV)(AvFILLp(av) + 1);
+            if (hv) one += 11 * PTR2UV(hv) + 13 * (UV)HvUSEDKEYS((HV *)hv);
+            one += 17 * PTR2UV(GvIOp(gv));
+        }
+        else if (SvROK(sv)) one += PTR2UV(SvRV(sv));
+        all += one * (2 * (UV)HeHASH(e) + 1);
     }
-    return n;
+    return all;
 }
 
 /* perl compiles the file and all that it uses, and does not run it. */
@@ -11964,14 +11993,19 @@ compile(pTHX_ rhei *r, file *f)
     dJMPENV;
     int ret;
     U32 i;
-    U32 names;
+    UV names;
     SV *code = newSVpvf("package %" HEKf "; %s q%c%" SVf "%c", HEKfARG(HvNAME_HEK(f->package)), f->want ? "do" : "require", 0, SVfARG(f->name), 0);
     CV *const ignore = get_cv("Devel::Rhei::_ignore", 0);
+    const bool is_ascii = is_utf8_invariant_string((const U8 *)HEK_KEY(HvNAME_HEK(f->package)), HEK_LEN(HvNAME_HEK(f->package)));
     AV *const paths = GvAVn(PL_incgv);
     for (i = 0; i < av_count(paths); i++) if (SvROK(*av_fetch(paths, i, 1))) { give_up(aTHX_ r, "a file that a hook in @INC may give"); return; }
     for (i = 0; i < r->ndata; i++) SvREFCNT_inc_simple_void_NN(r->data[i]);     /* the address of each must stay its own */
+    if (!is_ascii) {                /* perl reads such a name only in a text that is utf8, and then the path would be another one */
+        if (!is_utf8_invariant_string((const U8 *)SvPVX(f->name), SvCUR(f->name))) { give_up(aTHX_ r, "%s, which is read in a package whose name is not ASCII", SvPV_nolen(f->name)); return; }
+        sv_utf8_upgrade(code);
+    }
     r->compiled = NULL;
-    names = count_names(aTHX_ f->package);
+    names = names_now(aTHX_ f->package);
     JMPENV_PUSH(ret);
     if (!ret) {
         ENTER;
@@ -12016,7 +12050,7 @@ compile(pTHX_ rhei *r, file *f)
     }
     SvREFCNT_dec(code);
     if (r->gave_up || f->how == IS_LOST) return;
-    if (count_names(aTHX_ f->package) != names) f->in_package = TRUE;
+    if (names_now(aTHX_ f->package) != names) f->in_package = TRUE;
     f->sub = r->compiled;
     if (!f->sub) { give_up(aTHX_ r, "%s, which perl did not compile", SvPV_nolen(f->name)); return; }
     f->sub->is_once = !f->want;
@@ -12747,7 +12781,8 @@ read_pieces(pTHX_ rhei *r, sub_t *sub, op_t *o, chunk *top, size_t used)
 {
     op_t *k;
     bool is_next = FALSE;
-    const bool is_branch = o->type == OP_AND || o->type == OP_OR || o->type == OP_DOR || o->type == OP_COND_EXPR;
+    const bool is_branch = o->type == OP_AND || o->type == OP_OR || o->type == OP_DOR || o->type == OP_COND_EXPR || o->type == OP_ANDASSIGN || o->type == OP_ORASSIGN
+        || o->type == OP_DORASSIGN || o->type == OP_ONCE;
     for (k = o->first; k; k = k->sibling) {
         const bool is_part = k->type == OP_ENTER || k->type == OP_UNSTACK || k->type == OP_NULL || k->type == OP_ENTERITER || k->type == OP_ITER
             || k->type == OP_RANGE || k->type == OP_FLOP;       /* no expression by itself */

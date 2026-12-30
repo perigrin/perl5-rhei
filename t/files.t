@@ -339,4 +339,33 @@ is_types <<~'P', { 3 => 'Int' }, 'a `my sub` in a class of another file';
     PROBE(A::Inner->new->get);
     P
 
+# What a third review found.
+file 'A/Holds.pm', "package A::Holds; use v5.44;\n{ my \$w = [1]; my sub in { return \$w } sub out { return in() } }\n1;\n";
+gives_up "use A::Holds;\nPROBE(A::Holds::out());", '&in, which holds variables that were there before the program ran at \S+ line \d+', 'a `my sub` of a module that holds a variable';
+is_types <<~'P', { 5 => 'Str', 6 => 'ArrayRef', 9 => 'Str' }, 'closures that are exported to a file, with their own variables';
+    no warnings;
+    sub mk { my $x = shift; return sub { return $x } }
+    BEGIN { builtin::export_lexically(one => mk("a"), two => mk([])) }
+    PROBE(one());
+    PROBE(two());
+    BEGIN { my $n = 0; builtin::export_lexically(inc => sub { return ++$n }, '$sc' => \$n) }
+    $sc = "q";
+    PROBE(inc());
+    P
+file 'own.pl', "package Own; our \$x = 1; 1;\n";
+is_types "use utf8; no warnings;\npackage Caf\xc3\xa9 { require 'own.pl' }\nPROBE(\$Own::x);", { 4 => 'Int' }, 'a file for a package whose name is in Latin-1';
+file 'same.pl', "no warnings; sub same () { 'from file' } package Xx; 1;\n";
+gives_up <<~'P', 'same.pl, which uses the package that reads it at FILE line \d', 'a file that replaces a sub in each package that reads it';
+    package A1 { sub same { [] } sub r { require "same.pl" } }
+    package A2 { sub same { [] } sub r { require "same.pl" } }
+    @ARGV ? A1::r() : A2::r(); PROBE(A1::same(), A2::same());
+    P
+file 'isa.pl', "use parent -norequire, 'Bse'; package Xx; 1;\n";
+gives_up <<~'P', 'isa.pl, which uses the package that reads it at FILE line \d', 'and one that gives it a parent';
+    package Bse { sub new { return "obj" } }
+    package A1 { our @ISA; sub r { require "isa.pl" } }
+    package A2 { our @ISA; sub r { require "isa.pl" } }
+    @ARGV ? A1::r() : A2::r(); PROBE(scalar eval { A2->new });
+    P
+
 done_testing;

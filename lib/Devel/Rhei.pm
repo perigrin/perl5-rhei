@@ -203,7 +203,8 @@ operator gives one cause at most. It does not show causes in code that it cannot
 
 If the reading comes to the limit of its time or memory, that is one more cause, and then each sub is read once more, by
 itself. It does not follow the calls in it, and takes what comes from outside the sub for any value. So it comes to all
-the code, but a few of the causes that it then shows may not be there in a full reading, as with a name that is made at run time.
+the code, except what stands after a C<die> or C<exit> in the same expression. It misses a cause that only the call of a sub
+shows, such as the list that an lvalue sub gives in an assignment. And a few of the causes that it then shows may not be there in a full reading, as with a name that is made at run time.
 
 =head1 LIMITS
 

@@ -180,7 +180,10 @@ causes "my \$f = \"g\$ARGV[0]\";\nno strict 'refs';\n&\$f(1);", ['a name that is
 causes "no strict 'refs';\nfor (\@{\"a\$ARGV[0]\"}) { reset 'z' }", [ 'a name that is made at run time at FILE line 3', 'no rule for reset at FILE line 3' ], 'the list of a loop, and its body';
 causes "if (\$ARGV[0] .. \$ARGV[1]) { }", ['no rule for flip at FILE line 2'], 'a flip-flop is one cause';
 
+finds 'my $s = "5{1a}"; my $r; no warnings "regexp"; $r = "a" if $s =~ /^[0-9]{1a}$/; say $r;', 'possible: Use of uninitialized value $r in say at FILE line 2.', 'a { in a pattern that is no count';
+
 # Past a limit each sub is read by itself.
+causes "BEGIN { our \@a = map {[1]} 1..20_000 }\nour (\$x, \$y); *x = \\\$y; no strict 'refs'; for my \$n ('a1') { *{\$n} = sub { 1 } } print \@main::a if \@ARGV > 5;", [ 'too much data that was there before the program ran at FILE line 3', 'a name that is made at run time at FILE line 3' ], 'a value that is not known is not the cause of what it might be';
 causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint \@a;",
     [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 3' ], 'too much data, and what follows';
 {
@@ -219,6 +222,9 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
     sub c4 { for (my $i = 0; $i < 1; reset('a')) { } }
     sub c5 { do { reset 'a' } until 1; goto &{ sub { reset 'b' } } }
     END { reset 'a' }
+    sub d1 { state $x = reset 'a'; $x }
+    sub d2 { state @x = (1, reset 'a'); my $x; $x &&= reset 'a'; @x }
+    sub d3 { my $x; $x &&= reset 'a'; $x //= 1; $x ||= 2 }
     P
     my ( undef, $err ) = Run::run_perl( "use v5.44; use experimental qw(defer class); no warnings; use feature 'try'; my %h; $large f1(\@ARGV);\n$places", '-c', '-MDevel::Rhei=-causes' );
     my %at = map { $_ => 1 } $err =~ /no rule for reset at FILE line (\d+)\.$/mg;
