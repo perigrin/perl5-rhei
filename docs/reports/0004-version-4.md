@@ -27,7 +27,7 @@ version 3 read 142. No limit was raised for that. It was 184 before the review: 
 | Core modules that compile: read | 180 of 756: 167 "types OK", 13 with findings | 194 of 756: 173 "types OK", 21 with findings |
 | Scripts that come with perl: read | 1 of 29 | 2 of 29, `pl2pm` and `ptardiff`, both with findings |
 | Shared cases, 467 | 385 pass, 64 are not checked, 18 get another answer | the same |
-| Tests | | 1,924 pass, also in `make disttest`; `make distcheck` passes |
+| Tests | | 1,927 pass; 1,924 before the last correction, also in `make disttest`; `make distcheck` passes |
 | `Rhei.xs` | 13,688 lines | 21,125 lines; a part of the difference is the new layout, that of perl's own source |
 
 The numbers of version 3 for the shared cases are from a new run of its last build with the cases as they are now.
@@ -58,7 +58,7 @@ I looked at the "certain" lines of 17 of the 21 modules with findings; my list o
 `Pod::Simple::LinkSection`, and one in `Carp/Heavy.pm`, they are of one kind: a module uses another one that it does not load, such as `IO::File`, `FileHandle` or the
 rest of `CPAN`. Each is checked alone here, so the line is right for that, and it does not happen where the whole of `CPAN` is loaded. I tried three of them with perl.
 
-All causes of each script, as in report 0003, were still being collected when this was written. They are not in this report.
+The causes of each script are not listed again here. `RHEI_ALL=1` with `xt/core.t` prints them.
 
 ## The review
 
@@ -79,6 +79,10 @@ all. Version 3 has this error too. The module now measures how far it is on the 
 
 The third reviewer found no use of memory that was freed, and no read of memory that was not set, with the address and undefined behaviour sanitizers. A build that frees at every
 chance (`-DMOST_DEAD=0`) passes all tests; three of them need more than their 30 seconds there.
+
+**But there was such an error, and the review missed it.** With `-causes`, version 4 used memory that it had freed, and crashed on four of the 29 scripts
+(`corelist`, `cpan`, `instmodsh` and `perlivp`). `xt/core.t` found it after the review. What the calls of code that cannot be read have in common was kept from one
+part of the program to the next, and its memory was not. It is corrected, with a test. Only `-causes` reads a program in parts, so no other answer was wrong.
 
 Nobody but the author has looked at the corrections. The checks above ran after them.
 

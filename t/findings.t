@@ -188,6 +188,12 @@ causes "BEGIN { our \@a = map {[1]} 1..20_000 }\nour (\$x, \$y); *x = \\\$y; no 
 causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint \@a;",
     [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 3' ], 'too much data, and what follows';
 {
+    # What calls of code that cannot be read have in common goes with the part that made it.
+    my $calls = join '', map { "sub u$_ { my (\$o, \$c) = \@_; " . 'Nope::m($c, [$c, {a => $o}], sub { $c = $_[0] }); ' x 20 . "return \$c }\n" } 1 .. 6;
+    causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a; print \@a;\n${calls}reset 'z';",
+        [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 9' ], 'calls of code that cannot be read, behind a limit';
+}
+{
     my $large = join '', map {
         my ( $n, $next, $other ) = ( $_, $_ % 60 + 1, $_ * 7 % 60 + 1 );
         "sub f$n { my (\$x, \$y) = \@_; \$h{\$x}{\$y} = [f$next(\$h{\$y}, \$x)] if \$x; for (\@_) { \$h{\$_} = {a => \\\$y, b => \$x}; f$other(\$_, \$y, \$h{\$_}) } return (\\%h, \@_) } "

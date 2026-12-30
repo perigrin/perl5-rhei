@@ -19748,6 +19748,17 @@ read_all_shared(pTHX_ rhei *r)
     }
 }
 
+static void
+drop_shared(sub_t *sub)
+{
+    run *of;
+    for (of = sub->shared; of; of = of->up) {
+        Safefree(of->written);
+        Safefree(of->is_written);
+    }
+    sub->shared = NULL;
+}
+
 /* A limit for one sub or statement is no cause: the pieces of it come next. */
 static void
 next_part(pTHX_ rhei *r, chunk *top, size_t used)
@@ -19756,6 +19767,8 @@ next_part(pTHX_ rhei *r, chunk *top, size_t used)
         SvREFCNT_dec(r->gave_up);
         r->gave_up = NULL;
     }
+    drop_shared(r->unseen); /* its states go now */
+    r->unseen->times = 0;
     roll_back(r, top, used);
     r->over = r->is_loose = r->is_late = r->share = r->widen = FALSE;
     r->had_scratch = top ? top->all : 0;
@@ -19824,14 +19837,8 @@ static void
 drop_runs(rhei *r)
 {
     sub_t *sub;
-    run *of;
-    for (sub = r->subs; sub; sub = sub->next) {
-        for (of = sub->shared; of; of = of->up) {
-            Safefree(of->written);
-            Safefree(of->is_written);
-        }
-        sub->shared = NULL;
-    }
+    for (sub = r->subs; sub; sub = sub->next)
+        drop_shared(sub);
 }
 
 /* A limit was reached, and all the causes are wanted. So each sub is read once

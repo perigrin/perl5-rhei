@@ -25,12 +25,16 @@ Seven of the nine issues are done. The other two came up during the work, and mo
   report was wrong until I ran it again.
 - The crash when the stack of C runs out was there in version 3. Two limits were each checked alone, and nobody asked what both together can use.
 
+- `xt/core.t` ran last, and I closed the milestone before it had ended. Then it showed a crash with `-causes`. The tests used that option only
+  on programs that were too small to show it.
+
 ## What puzzles us
 
 - Why two files of Chalk have a new "possible" line. At least one of them cannot happen.
 
 ## What to change
 
+- Close a milestone only when each run that was started for it has ended.
 - Review a change to how calls are read when it is made, and count Chalk's files after the review.
 - A script that measures says the kind of the result in full: read, with findings, or the limit.
 - For each limit, ask what is used when all limits are reached at once.
