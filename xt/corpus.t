@@ -73,7 +73,8 @@ sub result_of ($file) {
     # (one line may be read as more than one sub: its types join)
     my %all;
     while ( $typed =~ m{^PROBE\((.*)\) at FILE line (\d+)\.$}mg ) { $all{$2} = exists $all{$2} ? "$all{$2} | $1" : $1 }
-    local $Run::limit = 5;    # (some never end)
+    local $Run::limit = 5;     # (some never end)
+    local $Run::size  = 1_000;
     local @ENV{qw(PERL5OPT RHEI_SAY_ALL)} = ( '-W', 1 );    # (-W: with the warnings that the program does not ask for)
     my @wrong = ( ( map {"WRONG: $_"} missing( $code, \%all ) ), unsaid( $code, $typed ) );
     return ( sort { $b cmp $a } @wrong )[0] if @wrong;

@@ -9,7 +9,8 @@ our @EXPORT = qw(run_perl types_in is_types gives_up finds missing);
 our @ARGS;    # for the program
 our @SAID;    # what perl said in the runs for missing
 
-our $limit = 30;   # seconds of processor time for a program; it may have 1 GB, and write 10 MB
+our $limit = 30;   # seconds of processor time for a program; it may have 1 GB
+our $size = 20_000;  # and write 10 MB, in parts of 512 bytes
 our $dir = tempdir( CLEANUP => 1 );
 
 # What the program printed, what it said on STDERR, and its exit status. Its path is shown as FILE.
@@ -23,8 +24,9 @@ sub run_perl ( $code, @options ) {
     open my $save, '>&', \*STDERR or die $!;
     open STDERR, '>', $said or die $!;
     local $ENV{PERL_USE_UNSAFE_INC} = 0;    # prove puts a dot into @INC
-    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f 20000; exec "\$@" </dev/null}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
-    my $printed = do { local $/; <$out> } // '';
+    open my $out, q{-|}, qw(sh -c), qq{ulimit -t $limit; ulimit -v 1000000; ulimit -f $size; exec "\$@" </dev/null}, q{sh}, $^X, ( map {"-I$_"} grep { $_ ne q{.} } @INC ), @options, $file, @ARGS or die $!;
+    read $out, my $printed, 512 * $size;    # (perl stops at the next print)
+    $printed //= '';
     close $out;
     my $status = $?;
     open STDERR, '>&', $save or die $!;

@@ -256,4 +256,10 @@ gives_up <<~'P', 'a method of what a list gives at FILE line 3', 'and from one t
     my @l = ('Dog') x @ARGV; new { @l } 'Dog', 2;
     P
 
+gives_up <<~'P', 'can with a name that has a package at FILE line 3', 'can("SUPER::name")';
+    package A { sub f { return 1 } } package B { our @ISA = 'A'; sub g {
+    return $_[0]->can('SUPER::f') } }
+    PROBE(B->g);
+    P
+
 done_testing;

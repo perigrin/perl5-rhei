@@ -9072,6 +9072,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args, items *
             w.late = FALSE;
             w.misses = b.plain || of.type & UNDEFS;
             if (!known_texts(aTHX_ r, which, &texts)) { give_up(aTHX_ r, "a name that is made at run time"); return TRUE; }
+            EACH(r, texts, n, t) if (strstr(SvPV_nolen(r->atoms[t].text), "::")) { give_up(aTHX_ r, "can with a name that has a package"); return TRUE; }     /* SUPER::f */
             any = b.any || of.type & (WILD | KNOWN | GLOB | DUAL);
             if (of.type & TEXTS) {
                 set_t named;
@@ -12271,7 +12272,7 @@ look_at_vars(pTHX_ rhei *r, state *s)
         if (v->gv) {
             name = GvNAME(v->gv);
             if (sv && is_tied(sv) && v->gv != PL_envgv && !is_config(sv) && !(sigil == '%' && GvSTASH(v->gv) == PL_defstash && (strEQ(name, "+") || strEQ(name, "-")))) give_up(aTHX_ r, "%s, which is tied", v->name);
-            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (U8)name[0] < 128 && !isIDFIRST_A(name[0])) || (sv && (is_odd(sv) || is_perls(aTHX_ r, sv)) && v->gv != PL_envgv && i != r->sig_var));
+            v->perls = !(sv && is_config(sv)) && ((GvSTASH(v->gv) == PL_defstash && (((U8)name[0] < 128 && !isIDFIRST_A(name[0])) || strEQ(name, "REGMARK") || strEQ(name, "REGERROR"))) || (sv && (is_odd(sv) || is_perls(aTHX_ r, sv)) && v->gv != PL_envgv && i != r->sig_var));
             for (k = 0; k < i; k++)
                 if (r->vars[k].gv && r->vars[k].reached && r->vars[k].name[0] == sigil && GvGP(r->vars[k].gv) == GvGP(v->gv)) give_up(aTHX_ r, "%s, which has another name too", v->name);
         }

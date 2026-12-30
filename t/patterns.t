@@ -247,4 +247,7 @@ finds <<~'P', <<~'F', 's/// on what may be a constant';
     certain: Use of uninitialized value $x in substitution (s///) at FILE line 3.
     F
 
+# (Perl writes them when a pattern has such a verb.)
+gives_up "our \$$_ = []; say 1 if 'a' =~ /(*:seen)a/; PROBE(\$$_);", "a write to \\\$$_ at FILE line 2", "\$$_" for qw(REGMARK REGERROR);
+
 done_testing;
