@@ -307,8 +307,8 @@ reads, and `PROBE` also works inside the classes of `xt/random.t`.
 
 ## What is possible next
 
-1. Calls of code that it cannot read, such as a method of an unknown object. Most of the time and memory seems to go there: in one file of Chalk's
-   source the module gave up after 14 readings of a sub and 985 such calls. Each call lists all that the code may get to, and writes that list into each of those things. One thing
-   that stands for all of them would do. Without this the next two do not make most scripts readable. **So this comes first**, and Chalk's own source is the measure.
+1. Less time and memory for calls. This report first said that calls of code that cannot be read take most of both. That came from one file, and
+   a measurement of eight showed that it is wrong: it is the calls of subs that can be read. See [decision 0005](../decisions/0005-give-a-sub-only-what-it-can-reach.md).
+   Without this the next two do not make most scripts readable. **So this comes first**, and Chalk's own source is the measure.
 2. Overloading and `tie`: 50 of the 69 cases that are not checked, and a cause in several scripts. It is a large step.
 3. Rules for C subs that make constants (`Compress::Raw::Zlib::constant` and the like): a cause in most scripts, and small.
