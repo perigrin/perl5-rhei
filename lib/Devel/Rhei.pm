@@ -126,7 +126,8 @@ listed, as what it could not read may change them.
 
 If the program does not compile, there is only what perl says.
 
-Without C<-c>, the answer comes first and then the program runs as it does without this module.
+Without C<-c>, the answer comes first and then the program runs as it does without this module. Only code that looks into perl itself can
+see a difference: a package may have a glob where it had a reference to a sub, and C<$a> and C<$b> are there.
 
 =head1 WHAT IT CHECKS
 
@@ -243,6 +244,10 @@ L<Data::Dumper>, L<MIME::Base64> and C<Digest::*>.
 =item *
 
 C<exit> together with C<defer>, or a print to a handle that nothing opens.
+
+=item *
+
+Code that is nested deeper than the stack of C allows, such as an C<if> with 900 C<elsif>, or as many calls in calls with much in each.
 
 =item *
 

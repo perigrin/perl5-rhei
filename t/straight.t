@@ -70,4 +70,7 @@ is_types <<~'P', { 3 => 'Int, Str', 5 => 'Int, Str, Str' }, 'bits of numbers and
     no feature 'bitwise'; my $n = 1; my $s = "9";
     PROBE($n | 2, $s | "6", $s ^ $s);
     P
+gives_up join( "\n", map { my $n = $_; "sub f$n (\$x) { if (\$x == 0) { return 0 } " . join( ' ', map {"elsif (\$x == $_) { return $_ }"} 1 .. 200 ) . ' else { return f' . ( $n + 1 ) . '($x) } }' } 1 .. 150 )
+    . "\nsub f151 { 1 } f1(-1);", 'it is nested too deeply at FILE line \d+', 'subs that call one another, with much in each';
+
 done_testing;

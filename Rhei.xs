@@ -7,6 +7,9 @@
 #include "XSUB.h"
 #define PERL_EXT /* for the names of the features */
 #include "feature.h"
+#ifdef I_SYS_RESOURCE
+#include <sys/resource.h>
+#endif
 #ifndef OPpSELF_IN_PAD
 #define OPpSELF_IN_PAD 0x40 /* perl.h takes the name away again */
 #endif
@@ -201,6 +204,12 @@ type_of_number(NV n)
                                 : NUM;
 }
 
+/* The number of an SV that has one. SvNV would keep an NV in it. */
+#define number_in(sv)                      \
+    (SvNOK(sv)    ? SvNVX(sv)              \
+     : SvIsUV(sv) ? (NV)SvUVX(sv)          \
+                  : (NV)SvIVX(sv))
+
 /* The type of a value that is there now. A string is a number only if it is
  * just what perl prints for that number. */
 static type_t
@@ -220,10 +229,10 @@ type_of(pTHX_ SV *sv)
     if (SvIsBOOL(sv))
         return SvTRUE_nomg(sv) ? TRUE_ : FALSE_;
     if (!SvPOK(sv))
-        return SvNIOK(sv) ? type_of_number(SvNV_nomg(sv)) : ANY;
+        return SvNIOK(sv) ? type_of_number(number_in(sv)) : ANY;
     pv = SvPV_nomg(sv, len);
     kind = grok_number(pv, len, &uv);
-    if (SvNIOK(sv) && (!kind || SvNV_nomg(sv) != Atof(pv)))
+    if (SvNIOK(sv) && (!kind || number_in(sv) != Atof(pv)))
         return DUAL;
     if (!looks_like_number(sv))
         return WORD;
@@ -760,6 +769,9 @@ typedef struct {
     HV *asks_for;    /* the globs of `defined &f` */
     /* packages without a sub here, and the first call of one of each */
     HV *not_here;
+    /* a place on the stack of C, and how far from it op() may go */
+    const char *stack_at;
+    size_t stack_room;
 } rhei;
 
 /* If all the causes are wanted, the one that was found joins the others, and
@@ -11733,19 +11745,6 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any);
 
 /* ---- files, and what else is outside of the program */
 
-/* Does the program use a variable of this glob? A reference to the glob leads
- * to it too. */
-static bool
-has_names(const rhei *r, GV *gv)
-{
-    int i;
-    for (i = 0; i < r->nvars; i++)
-        if (r->vars[i].gv && r->vars[i].reached
-            && GvGP(r->vars[i].gv) == GvGP(gv))
-            return TRUE;
-    return FALSE;
-}
-
 /* A handle, by its name or in a value. If it is made here, a variable without
  * one gets it. */
 static void
@@ -12688,7 +12687,8 @@ hold(pTHX_ rhei *r, op_t *o, sub_t *sub, op_t *first, op_t *last,
         NOOP;
     if (i == o->ncallees) {
         sub_t **all = TAKE(&r->memory, i + 1, sub_t *);
-        Copy(o->callees, all, i, sub_t *);
+        if (i)
+            Copy(o->callees, all, i, sub_t *);
         all[i] = sub;
         o->callees = all;
         o->ncallees++;
@@ -17279,6 +17279,10 @@ op(pTHX_ rhei *r, state *s, op_t *o)
         o
         && (o->type == OP_RV2SV || o->type == OP_RV2AV || o->type == OP_RV2HV);
     const int part = r->apart ? PART_OF_LIMITS : 1;
+    const char *const at = (const char *)&is;
+    if ((size_t)(at < r->stack_at ? r->stack_at - at : at - r->stack_at)
+        > r->stack_room)
+        too_much(aTHX_ r, "it is nested too deeply");
     if ((r->scratch && r->scratch->all > r->had_scratch + MOST_SCRATCH / part)
         || (r->memory && r->memory->all > r->had_memory + MOST_SCRATCH / part))
         too_much(aTHX_ r, "it takes too much memory to read");
@@ -19882,6 +19886,21 @@ has_turn(pTHX_ rhei *r, const sub_t *sub, int pass)
     return pass == 3 || (pass == 1 && (!in || in->was_read || in->is_main));
 }
 
+/* What op() may use of the stack of C. The rest is for what it calls. */
+static size_t
+room_on_stack(void)
+{
+    size_t all = 1024 * 1024; /* (the least that a system gives) */
+#ifdef RLIMIT_STACK
+    struct rlimit is;
+    if (!getrlimit(RLIMIT_STACK, &is))
+        all = is.rlim_cur == RLIM_INFINITY || is.rlim_cur > 64 * 1024 * 1024
+                  ? 64 * 1024 * 1024
+                  : (size_t)is.rlim_cur;
+#endif
+    return all / 4 * 3;
+}
+
 static void
 follow(pTHX_ rhei *r)
 {
@@ -19889,6 +19908,8 @@ follow(pTHX_ rhei *r)
     sub_t *sub;
     int i, pass;
     file *f;
+    r->stack_at = (const char *)&r;
+    r->stack_room = room_on_stack();
     Zero(&s, 1, state);
     sub = r->unseen = TAKE(&r->memory, 1, sub_t);
     sub->is_c = sub->is_module = sub->reached = TRUE;

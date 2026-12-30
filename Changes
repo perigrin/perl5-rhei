@@ -20,6 +20,8 @@ Revision history for Devel-Rhei
           other calls, and keeps what it cannot reach where another call could reach it
         - A list for a hash with a key that is not known makes a new element, also if something leads to the old one
         - Says no longer that a file handle is no object
+        - Stops with a message where calls in calls with much in each used up the stack of C and ended perl
+        - A program that runs after the check has its integers as they were, without a float value too
         - An argument is followed into a sub for 40 calls as before, but for 12 in a large program
 
 0.003   not released
