@@ -219,7 +219,7 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
     P
     my ( undef, $err ) = Run::run_perl( "use v5.44; use experimental qw(defer class); no warnings; use feature 'try'; my %h; $large f1(\@ARGV);\n$places", '-c', '-MDevel::Rhei=-causes' );
     my %at = map { $_ => 1 } $err =~ /no rule for reset at FILE line (\d+)\.$/mg;
-    is [ grep { !$at{ $_ + 2 } } keys( my @lines = split /\n/, $places ) ], [], 'it comes to each place in the code';
+    is [ grep { !$at{ $_ + 2 } } 0 .. ( $places =~ tr/\n// ) - 1 ], [], 'it comes to each place in the code';
 }
 
 finds "open my \$f, '<', 'x';\nread \$f, my \$b, 10;\nprint 1 if \$b =~ /a/;", '', 'read makes a string of its variable, also where it fails';
