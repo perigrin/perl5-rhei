@@ -1,0 +1,31 @@
+# The layout of perl's own C code (perlhack, "Perl Source Code Style"). Only the C part of Rhei.xs, before the MODULE line.
+Language: Cpp
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 79
+UseTab: Never
+PointerAlignment: Right
+BreakAfterReturnType: AllDefinitions
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  BeforeElse: true
+BreakBeforeBinaryOperators: NonAssignment
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None
+AllowShortEnumsOnASingleLine: true
+BinPackArguments: true
+BinPackParameters: BinPack
+AlignAfterOpenBracket: Align
+AlignEscapedNewlines: Left
+IndentCaseLabels: false
+IndentPPDirectives: None
+SpaceAfterCStyleCast: false
+SortIncludes: Never
+ForEachMacros: [EACH]
+StatementAttributeLikeMacros: []
+StatementMacros: [dMY_CXT, dJMPENV, dSP, dMARK, dXSARGS]
+PenaltyReturnTypeOnItsOwnLine: 0
+MaxEmptyLinesToKeep: 1

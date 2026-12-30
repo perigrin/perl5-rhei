@@ -6,3 +6,4 @@
 ^\.claude/
 ^Devel-Rhei-
 ^Rhei\.(?:bs|c|o)$
+^\.clang-format$

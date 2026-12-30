@@ -8,6 +8,8 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
     RHEI_CORPUS=/path/to/programs make test TEST_FILES=xt/corpus.t    # programs that other people wrote; it runs them
 
 - Each source file starts with two `# ABOUTME:` lines.
+- All of the analysis is XS. The C code has the style of perl's own source (perlhack, "Perl Source Code Style"): 79 columns, uncuddled `else`,
+  the body of an `if` or a loop on its own line, and a long comment above its line. `.clang-format` has the layout, for the C part of `Rhei.xs`.
 - Real programs come first. Random programs are the last step, when everything else is thought to be right: until then a run
   of them proves nothing.
 - Write the failing test first. A test is a small program and the types it must have.
