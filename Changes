@@ -1,5 +1,8 @@
 Revision history for Devel-Rhei
 
+0.004   not released
+        - Compares a string of the program as a whole, also if it has a NUL in it, or a name that is not ASCII
+
 0.003   not released
         - Says nothing about a value that comes from outside, also if the program gave it away before
         - A sub that calls itself no longer writes over the variables of the call that it is in

@@ -755,6 +755,24 @@ too_much(pTHX_ rhei *r, const char *why)
     give_up(aTHX_ r, "%s", why);
 }
 
+/* A text of the program may have a NUL in it, which strEQ would stop at. */
+static bool
+text_is(pTHX_ SV *text, const char *what)
+{
+    STRLEN len;
+    const char *at = SvPV_nomg(text, len);
+    return len == strlen(what) && memEQ(at, what, len);
+}
+
+/* Where that is in it for the last time, or NULL. */
+static const char *
+last_in(pTHX_ SV *text, const char *what)
+{
+    STRLEN len;
+    const char *at = SvPV_nomg(text, len);
+    return rninstr(at, at + len, what, what + strlen(what));
+}
+
 /* A text that is needed up to the end. */
 static SV *
 keep_text(pTHX_ rhei *r, SV *text)
@@ -3144,13 +3162,14 @@ sig_leaf(pTHX_ rhei *r, const leaf *l)
                   of_text(aTHX_ r, newSVpvs_flags("IGNORE", SVs_TEMP)));
     texts = texts_only(aTHX_ r, l->v.set, TRUE);
     EACH (r, texts, i, a) {
-        const char *at = SvPV_nolen(r->atoms[a].text);
-        if (*at && strNE(at, "DEFAULT") && strNE(at, "IGNORE")
-            && !strstr(at, "::") && !strchr(at, '\''))
+        SV *text = r->atoms[a].text;
+        if (SvCUR(text) && !text_is(aTHX_ text, "DEFAULT")
+            && !text_is(aTHX_ text, "IGNORE") && !last_in(aTHX_ text, "::")
+            && !last_in(aTHX_ text, "'"))
             new->v = join(aTHX_ r, new->v,
                           of_text(aTHX_ r, sv_2mortal(Perl_newSVpvf(
                                                aTHX_ "main::%" SVf,
-                                               SVfARG(r->atoms[a].text)))));
+                                               SVfARG(text)))));
     }
     return new;
 }
@@ -5644,7 +5663,7 @@ that_is(pTHX_ rhei *r, value_t v, bool is_true, bool by_text)
             const char *text = SvPV(r->atoms[a].text, len);
             const bool is_false = !len || (len == 1 && *text == '0');
             /* (-0 is false as a number) */
-            if (is_false != is_true || strEQ(text, "-0"))
+            if (is_false != is_true || (len == 2 && memEQ(text, "-0", 2)))
                 kept = both(aTHX_ r, kept, just(aTHX_ r, a));
         }
         if (!kept)
@@ -6008,6 +6027,8 @@ full_name(pTHX_ const op_t *o, SV *text)
                                         "STDOUT",  "STDERR", "_"};
     const char *at = SvPV_nolen(text);
     unsigned i;
+    if (memchr(at, 0, SvCUR(text)))
+        return NULL;
     if (*at == '*' && SvCUR(text) > 2)
         at++;
     if (!isIDFIRST_utf8_safe((const U8 *)at, (const U8 *)SvEND(text))
@@ -6380,24 +6401,24 @@ part_of_glob(pTHX_ rhei *r, state *s, op_t *o)
             char sigil;
         } PARTS[] = {
             {"SCALAR", '$'}, {"ARRAY", '@'}, {"HASH", '%'}, {"CODE", '&'}};
-        const char *what = SvPV_nolen(r->atoms[t].text);
+        SV *what = r->atoms[t].text;
         char sigil = 0;
         unsigned n;
         for (n = 0; n < C_ARRAY_LENGTH(PARTS); n++)
-            if (strEQ(what, PARTS[n].name))
+            if (text_is(aTHX_ what, PARTS[n].name))
                 sigil = PARTS[n].sigil;
-        if (strEQ(what, "NAME") || strEQ(what, "PACKAGE")) {
+        if (text_is(aTHX_ what, "NAME") || text_is(aTHX_ what, "PACKAGE")) {
             v = with_type(aTHX_ r, v, STR);
             continue;
         }
-        if (strEQ(what, "GLOB")) {
+        if (text_is(aTHX_ what, "GLOB")) {
             v = join(aTHX_ r, v, refs_to(aTHX_ r, globs));
             continue;
         }
         if (!sigil) {
             v = with_type(aTHX_ r, v,
-                          strEQ(what, "IO") || strEQ(what, "FILEHANDLE")
-                                  || strEQ(what, "FORMAT")
+                          text_is(aTHX_ what, "IO") || text_is(aTHX_ what, "FILEHANDLE")
+                                  || text_is(aTHX_ what, "FORMAT")
                               ? WILD | UNDEF
                               : UNDEF);
             continue;
@@ -8368,7 +8389,7 @@ test_text(pTHX_ rhei *r, state *s, op_t *o, state **no, items *if_yes,
     yes_v = no_v = v;
     if (SvCUR(r->atoms[t].text))
         yes_v = limit(aTHX_ r, yes_v, ~(type_t)(UNDEFS | FALSE_));
-    if (!strstr(SvPVX(r->atoms[t].text), "(0x"))
+    if (!last_in(aTHX_ r->atoms[t].text, "(0x"))
         yes_v = limit(aTHX_ r, yes_v, ~(type_t)REFS);
     if (yes_v.type & LISTED) {
         if (!has_atom(r, yes_v.set, t))
@@ -8578,8 +8599,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no,
                 || r->sets[texts].n != 1)
                 break;
             text = last->method;
-            if (strNE(SvPV_nolen(text), "can")
-                && strNE(SvPV_nolen(text), "isa"))
+            if (!text_is(aTHX_ text, "can") && !text_is(aTHX_ text, "isa"))
                 break;
             {
                 const sub_t *sub;
@@ -8607,7 +8627,7 @@ test(pTHX_ rhei *r, state *s, op_t *o, bool is_defined, state **no,
                 v = scalar_of(aTHX_ r, s, is);
                 named = limit(aTHX_ r, v, TEXTS);
                 split_refs(aTHX_ r, s, v,
-                           strEQ(SvPV_nolen(text), "can") ? CAN : IS_A,
+                           text_is(aTHX_ text, "can") ? CAN : IS_A,
                            r->atoms[r->sets[texts].at[0]].text, &yes_v, &no_v);
                 fork_on(aTHX_ r, s, no, is,
                         never ? NOTHING_YET : join(aTHX_ r, yes_v, named),
@@ -11329,7 +11349,8 @@ get_options(pTHX_ rhei *r, state *s, op_t *o, items all)
             is_simple = FALSE;
         else
             EACH (r, texts, k, a)
-                if (strpbrk(SvPV_nolen(r->atoms[a].text), "@%"))
+                if (last_in(aTHX_ r->atoms[a].text, "@")
+                    || last_in(aTHX_ r->atoms[a].text, "%"))
                     is_simple = FALSE; /* it makes an array or a hash */
     }
     EACH (r, to, i, a)
@@ -12227,7 +12248,7 @@ derives(pTHX_ rhei *r, state *s, SV *class, SV *from)
     const kin k = kin_of(aTHX_ r, s, class);
     HV *stash = gv_stashsv(from, 0);
     int i;
-    if (sv_eq(class, from) || strEQ(SvPV_nolen(from), "UNIVERSAL"))
+    if (sv_eq(class, from) || text_is(aTHX_ from, "UNIVERSAL"))
         return 1;
     for (i = 0; stash && i < k.n; i++)
         if (k.at[i] == stash)
@@ -12249,13 +12270,13 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
     atom c;
     if (how == IS_NAMED || how == IS_KIND || how == IS_A) {
         if (kind >= ARRAY && kind <= CODE)
-            is_kind = strEQ(SvPV_nolen(text), KINDS[kind]) ? 1 : 2;
+            is_kind = text_is(aTHX_ text, KINDS[kind]) ? 1 : 2;
         else if (is_qr(r, a))
-            is_kind = strEQ(SvPV_nolen(text), "REGEXP") ? 1 : 2;
+            is_kind = text_is(aTHX_ text, "REGEXP") ? 1 : 2;
         else
-            is_kind = strEQ(SvPV_nolen(text), "ARRAY")
-                              || strEQ(SvPV_nolen(text), "HASH")
-                              || strEQ(SvPV_nolen(text), "CODE")
+            is_kind = text_is(aTHX_ text, "ARRAY")
+                              || text_is(aTHX_ text, "HASH")
+                              || text_is(aTHX_ text, "CODE")
                           ? 2
                           : 3;
     }
@@ -12284,7 +12305,7 @@ says_of(pTHX_ rhei *r, state *s, atom a, int how, SV *text)
         else if (how == IS_NAMED)
             says |= sv_eq(r->atoms[c].text, text) ? 1 : 2;
         else
-            says |= strEQ(SvPV_nolen(r->atoms[c].text), "0") ? 2 : 1;
+            says |= text_is(aTHX_ r->atoms[c].text, "0") ? 2 : 1;
     }
     return says;
 }
@@ -12466,7 +12487,7 @@ class_name(pTHX_ SV *name)
         at += *at == 'm' ? 6 : 2;
     return at == SvPV_nolen(name)
                ? name
-               : newSVpvn_flags(at, strlen(at), SVs_TEMP | SvUTF8(name));
+               : newSVpvn_flags(at, SvEND(name) - at, SVs_TEMP | SvUTF8(name));
 }
 
 static items
@@ -13023,7 +13044,7 @@ written_in_c(pTHX_ rhei *r, state *s, op_t *o, const CV *cv, items args,
             }
             /* SUPER::f */
             EACH (r, texts, n, t)
-                if (strstr(SvPV_nolen(r->atoms[t].text), "::")) {
+                if (last_in(aTHX_ r->atoms[t].text, "::")) {
                     give_up(aTHX_ r, "can with a name that has a package");
                     return TRUE;
                 }
@@ -13167,7 +13188,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         names = just(aTHX_ r, atom_of_text(aTHX_ r, last->method));
     }
     EACH (r, names, i, c)
-        if (strstr(SvPV_nolen(r->atoms[c].text), "AUTOLOAD"))
+        if (last_in(aTHX_ r->atoms[c].text, "AUTOLOAD"))
             by_name = TRUE;
     o->method =
         names && r->sets[names].n == 1
@@ -13215,16 +13236,15 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         }
         EACH (r, names, n, t) {
             SV *name = r->atoms[t].text;
-            const char *at = SvPV_nolen(name), *colon = NULL, *c1;
+            const char *at = SvPV_nolen(name), *end = SvEND(name),
+                       *colon = last_in(aTHX_ name, "::");
             bool is_super = last->is_super;
             SV *start = last->klass;
-            for (c1 = at; *c1; c1++)
-                if (c1[0] == ':' && c1[1] == ':')
-                    colon = c1;
             /* the name says where to look */
             if (colon) {
-                start = sv_2mortal(newSVpvn(at, colon - at));
-                name = sv_2mortal(newSVpv(colon + 2, 0));
+                const U32 flags = SVs_TEMP | SvUTF8(name);
+                start = newSVpvn_flags(at, colon - at, flags);
+                name = newSVpvn_flags(colon + 2, end - colon - 2, flags);
                 if (strEQ(SvPVX(start), "SUPER")) {
                     is_super = TRUE;
                     start = sv_2mortal(newSVhek(HvNAME_HEK(o->stash)));
@@ -16071,13 +16091,13 @@ read_one(pTHX_ rhei *r, state *s, op_t *o, SV *name)
         if (!is_do && looks_like_number(name))
             return value(aTHX_ r, TRUE_);
         if (!is_do
-            && (strEQ(SvPV_nolen(name), "Carp.pm")
+            && (text_is(aTHX_ name, "Carp.pm")
                 || hv_exists_ent(r->had, name, 0))
             && is_loaded(aTHX_ r, s, NULL, name) == TRUE_)
-            return value(aTHX_ r, strEQ(SvPV_nolen(name), "Carp.pm")
+            return value(aTHX_ r, text_is(aTHX_ name, "Carp.pm")
                                       ? TRUE_ | INT
                                       : TRUE_);
-        if (!is_do && strEQ(SvPV_nolen(name), "Carp.pm") && !r->names_inc)
+        if (!is_do && text_is(aTHX_ name, "Carp.pm") && !r->names_inc)
             return value(aTHX_ r, TRUE_ | INT);
         if (r->wanted)
             av_push(r->wanted, newSVpvf("%c%" SVf,
@@ -16314,7 +16334,7 @@ look_through(pTHX_ rhei *r, state *s, sub_t *sub, op_t *o, bool maybe)
         sub_t *named;
         for (named = r->subs; named; named = named->next)
             if (named != sub
-                && strEQ(SvPVX(named->name), SvPV_nolen(o->method)))
+                && sv_eq(named->name, o->method))
                 named->is_named = TRUE;
     }
     if (o->type == OP_ENTERSUB) {
@@ -16455,14 +16475,14 @@ reach_named(pTHX_ rhei *r, HV *stash, SV *name, int depth)
 static void
 reach_method(pTHX_ rhei *r, SV *name)
 {
-    const char *at = SvPV_nolen(name), *c;
-    for (c = at; *c; c++)
-        if (c[0] == ':' && c[1] == ':')
-            at = c + 2;
-    if (hv_exists(r->methods, at, (I32)strlen(at)))
+    const char *colon = last_in(aTHX_ name, "::");
+    if (colon)
+        name = newSVpvn_flags(colon + 2, SvEND(name) - colon - 2,
+                              SVs_TEMP | SvUTF8(name));
+    if (hv_exists_ent(r->methods, name, 0))
         return;
-    (void)hv_store(r->methods, at, (I32)strlen(at), newSViv(1), 0);
-    reach_named(aTHX_ r, PL_defstash, sv_2mortal(newSVpv(at, 0)), 0);
+    (void)hv_store_ent(r->methods, name, newSViv(1), 0);
+    reach_named(aTHX_ r, PL_defstash, name, 0);
 }
 
 /* A sub that is written in C, or that has a rule: something leads to it. */
@@ -16602,7 +16622,7 @@ file_of(pTHX_ rhei *r, SV *name, int want, HV *new_in)
     file *f;
     if (!want
         && (hv_exists_ent(r->had, name, 0) || looks_like_number(name)
-            || strEQ(SvPV_nolen(name), "Carp.pm")))
+            || text_is(aTHX_ name, "Carp.pm")))
         return NULL;
     for (f = r->files; f; f = f->next)
         if (f->want == want && sv_eq(f->name, name))
@@ -16730,7 +16750,7 @@ reach_from(pTHX_ rhei *r, op_t *o, bool in_loop)
                      : o->first;
              k && k->sibling; k = k->sibling)
             if (k->sibling->method
-                && strEQ(SvPV_nolen(k->sibling->method), "can")
+                && text_is(aTHX_ k->sibling->method, "can")
                 && k->type == OP_CONST && r->sets[k->constant.set].n == 1)
                 reach_method(aTHX_ r,
                              r->atoms[r->sets[k->constant.set].at[0]].text);
@@ -18412,7 +18432,8 @@ read_handlers(pTHX_ rhei *r, value_t v, value_t arg)
         SV *name = r->atoms[a].text;
         const char *at = SvPV_nolen(name);
         CV *cv;
-        if (!*at || strEQ(at, "IGNORE") || strEQ(at, "DEFAULT"))
+        if (!SvCUR(name) || text_is(aTHX_ name, "IGNORE")
+            || text_is(aTHX_ name, "DEFAULT"))
             continue;
         /* (perl looks in main:: too) */
         cv = get_cvn_flags(at, SvCUR(name), SvUTF8(name));
@@ -18448,11 +18469,11 @@ read_all_late(pTHX_ rhei *r)
         read_late(aTHX_ r, c->sub, NOTHING_YET, c);
     if (l && l->shape)
         for (i = 0; i <= l->shape->n && !r->gave_up; i++) {
-            const SV *key =
+            SV *key =
                 i < l->shape->n ? r->atoms[l->shape->at[i].part].text : NULL;
             value_t arg = of_type(STR);
-            if (!key || strEQ(SvPVX(key), "__WARN__")
-                || strEQ(SvPVX(key), "__DIE__"))
+            if (!key || text_is(aTHX_ key, "__WARN__")
+                || text_is(aTHX_ key, "__DIE__"))
                 arg = join(aTHX_ r, arg, r->thrown);
             EACH (r, i < l->shape->n ? l->shape->at[i].cells : l->shape->rest,
                   k, a)
