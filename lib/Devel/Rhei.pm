@@ -292,7 +292,8 @@ What is wrong is then said at the operator in the sub.
 
 Code that it cannot read, such as a method of an object that comes from outside, may change all that it was ever given, and call it. It may
 also give back what a callback of the program returned, so a finding about that is I<possible>. The check does not expect that such code
-writes to C<$_> or to a variable of the program by its name, or gives an object of the program another class.
+writes to C<$_> or to a variable of the program by its name, gives an object of the program another class, or
+blesses what is only inside of what it gets.
 
 =item *
 

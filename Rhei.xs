@@ -7338,25 +7338,15 @@ static set_t methods_of_all(pTHX_ rhei *r, state *s, set_t things);
 static bool is_shared_now(const rhei *r, const sub_t *sub);
 static items call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want);
 
-/* Code that nobody can read calls this one, and may catch what it dies of. */
+/* The state of a call that code nobody can read makes, or may make. */
 static void
-call_and_catch(pTHX_ rhei *r, state **s, atom a, value_t any, const op_t *o)
+call_for_any(pTHX_ rhei *r, state **s, atom a, value_t any, const op_t *o)
 {
     state *turn = copy_state(aTHX_ r, *s);
     const items given = any_number(aTHX_ r, entry_of(any));
-    frame f;
-    Zero(&f, 1, frame);
-    f.kind = EVAL;
-    f.up = r->frame;
-    f.depth = DEPTH(turn);
-    r->frame = &f;
-    r->catching++;
     r->share = TRUE;
     call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
-    r->catching--;
-    r->frame = f.up;
     meet(aTHX_ r, s, turn);
-    meet(aTHX_ r, s, f.dies);
 }
 
 /* Code that nobody can read runs. It may write all that it was given, and what
@@ -7369,6 +7359,7 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
     U32 i;
     atom a;
     bool grew;
+    frame f;
     set_t methods;
     pile cells;
     any.type = ANY | (all ? REF_ : NONE);
@@ -7381,15 +7372,6 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
     a = WORLD; /* (so a write adds) */
     pile_on(aTHX_ &cells, &a, 1);
     EACH (r, all, i, a) {
-        const leaf *l = r->atoms[a].kind == TEXT ? NULL : find(s->map, a);
-        if (l && a != WORLD && (!l->classes || has_atom(r, l->classes, ABSENT))
-            && !has_atom(r, l->classes, r->some_class)) {
-            leaf *new = new_leaf(aTHX_ r, s, a);
-            new->classes = both(
-                aTHX_ r, l->classes ? l->classes : just(aTHX_ r, ABSENT),
-                just(aTHX_ r, r->some_class));
-            put(aTHX_ r, s, new);
-        }
         if (r->atoms[a].kind == CELL)
             pile_on(aTHX_ &cells, &a, 1);
         else if (r->atoms[a].kind == ARRAY || r->atoms[a].kind == HASH) {
@@ -7411,19 +7393,49 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
         }
     }
     write_cells(aTHX_ r, s, pile_done(aTHX_ r, &cells), any);
+    /* it may catch what they die of */
+    Zero(&f, 1, frame);
+    f.kind = EVAL;
+    f.up = r->frame;
+    f.depth = DEPTH(s);
+    r->frame = &f;
+    r->catching++;
     do {
         state *before = copy_state(aTHX_ r, s);
         grew = FALSE;
         EACH (r, all, i, a)
             if (r->atoms[a].kind == CODE && !r->gave_up)
-                call_and_catch(aTHX_ r, &s, a, any, o);
+                call_for_any(aTHX_ r, &s, a, any, o);
         EACH (r, methods, i, a)
             if (!r->gave_up)
-                call_and_catch(aTHX_ r, &s, a, any, o);
+                call_for_any(aTHX_ r, &s, a, any, o);
+        meet(aTHX_ r, &s, f.dies);
         grew = meet_again(aTHX_ r, &before, s);
     } while (grew && !r->gave_up);
+    r->catching--;
+    r->frame = f.up;
     may_die(aTHX_ r, s);
     return NOTHING;
+}
+
+/* What has no class yet may get one that nobody knows. */
+static void
+may_be_blessed(pTHX_ rhei *r, state *s, set_t things)
+{
+    U32 i;
+    atom a;
+    EACH (r, things, i, a) {
+        const leaf *l = r->atoms[a].kind == TEXT ? NULL : find(s->map, a);
+        if (l && a != WORLD && r->atoms[a].kind != FIELDS
+            && (!l->classes || has_atom(r, l->classes, ABSENT))
+            && !has_atom(r, l->classes, r->some_class)) {
+            leaf *new = new_leaf(aTHX_ r, s, a);
+            new->classes = both(
+                aTHX_ r, l->classes ? l->classes : just(aTHX_ r, ABSENT),
+                just(aTHX_ r, r->some_class));
+            put(aTHX_ r, s, new);
+        }
+    }
 }
 
 /* It is called with these arguments. As for a sub that is called often, there
@@ -7436,6 +7448,11 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
     value_t any;
     U32 i;
     any.set = 0;
+    /* it may bless what it is given */
+    for (i = 0; i < l->n + 2; i++) {
+        const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
+        may_be_blessed(aTHX_ r, s, read_entry(aTHX_ r, s, e).set);
+    }
     for (i = 0; i < l->n + 2; i++) {
         const entry *e = i < l->n ? &l->at[i] : &l->rest[i - l->n];
         any.set = both(
