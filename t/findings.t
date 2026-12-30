@@ -187,6 +187,39 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
     } 1 .. 60;
     causes "our \@a; my %h; $large\nf1(\@ARGV);\nsub g { if (\$_[0]) { die 'x';\nreset 'z' }\nfor my \$i (1 .. \$_[1]) { next if \$i;\neval \$i } }\nsub k { g(1); no strict 'refs';\n\$h{a}->(); my \$n = '1'; return eval \$n }",
         [ 'it takes too much memory to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'too much memory, and what follows';
+
+    # An op without a rule in every line, also in code that perl never comes to.
+    my $places = <<~'P';
+    sub a1 { return 1; reset 'a' }
+    sub a2 { die; if ($_[0]) { reset 'a' } else { reset 'b' } }
+    sub a3 { my @x = sort { reset('a'); $a <=> $b } @_; @x }
+    sub a4 { my @x = map { $_ ? reset('a') : 1 } @_; @x }
+    sub a5 { try { die } catch ($e) { reset 'a' } }
+    sub a6 { defer { reset 'a' } 1 }
+    sub a7 { while (1) { last if $_[0] } reset 'a' }
+    sub a8 { 1 while reset 'a'; }
+    sub a9 { return "x@{[reset 'a']}" }
+    sub b1 ($x = reset('a')) { $x }
+    sub b2 { my $f = sub { sub { reset 'a' } }; $f }
+    sub b3 { 0 && reset 'a'; my $k = 0; $k && reset 'a' }
+    sub b4 { my %d = (a => [1, reset 'a']); \%d }
+    sub b5 { for my $i (1 .. 3) { next; reset 'a' } }
+    sub b6 { my $i = 0; { redo if $i++; last; reset 'a' } }
+    sub b7 { my $x = 1; unless ($x) { for (@_) { while (<STDIN>) { reset 'a' } } } }
+    sub b8 { exit; my $x = [grep { reset 'a' } 1]; $x }
+    class Q { field $x = reset('a'); method m { return $x } method n { return; reset 'a' } ADJUST { reset 'a' } }
+    sub b9 { $_[0]->foo(reset 'a')->{x}[reset 'b'] }
+    sub c1 { return $_[0] ? $_[1] ? 1 : reset('a') : 2 }
+    sub c2 { local $_ = 'x'; s/x/reset 'a'/e; $_ }
+    sub c3 { my ($x) = @_; ($x // return)->{a} = 1; reset 'a' }
+    package Z { sub DESTROY { reset 'a' } sub AUTOLOAD { reset 'a' } } BEGIN { bless {}, 'Z' }
+    sub c4 { for (my $i = 0; $i < 1; reset('a')) { } }
+    sub c5 { do { reset 'a' } until 1; goto &{ sub { reset 'b' } } }
+    END { reset 'a' }
+    P
+    my ( undef, $err ) = Run::run_perl( "use v5.44; use experimental qw(defer class); no warnings; use feature 'try'; my %h; $large f1(\@ARGV);\n$places", '-c', '-MDevel::Rhei=-causes' );
+    my %at = map { $_ => 1 } $err =~ /no rule for reset at FILE line (\d+)\.$/mg;
+    is [ grep { !$at{ $_ + 2 } } keys( my @lines = split /\n/, $places ) ], [], 'it comes to each place in the code';
 }
 
 finds "open my \$f, '<', 'x';\nread \$f, my \$b, 10;\nprint 1 if \$b =~ /a/;", '', 'read makes a string of its variable, also where it fails';
