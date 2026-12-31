@@ -194,6 +194,11 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
         [ 'too much data that was there before the program ran at FILE line 2', 'no rule for reset at FILE line 9' ], 'calls of code that cannot be read, behind a limit';
 }
 {
+    # The object of an uncalled method has all the fields. The methods of a class share it.
+    my $class = join '', map { "field \$f$_ = undef; method m$_ (\$x) { my \$old = \$f$_; \$f$_ = \$x->name; return \$old }\n" } 1 .. 30;
+    finds "use experimental 'class'; class Many { $class }", '', 'a class with many fields and methods';
+}
+{
     my $large = join '', map {
         my ( $n, $next, $other ) = ( $_, $_ % 60 + 1, $_ * 7 % 60 + 1 );
         "sub f$n { my (\$x, \$y) = \@_; \$h{\$x}{\$y} = [f$next(\$h{\$y}, \$x)] if \$x; for (\@_) { \$h{\$_} = {a => \\\$y, b => \$x}; f$other(\$_, \$y, \$h{\$_}) } return (\\%h, \@_) } "

@@ -19530,12 +19530,17 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
     r->here = sub;
     r->line = sub->line;
     r->file = sub->file;
-    /* an object that something outside made */
+    /* an object that something outside made: the same one for all the methods
+     * of its class, or each would have all the fields again */
     if (sub->is_method) {
+        const sub_t *one;
         pin p;
         items object;
         HOLD(r, p, &args, 1);
-        object = construct(aTHX_ r, &s, sub->tree, sub->stash, args);
+        for (one = r->subs; !one->is_method || one->stash != sub->stash;
+             one = one->next)
+            NOOP;
+        object = construct(aTHX_ r, &s, one->tree, sub->stash, args);
         LET_GO(r, p);
         if (sub->is_inner || s.dead || r->gave_up)
             return;
