@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: accepted
 date: 2026-12-31
 covers:
   - Rhei.xs
