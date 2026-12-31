@@ -1,5 +1,11 @@
 Revision history for Devel-Rhei
 
+0.005   not released
+        - Reads larger programs: a sub that many calls share is read again only if what it takes, or what its calls give, has changed
+        - Reads larger programs: subs that only uncalled code calls share their reading from the start
+        - Says no longer that a variable may be undefined because an inner call of the same sub ended before it had a value
+        - What a test told about a value from outside holds after a call that does not write it
+
 0.004   not released
         - Compares a string of the program as a whole, also if it has a NUL in it, or a name that is not ASCII
         - Reads larger programs: it makes fewer copies, and does not work out again what a set becomes in a call
