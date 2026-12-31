@@ -3783,22 +3783,41 @@ name_now(const state *s, atom name)
     return l ? l->v.set : 0;
 }
 
+/* Does the sub that is read put this name back when it ends? For its callers
+ * it does not write it then. (But a named sub in a sub finds what the first
+ * call had, and the text of $1 may be another one) */
+static bool
+is_put_back(const rhei *r, const undo *u, atom name)
+{
+    if (!r->writer || name <= KEPT || r->atoms[name].how != BY_VAR
+        || r->vars[r->atoms[name].a].seen)
+        return FALSE;
+    for (; u && u->depth > DEPTH(r->writer->in); u = u->next)
+        if (u->name == name && !u->maybe)
+            return TRUE;
+    return FALSE;
+}
+
 static void
 put_one_name(pTHX_ rhei *r, state *s, atom name, set_t to)
 {
+    run *const writer = r->writer;
+    if (is_put_back(r, s->undo, name))
+        r->writer = NULL;
     written_now(aTHX_ r, name);
     /* also for the same ones: it is another of them */
     if (s->facts)
         forget(aTHX_ r, s, just(aTHX_ r, name));
     if (name_now(s, name) == to)
-        return;
-    if (to) {
+        NOOP;
+    else if (to) {
         leaf *l = new_leaf(aTHX_ r, s, name);
         l->v.set = to;
         put(aTHX_ r, s, l);
     }
     else
         lose_leaf(aTHX_ r, s, name);
+    r->writer = writer;
 }
 
 /* If its glob was made one with another, it may be a new thing for that too.
@@ -4616,11 +4635,14 @@ unwind(pTHX_ rhei *r, state *s, int depth)
             }
             r->frame = f.up;
         }
-        else if (u->name)
+        else if (u->name) {
+            s->undo = u;
             put_name(aTHX_ r, s, u->name,
                      u->maybe ? both(aTHX_ r, name_now(s, u->name),
                                      u->was ? u->was : just(aTHX_ r, ABSENT))
                               : u->was);
+            s->undo = u->next;
+        }
         else if (u->maybe) { /* it is what it was, or was not there, or has
                                 nothing to do with this */
             const shape *now = parts(s, u->holder);
@@ -10693,7 +10715,8 @@ outside_after(pTHX_ rhei *r, UV mask, const node *n)
 /* What the caller has then: what it had, but for what the sub may write. That
  * is as the sub left it. */
 static const node *
-come_back(pTHX_ rhei *r, const run *of, const node *had, const node *out)
+come_back(pTHX_ rhei *r, const run *of, const node *had, const node *out,
+          const undo *u)
 {
     const node *map;
     const U32 n = of->nwritten;
@@ -10726,7 +10749,8 @@ come_back(pTHX_ rhei *r, const run *of, const node *had, const node *out)
             if (is && r->atoms[key].many)
                 is = meet_leaves(aTHX_ r, was, is);
         }
-        wrote(aTHX_ r, key);
+        if (!is_put_back(r, u, key))
+            wrote(aTHX_ r, key);
         if (!is)
             is = late_leaf(r, key);
         if (!is)
@@ -10842,7 +10866,7 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
         dies.undo = mine;
         dies.facts = NULL;
         edit_map(aTHX_ r);
-        dies.map = come_back(aTHX_ r, of, had, dies.map);
+        dies.map = come_back(aTHX_ r, of, had, dies.map, mine);
         name_again(aTHX_ r, &dies, own);
         put_name(aTHX_ r, &dies, KEPT, blur(aTHX_ r, kept));
     }
@@ -10850,7 +10874,7 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
         s->undo = mine;
         s->facts = NULL;
         edit_map(aTHX_ r);
-        s->map = come_back(aTHX_ r, of, had, of->f.out->map);
+        s->map = come_back(aTHX_ r, of, had, of->f.out->map, mine);
         name_again(aTHX_ r, s, own);
         put_name(aTHX_ r, s, KEPT, blur(aTHX_ r, kept));
     }
@@ -11103,23 +11127,55 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     return given_by(aTHX_ r, &now.f, want);
 }
 
-/* Does a call find something else in what the sub wrote? What it only passes on
- * is as the caller has it. */
+/* Is this a variable of the sub, or its name, that nothing leads to after a
+ * call? gone: the state without those names. */
 static bool
-left_more(const run *of, const node *was, const state *now)
+goes_with(pTHX_ rhei *r, const sub_t *sub, const state *gone, atom key)
 {
+    int i;
+    for (i = 0; i < sub->nowns; i++) {
+        const var_t *v = &r->vars[sub->owns[i]];
+        if (key == v->key)
+            return !v->seen;
+        if (key == v->own)
+            return !v->seen && !r->atoms[key].shown
+                   && !in_use(aTHX_ r, gone, key);
+    }
+    return FALSE;
+}
+
+/* Does a call find something else in what the sub wrote? What it only passes
+ * on is as the caller has it. */
+static bool
+left_more(pTHX_ rhei *r, const run *of, const sub_t *sub, const node *was,
+          const state *now)
+{
+    state gone;
+    items gives;
+    pin p;
+    bool more = FALSE;
     U32 i;
+    int k;
     if (!now || now->dead)
         return FALSE;
     if (!was)
         return TRUE;
-    for (i = 0; i < of->nwritten; i++) {
-        const leaf *a = find(was, of->written[i]),
-                   *b = find(now->map, of->written[i]);
-        if (a != b && of->written[i] != KEPT && (!a || !b || !same_leaf(a, b)))
-            return TRUE;
+    gone = *now;
+    gone.map = without_leaf(aTHX_ r, gone.map, KEPT);
+    for (k = 0; k < sub->nowns; k++)
+        if (!r->vars[sub->owns[k]].seen)
+            gone.map =
+                without_leaf(aTHX_ r, gone.map, r->vars[sub->owns[k]].key);
+    gives = given_by(aTHX_ r, &of->f, of->want);
+    HOLD(r, p, &gives, 1);
+    for (i = 0; i < of->nwritten && !more; i++) {
+        const atom key = of->written[i];
+        const leaf *a = find(was, key), *b = find(now->map, key);
+        more = a != b && key != KEPT && (!a || !b || !same_leaf(a, b))
+               && !goes_with(aTHX_ r, sub, &gone, key);
     }
-    return FALSE;
+    LET_GO(r, p);
+    return more;
 }
 
 /* A sub that was read often is read for all its calls at once: what they bring
@@ -11137,7 +11193,8 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     const U32 nwritten = of->nwritten, nstored = of->nstored;
     const frame was = of->f;
     const node *const out = was.out && !was.out->dead ? was.out->map : NULL,
-               *const dies = was.dies && !was.dies->dead ? was.dies->map : NULL;
+               *const dies =
+                   was.dies && !was.dies->dead ? was.dies->map : NULL;
     if (of->is_read || r->gave_up)
         return;
     of->is_read = TRUE;
@@ -11152,8 +11209,11 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     r->pins = NULL;
     r->catching = 2;
     if ((read_once(aTHX_ r, sub, of, NULL)
-         && (left_more(of, out, of->f.out) || left_more(of, dies, of->f.dies)
-             || was.list != of->f.list || was.scalar.type != of->f.scalar.type
+         && (left_more(aTHX_ r, of, sub, out, of->f.out)
+             || left_more(aTHX_ r, of, sub, dies, of->f.dies)
+             || (of->f.list
+                 && (!was.list || !same_list(was.list, of->f.list)))
+             || was.scalar.type != of->f.scalar.type
              || was.scalar.set != of->f.scalar.set))
         || memNE(had, of->enters, r->nsubs) || nwritten != of->nwritten
         || nstored != of->nstored) {
@@ -19883,11 +19943,10 @@ read_all_shared(pTHX_ rhei *r, bool all)
 {
     run *of;
     int i;
-    /* those that call others mostly come after them: arguments go one way,
-     * results the other */
-    for (i = 2 * r->nsubs - 1; i >= 0; i--) {
-        sub_t *sub =
-            r->sub_at[i >= r->nsubs ? i - r->nsubs : r->nsubs - 1 - i];
+    /* those that call others mostly come after them. What they get back waits
+     * for the next time, as more may come by then */
+    for (i = r->nsubs - 1; i >= 0; i--) {
+        sub_t *sub = r->sub_at[i];
         for (of = sub->shared; of; of = of->up)
             if (all || is_stale(of)) {
                 read_shared(aTHX_ r, sub, of);
