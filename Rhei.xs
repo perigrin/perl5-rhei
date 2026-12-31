@@ -4055,6 +4055,7 @@ age(pTHX_ rhei *r, state *s, atom a)
     set_t all;
     U32 i, k;
     const bool grew = r->grew;
+    const bool is_first = !r->edits;
     g.a = a;
     g.own = 0;
     for (i = 0; i < has->n; i++)
@@ -4072,6 +4073,8 @@ age(pTHX_ rhei *r, state *s, atom a)
     wrote(aTHX_ r, a);
     r->aging_turn++;
     s->map = age_leaves(aTHX_ r, &g, map, &moved);
+    if (is_first)
+        edit_map(aTHX_ r);
     while (moved) {
         leaf *it = moved;
         const leaf *old = find(s->map, it->node.key);
@@ -4079,6 +4082,8 @@ age(pTHX_ rhei *r, state *s, atom a)
         it->node.kid[0] = NULL;
         put(aTHX_ r, s, old ? meet_leaves(aTHX_ r, old, it) : it);
     }
+    if (is_first)
+        r->edits = NULL;
     r->aging_turn++; /* put() may have shown one of them to all */
     for (u = s->undo, last = &copy, copy = NULL; u; u = u->next) {
         undo *new = TAKE(&r->scratch, 1, undo);
@@ -5490,6 +5495,7 @@ write_these(pTHX_ rhei *r, state *s, set_t cells, value_t v)
     U32 i;
     atom a;
     pin *p;
+    const bool is_first = !r->edits;
     if (s->dead)
         return;
     to = made_now(aTHX_ r, s, to);
@@ -5508,6 +5514,8 @@ write_these(pTHX_ rhei *r, state *s, set_t cells, value_t v)
         s->dead = TRUE;
         return;
     }
+    if (is_first)
+        edit_map(aTHX_ r);
     for (i = 0; i < m.n; i++) {
         const value_t new = in_env(r, m.at[i]) ? as_env(v) : v;
         written_now(aTHX_ r, m.at[i]);
@@ -5538,6 +5546,8 @@ write_these(pTHX_ rhei *r, state *s, set_t cells, value_t v)
             }
         }
     }
+    if (is_first)
+        r->edits = NULL;
     if (s->facts)
         forget(aTHX_ r, s, to);
     /* $#a: the array is longer or shorter then */
@@ -7508,6 +7518,9 @@ may_be_blessed(pTHX_ rhei *r, state *s, set_t things)
 {
     U32 i;
     atom a;
+    const bool is_first = !r->edits;
+    if (is_first)
+        edit_map(aTHX_ r);
     EACH (r, things, i, a) {
         const leaf *l = r->atoms[a].kind == TEXT ? NULL : find(s->map, a);
         if (l && a != WORLD && r->atoms[a].kind != FIELDS
@@ -7520,6 +7533,8 @@ may_be_blessed(pTHX_ rhei *r, state *s, set_t things)
             put(aTHX_ r, s, new);
         }
     }
+    if (is_first)
+        r->edits = NULL;
 }
 
 /* It is called with these arguments. As for a sub that is called often, there
