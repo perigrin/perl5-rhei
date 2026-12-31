@@ -464,4 +464,16 @@ for ( [ '$n->name', 'by code that nobody can see' ], [ '$self->esc($n->name)', '
     }
 }
 
+# What a test told about a value from outside, which may be a reference, holds after a call that does not write it.
+finds <<~'P', '', 'a field that was tested, after a call of a method';
+    use experimental 'class';
+    class A { field $f :param = undef; method other { return 3 }
+    method go { return defined $f && $self->other > $f } }
+    P
+finds <<~'P', 'possible: Use of uninitialized value $f in numeric gt (>) at FILE line 4.', 'and after one that may write it';
+    use experimental 'class';
+    class A { field $f = 1; method other { $f = undef; return 3 }
+    method go { return defined $f && $self->other > $f } }
+    P
+
 done_testing;

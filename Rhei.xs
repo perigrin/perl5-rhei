@@ -3674,6 +3674,8 @@ forget(pTHX_ rhei *r, state *s, set_t written)
     s->facts = keep;
 }
 
+static set_t blur(pTHX_ rhei *r, set_t s);
+
 /* What was known when a call or a block began. After it, all that needs
  * nothing which was written meanwhile is known still. */
 typedef struct {
@@ -3702,8 +3704,7 @@ known_still(pTHX_ rhei *r, state *s, const knowledge *k)
         return;
     for (f = k->facts; f; f = f->next) {
         const fact *there = s->facts;
-        bool holds =
-            r->aged == k->aged || !texts_only(aTHX_ r, f->v.set, FALSE);
+        bool holds = TRUE;
         U32 i;
         atom a;
         EACH (r, f->needs, i, a)
@@ -3727,6 +3728,8 @@ known_still(pTHX_ rhei *r, state *s, const knowledge *k)
         if (holds && !there) {
             fact *copy = TAKE(&r->scratch, 1, fact);
             *copy = *f;
+            if (r->aged != k->aged) /* what it leads to may be older now */
+                copy->v.set = blur(aTHX_ r, f->v.set);
             copy->next = (fact *)s->facts;
             s->facts = copy;
         }
