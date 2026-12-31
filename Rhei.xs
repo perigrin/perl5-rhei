@@ -449,6 +449,7 @@ typedef struct op_t {
     bool is_plain; /* of a multiconcat: "" . $x */
     /* of a constant: 0, 1 or ", which is the empty string */
     char unit;
+    bool is_vstring; /* of a constant: v5.44 */
     /* of an operand: 0 + $x, who writes this asks for the conversion */
     bool is_meant;
     /* of an argument: it was a string that no test proved to be a number */
@@ -2071,6 +2072,7 @@ copy_op(pTHX_ rhei *r, CV *cv, OP *o, int depth)
             break;
         }
         to->is_number = sv && SvNIOKp(sv);
+        to->is_vstring = sv && SvVOK(sv);
         if (sv && SvROK(sv))
             to->data = keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(sv));
         if (!sv || SvROK(sv) || to->is_ref)
@@ -14769,6 +14771,16 @@ changes_nothing(U16 type, const op_t *with, bool is_right)
     }
 }
 
+/* May this be a version, whose operators are its own? $^V is one, and what may
+ * be any reference is taken for one beside v5.44. */
+static bool
+is_a_version(const rhei *r, const op_t *k, type_t t, const op_t *with)
+{
+    return (with->is_vstring && t & WILD)
+           || (k->var >= 0 && r->vars[k->var].perls
+               && strEQ(r->vars[k->var].name, "$^V"));
+}
+
 static items
 binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
 {
@@ -14806,8 +14818,10 @@ binary(pTHX_ rhei *r, state *s, op_t *o, bool is_string)
     takes(a, o, ta, from_undef ? bad & ~UNDEFS : bad, may);
     takes(b, o, tb, bad, may);
     if (!is_assign) {
-        a->is_meant = changes_nothing(o->type, b, TRUE);
-        b->is_meant = changes_nothing(o->type, a, FALSE);
+        a->is_meant = changes_nothing(o->type, b, TRUE)
+                      || (!is_string && is_a_version(r, b, tb, a));
+        b->is_meant = changes_nothing(o->type, a, FALSE)
+                      || (!is_string && is_a_version(r, a, ta, b));
     }
     if (!is_string)
         converted(aTHX_ r, s, is[1]);
@@ -16510,6 +16524,10 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
     case OP_HELEMEXISTSOR:
         return param_or(aTHX_ r, s, o);
     case OP_SCALAR:
+        /* (a mark is left before the text of a here-document) */
+        if (k && k->sibling && !k->first
+            && (k->type == OP_PUSHMARK || k->type == OP_NULL))
+            k = k->sibling;
         is = op(aTHX_ r, s, k);
         if (s->dead)
             return NOTHING;

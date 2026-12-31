@@ -117,4 +117,13 @@ like said(q{use warnings FATAL => 'all'; sub f ($n) { my $z = 0 + "@ARGV"; retur
 finds 'my $s = @ARGV ? "12" : "abc"; if ($s =~ /' . $_ . ') { my $n = $s * 2 }', '', "$_ finds numbers" for '^\d+$/a', '^[0-9]+$/', '\A-?[0-9]{1,3}\z/', '^[-+]?\d+(?:\.\d+)?$/a', '^([0-9]+)$/', '^[0-9]+\.[0-9]+\Z/';
 like said( 'my $s = @ARGV ? "12" : "abc"; if ($s =~ /' . $_ . ') { my $n = $s * 2 }' ), qr/^possible: Argument \$s isn't numeric/m, "$_ finds more" for '^\d+$/', '^[0-9]*$/', '^[0-9]+$/m', '[0-9]+$/', '^[0-9]+/', '^[0-9]+|x$/';
 
+# A version is an object with operators of its own.
+finds "print 1 if $_;", '', "$_ is no number" for '$^V < v5.13.5', 'v5.13.5 <= $^V', '$^V > "5.8.1"', '($^V <=> v5.8.0) > 0';
+finds 'my $v = $^V; print 1 if $v > v5.8.0; print 2 if version->parse($ARGV[0] // 1) < v1.2.3;', '', 'nor what comes from it';
+finds "my \$n = 5;\nprint 1 if \$n < v5.13.5;", "certain: Argument isn't numeric in numeric lt (<) at FILE line 3.", 'but a number is no version';
+
+# The text of an interpolated here-document stands after a mark.
+finds "my \$i = 'a'; my \$t = $_ <<\"X\"" . ( /printf/ ? ', "k"' : '' ) . ";\n\$i %s\nX\nprint \$t;", '', "$_ of a here-document" for 'sprintf', 'scalar', 'lc', 'length', 'ord', '"b" .', '"b" x length';
+is_types "my \$t = scalar <<\"X\";\n\$0 b\nX\nPROBE(\$t);", { 5 => 'Str' }, 'and it is a string';
+
 done_testing;

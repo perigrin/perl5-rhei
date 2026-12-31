@@ -10,6 +10,8 @@ Revision history for Devel-Rhei
         - With -causes, a class with many methods could end the check with a segmentation fault
         - A method that nothing calls may come after others, which wrote again what an ADJUST block wrote
         - What a test told about a value from outside holds after a call that does not write it
+        - Says no longer that a here-document with a variable in it is undefined after sprintf, lc, scalar and the like
+        - Says no longer that v5.44 is no number beside $^V, or beside another value that may be a version
 
 0.004   not released
         - Compares a string of the program as a whole, also if it has a NUL in it, or a name that is not ASCII
