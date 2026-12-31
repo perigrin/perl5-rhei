@@ -18,6 +18,8 @@ static void cnt_pop(void) { cnt_tick(); cnt_n--; }
 C
 s/(\n[^\n]*\ntake\(pTHX_ chunk)/"\n$clock$1"/se or die "take";
 s/(    b->used \+= size;\n    return \(char \*\)b)/    cnt[cnt_at[cnt_n].c].b += size;\n$1/ or die "bytes";
+s/(\nfind\(const node \*n, atom key\)\n\{\n)/$1    if (cnt_watch && key < cnt_nstamp) cnt_stamp[key] = cnt_serial;\n/ or die "find";
+s/(\nstatic const leaf \*\nfind\(const node)/\nstatic bool cnt_watch; static U32 *cnt_stamp, cnt_nstamp, cnt_serial;$1/ or die "find2";
 # wrappers
 sub wrap { my ($name, $params, $pass, $before, $after, $type) = @_; $type //= 'items';
   s/\n\Q$name\E\(pTHX_ \Q$params\E\)\n(\{.*?\n\}\n)/"\n${name}_x(pTHX_ $params)\n$1\nstatic $type\n$name(pTHX_ $params)\n{\n$before" . ($type eq 'void' ? "    ${name}_x(aTHX_ $pass);\n$after" : "    const $type it = ${name}_x(aTHX_ $pass);\n${after}    return it;\n") . "}\n"/se or die $name }
@@ -26,12 +28,20 @@ my $subs = <<'C';
 static struct { U32 first, settle, follow, shared, calls; double t, w, max_t, max_w, first_t; } cnt_sub[CNT_SUBS];
 static void cnt_before(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o, sub_t *sub);
 static void cnt_after(pTHX_ rhei *r, state *s, const op_t *o, sub_t *sub);
+static bool cnt_is_leaf(rhei *r, sub_t *sub);
+static bool cnt_reads(void) { static int on = -1; if (on < 0) on = getenv("CNT_READS") != NULL; return on; }
+static void cnt_deep(pTHX_ rhei *r, const state *s, const sub_t *sub);
 C
 wrap('read_once', 'rhei *r, sub_t *sub, run *now, frame *up', 'r, sub, now, up', <<'C', <<'C', 'bool');
     const int i = sub->index, kind = !cnt_sub[i].first ? C_FIRST : now->is_read ? C_SHARED : now->nuses == 12345 ? C_SETTLE : C_FOLLOW;
     (kind == C_FIRST ? cnt_sub[i].first++ : kind == C_SETTLE ? cnt_sub[i].settle++ : kind == C_SHARED ? cnt_sub[i].shared++ : cnt_sub[i].follow++);
     cnt_push(kind);
+    state *const began = now->in ? copy_state(aTHX_ r, now->in) : NULL;
+    const bool deep = cnt_reads() && began && !now->is_read && kind != C_SETTLE && cnt_is_leaf(r, sub);
+    if (deep) { const U32 want = r->natoms * 2 + 1024; if (cnt_nstamp < want) { Renew(cnt_stamp, want, U32); Zero(cnt_stamp + cnt_nstamp, want - cnt_nstamp, U32); cnt_nstamp = want; } cnt_serial++; cnt_watch = TRUE; }
 C
+    cnt_watch = FALSE;
+    if (deep && !r->gave_up) cnt_deep(aTHX_ r, began, sub);
     cnt_tick();
     { const double t = cnt_at[cnt_n].t, w = cnt_at[cnt_n].w; cnt_sub[i].t += t; cnt_sub[i].w += w;
       if (kind == C_FIRST) cnt_sub[i].first_t = t;
@@ -40,6 +50,7 @@ C
     cnt_pop();
 C
 s/(\nstatic bool\nread_once_x)/"\n$subs$1"/se or die "subs";
+s/const bool is_shared = is_shared_now\(r, sub\)\s*\|\| \(share && !sub->is_main && !sub->is_done\);/const bool is_shared = !(cnt_reads() && cnt_is_leaf(r, sub)) && (is_shared_now(r, sub) || (share && !sub->is_main && !sub->is_done));/ or die 'leaf shared';
 wrap('read_shared', 'rhei *r, sub_t *sub, run *of', 'r, sub, of', "    cnt_push(C_JOIN);\n", "    cnt_pop();\n", 'void');
 wrap('call_shared', 'rhei *r, state *s, sub_t *sub, int want', 'r, s, sub, want', "    cnt_push(C_STATE);\n", "    cnt_pop();\n");
 s/: of      \? call_again\(aTHX_ r, s, sub, of\)/: of      ? cnt_call_again(aTHX_ r, s, sub, of)/ or die "again";

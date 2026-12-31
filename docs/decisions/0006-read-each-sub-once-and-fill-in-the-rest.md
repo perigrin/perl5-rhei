@@ -30,7 +30,8 @@ differ, this one holds.
 
    A call with a pattern that was there before reads the summary. One with a new pattern has the sub read once more, for that pattern.
 4. **Past a number of patterns, one summary serves the rest.** In it each two holes that may lead to the same thing do, a write to one of them adds to the
-   other and replaces nothing, and both ways of a test are open. That is wider, and never too narrow. The number is chosen from the count in stage 1.
+   other and replaces nothing, and both ways of a test are open. That is wider, and never too narrow. The number is **16**, from
+   [the count of stage 1](../../scripts/count/README.md#the-patterns-of-calls).
 5. **A call is followed as now only where a summary cannot say what happens.** Each such case is named in the code.
 6. **A part of the program that cannot be read still stops the check.** Rhei shows no findings of the rest. This is looked at again after stage 4, as a decision of
    its own.
@@ -79,8 +80,8 @@ Each step leaves the module working. Each new kind of summary is held against fo
 - **There are two ways to answer a call until stage 5,** and they must agree. That is more code at first, in a file of 21,469 lines.
 - **The gain is not known.** If each sub was read once, the 19 files would be at best 6 times faster. Making summaries, filling holes and reading for more than one
   pattern all take from that. Six times may not be enough for each of the 19, as most stop before they are once through their main program.
-- **Point 3 stands on an assumption: that a sub has few patterns.** The count does not say so. It told only two kinds of overlap apart, and did not look at how
-  tests come out. If most subs have many patterns, point 4 answers most calls, and there will be more false "possible" lines. Stage 1 finds out.
+- **Point 3 stood on an assumption: that a sub has few patterns.** The count of stage 1 says that it is so: 77% of the subs have one, and 99.6% have 16 or fewer.
+  This holds only if the types of what comes in stay open in the summary. If they are part of the pattern, there are more: see the count.
 - **`LLVM/Node` needs something else too.** It spends 61% of its time on the arguments of calls, because its sets are very large. It may stop still.
 - Six files stop for other reasons, such as a name that is made at run time. This does nothing for them.
 
