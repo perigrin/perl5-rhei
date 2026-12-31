@@ -733,6 +733,7 @@ typedef struct {
     bool share;
     U8 *enters;  /* that of the shared sub that is read */
     run *writer; /* and that itself */
+    run *open;   /* the innermost reading, of those in one state */
     /* how many calls got what a sub gave to others too, and how many things
      * got older */
     U32 joined, aged;
@@ -2709,6 +2710,9 @@ struct run {
     UV read_at, got_at, gave_at;
     /* one of the same sub, for another context */
     struct run *up;
+    /* what it reads, and the reading that waits for it */
+    const sub_t *sub;
+    struct run *outer;
 };
 
 static items op(pTHX_ rhei *r, state *s, op_t *o);
@@ -7354,6 +7358,7 @@ reached(pTHX_ rhei *r, const state *s, set_t from)
 }
 
 static set_t methods_of_all(pTHX_ rhei *r, state *s, set_t things);
+static void lose_inner(pTHX_ rhei *r, state *s, const sub_t *sub);
 static bool is_shared_now(const rhei *r, const sub_t *sub);
 static items call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want);
 
@@ -7498,6 +7503,7 @@ unseen(pTHX_ rhei *r, state *s, items args, const op_t *o, int want)
         sub->times++;
         (void)run_unseen(aTHX_ r, s, o);
     }
+    lose_inner(aTHX_ r, s, NULL);
     if (want == G_VOID || s->dead || r->gave_up)
         return NOTHING;
     any = content(aTHX_ r, s, WORLD);
@@ -10398,12 +10404,22 @@ static void read_shared(pTHX_ rhei *r, sub_t *sub, run *of);
 
 /* The variables that a sub names as its own lead where they led before the
  * call, but for how old the things are. */
+/* what the variables of a sub led to */
+typedef struct names_t {
+    const sub_t *of;
+    set_t *own;
+    bool is_entered; /* the call may give them other things */
+    struct names_t *next;
+} names;
+
 static void
-name_again(pTHX_ rhei *r, state *s, const sub_t *sub, const set_t *own)
+name_again(pTHX_ rhei *r, state *s, const names *n)
 {
     int i;
-    for (i = 0; i < sub->nowns; i++)
-        put_name(aTHX_ r, s, r->vars[sub->owns[i]].key, blur(aTHX_ r, own[i]));
+    for (; n; n = n->next)
+        for (i = 0; n->is_entered && i < n->of->nowns; i++)
+            put_name(aTHX_ r, s, r->vars[n->of->owns[i]].key,
+                     blur(aTHX_ r, n->own[i]));
 }
 
 /* An inner call of the same sub makes its own variables, and those of this one
@@ -10750,19 +10766,48 @@ read_again(pTHX_ rhei *r, const state *s, UV since)
         }
 }
 
+static void
+lose_own(pTHX_ rhei *r, state *s, const sub_t *sub)
+{
+    int i;
+    state bare = *s;
+    /* (its cells have the names there that they had before they got older) */
+    bare.map = without_leaf(aTHX_ r, bare.map, KEPT);
+    for (i = 0; i < sub->nowns; i++) {
+        const var_t *v = &r->vars[sub->owns[i]];
+        if (!v->seen && !r->atoms[v->own].shown && find(s->map, v->own)
+            && !has_atom(r, name_now(s, v->key), v->own)
+            && !in_use(aTHX_ r, r->atoms[v->own].many ? s : &bare, v->own)) {
+            lose_leaf(aTHX_ r, s, v->own);
+            bare.map = without_leaf(aTHX_ r, s->map, KEPT);
+        }
+    }
+}
+
+/* A call is over. What inner calls of the subs that wait here left is no way
+ * for the variables of the outer ones. sub: another that may wait. */
+static void
+lose_inner(pTHX_ rhei *r, state *s, const sub_t *sub)
+{
+    const run *of;
+    if (sub)
+        lose_own(aTHX_ r, s, sub);
+    for (of = r->open; of; of = of->outer)
+        if (of->sub != sub)
+            lose_own(aTHX_ r, s, of->sub);
+}
+
+
 /* A shared sub is called from state s, where the outer calls are held already.
  */
 static items
 call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
-           const sub_t *of_names, const set_t *own, set_t kept, bool *again)
+           const names *own, set_t kept, bool *again)
 {
     const node *const had = s->map;
     chunk *const top = r->scratch;
     const size_t used = top->used;
     const state before = *of->in;
-    /* (it may have names of its own for the variables of the caller) */
-    const bool is_entered =
-        of_names == sub || of->enters[of_names->index];
     state in, dies;
     undo *mine;
     int i;
@@ -10770,7 +10815,7 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
     Zero(&in, 1, state);
     in.undo = (undo *)of->base;
     in.map = hand_over(aTHX_ r, s, of);
-    if (of_names == sub)
+    if (own->of == sub)
         for (i = 0; i < sub->nowns; i++)
             in.map = without_leaf(aTHX_ r, in.map, r->vars[sub->owns[i]].key);
     if (meet_again(aTHX_ r, &of->in, &in)) {
@@ -10795,8 +10840,7 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
         dies.facts = NULL;
         edit_map(aTHX_ r);
         dies.map = come_back(aTHX_ r, of, had, dies.map);
-        if (is_entered)
-            name_again(aTHX_ r, &dies, of_names, own);
+        name_again(aTHX_ r, &dies, own);
         put_name(aTHX_ r, &dies, KEPT, blur(aTHX_ r, kept));
     }
     if (of->f.out) {
@@ -10804,8 +10848,7 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
         s->facts = NULL;
         edit_map(aTHX_ r);
         s->map = come_back(aTHX_ r, of, had, of->f.out->map);
-        if (is_entered)
-            name_again(aTHX_ r, s, of_names, own);
+        name_again(aTHX_ r, s, own);
         put_name(aTHX_ r, s, KEPT, blur(aTHX_ r, kept));
     }
     r->edits = NULL;
@@ -10817,8 +10860,10 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
         if (of->written[i] == MATCHED)
             r->matched_at = r->now;
     }
-    if (!dies.dead)
+    if (!dies.dead) {
+        lose_inner(aTHX_ r, &dies, sub);
         may_die(aTHX_ r, &dies);
+    }
     if (!of->f.out) { /* it has not come back so far */
         s->dead = TRUE;
         return NOTHING;
@@ -10869,7 +10914,8 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     /* (it calls itself, if it runs now) */
     const sub_t *of_names = sub->run ? sub : r->here;
     state in, *held;
-    set_t *own;
+    names first, *const own = &first, *n;
+    const run *open;
     undo *mine;
     bool is_shared, again;
     int i;
@@ -10881,21 +10927,39 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     for (one = sub->shared; one; one = one->up)
         if (one->is_read)
             of_names = sub;
-    own = TAKE(&r->scratch, of_names->nowns + 1, set_t);
+    first.of = of_names;
+    first.next = NULL;
+    /* those that wait for it have names too */
+    for (open = r->open; open && open != of; open = open->outer) {
+        for (n = own; n && n->of != open->sub; n = n->next)
+            NOOP;
+        if (!n && (!of->enters || of->enters[open->sub->index])) {
+            n = TAKE(&r->scratch, 1, names);
+            n->of = open->sub;
+            n->next = own->next;
+            own->next = n;
+        }
+    }
     of->f.called_again = TRUE;
     if (!of->f.dies && r->catching > 1 && !is_shared)
         of->again = TRUE;
-    if (of_names == sub || of->enters[of_names->index])
-        for (i = 0; i < of_names->nowns; i++)
-            age_own(aTHX_ r, s, of_names->owns[i]);
+    for (n = own; n; n = n->next) {
+        /* (it may have names of its own for the variables of these) */
+        n->is_entered =
+            n->of == sub || !of->enters || of->enters[n->of->index];
+        for (i = 0; n->is_entered && i < n->of->nowns; i++)
+            age_own(aTHX_ r, s, n->of->owns[i]);
+    }
     kept = name_now(s, KEPT);
-    hold_outside(aTHX_ r, s, of, of_names);
-    for (i = 0; i < of_names->nowns; i++)
-        own[i] = name_now(s, r->vars[of_names->owns[i]].key);
+    for (n = own; n; n = n->next) {
+        hold_outside(aTHX_ r, s, of, n->of);
+        n->own = TAKE(&r->scratch, n->of->nowns + 1, set_t);
+        for (i = 0; i < n->of->nowns; i++)
+            n->own[i] = name_now(s, r->vars[n->of->owns[i]].key);
+    }
     if (is_shared) {
         uses(aTHX_ r, of);
-        const items gives = call_apart(aTHX_ r, s, sub, of, of_names, own,
-                                       kept, &again);
+        const items gives = call_apart(aTHX_ r, s, sub, of, own, kept, &again);
         if (!again || r->gave_up)
             return gives;
         *s = was;
@@ -10916,9 +10980,10 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
         state dies = *held;
         dies.undo = mine;
         edit_map(aTHX_ r);
-        name_again(aTHX_ r, &dies, of_names, own);
+        name_again(aTHX_ r, &dies, own);
         put_name(aTHX_ r, &dies, KEPT, blur(aTHX_ r, kept));
         r->edits = NULL;
+        lose_inner(aTHX_ r, &dies, sub);
         may_die(aTHX_ r, &dies);
     }
     /* it has not come back so far */
@@ -10930,7 +10995,7 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     s->undo = mine;
     s->facts = NULL;
     edit_map(aTHX_ r);
-    name_again(aTHX_ r, s, of_names, own);
+    name_again(aTHX_ r, s, own);
     put_name(aTHX_ r, s, KEPT, blur(aTHX_ r, kept));
     r->edits = NULL;
     r->joined_at = ++r->now;
@@ -11010,6 +11075,9 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     now.began = r->now;
     now.up = sub->run;
     sub->run = &now;
+    now.sub = sub;
+    now.outer = r->open;
+    r->open = &now;
     /* it is more than 1 in a sub that is called in an eval */
     if (r->catching)
         r->catching++;
@@ -11019,8 +11087,11 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     if (r->catching)
         r->catching--;
     sub->run = now.up;
-    if (now.f.dies)
+    r->open = now.outer;
+    if (now.f.dies) {
+        lose_inner(aTHX_ r, now.f.dies, sub);
         may_die(aTHX_ r, now.f.dies);
+    }
     if (!now.f.out || r->gave_up) {
         s->dead = TRUE;
         return NOTHING;
@@ -11040,6 +11111,7 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     pin *pins = r->pins;
     U8 *enters = r->enters, *had;
     run *writer = r->writer;
+    run *const open = r->open;
     const U32 nwritten = of->nwritten, nstored = of->nstored;
     if (of->is_read || r->gave_up)
         return;
@@ -11050,6 +11122,8 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     Copy(of->enters, had, r->nsubs, U8);
     r->enters = of->enters;
     r->writer = of;
+    r->open = of;
+    of->sub = sub;
     r->pins = NULL;
     r->catching = 2;
     if (read_once(aTHX_ r, sub, of, NULL) || memNE(had, of->enters, r->nsubs)
@@ -11059,6 +11133,7 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     }
     r->enters = enters;
     r->writer = writer;
+    r->open = open;
     r->catching = catching;
     r->pins = pins;
     of->is_read = FALSE;
@@ -11255,19 +11330,12 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
         return NOTHING;
     HOLD(r, p, &gives, 1);
     unwind(aTHX_ r, s, depth);
-    /* what the inner call left is no way for the variables of this one */
-    if (!is_over)
-        for (v = 0; v < sub->nowns; v++) {
-            const atom own = r->vars[sub->owns[v]].own;
-            if (!r->vars[sub->owns[v]].seen && !r->atoms[own].shown
-                && find(s->map, own) && !in_use(aTHX_ r, s, own))
-                lose_leaf(aTHX_ r, s, own);
-        }
-    LET_GO(r, p);
     if (is_over)
         for (v = 0; v < sub->nowns; v++)
             if (!r->vars[sub->owns[v]].seen)
                 put_name(aTHX_ r, s, r->vars[sub->owns[v]].key, 0);
+    lose_inner(aTHX_ r, s, sub);
+    LET_GO(r, p);
     known_still(aTHX_ r, s, &known);
     return gives;
 }

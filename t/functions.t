@@ -452,4 +452,16 @@ finds <<~'P' . join( "\n", map { "sub deep$_ (\$self) { return " . join( '->', '
     sub deep0 ($self) { $kept = [$self, $kept]; return $self }
     P
 
+# An inner call of a method ends, or dies, before its variable has a value. That is nothing to the outer one.
+for ( [ '$n->name', 'by code that nobody can see' ], [ '$self->esc($n->name)', 'by way of another method' ], [ 'eval { $self->rule($n . 1) }', 'by itself' ] ) {
+    my ( $call, $how ) = @$_;
+    for my $end ( 'die "x"', 'return' ) {
+        is_types <<~"P", { 4 => 'Str' }, "a variable of a method that is called again $how: $end";
+            use experimental 'class';
+            class A { method rule (\$n) { my \$str; $end if \$n eq 'x1'; \$str = lc \$n; $call;
+            PROBE(\$str) } method esc (\$s) { return \$s } method all (\$ir) { for my \$r (\@\$ir) { \$self->rule(\$r) } } }
+            P
+    }
+}
+
 done_testing;

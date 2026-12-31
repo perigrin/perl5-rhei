@@ -199,7 +199,7 @@ causes "BEGIN { our \@a = map { [1] } 1 .. 30_000 } our \@a;\nreset 'z';\nprint 
         "sub f$n { my (\$x, \$y) = \@_; \$h{\$x}{\$y} = [f$next(\$h{\$y}, \$x)] if \$x; for (\@_) { \$h{\$_} = {a => \\\$y, b => \$x}; f$other(\$_, \$y, \$h{\$_}) } return (\\%h, \@_) } "
     } 1 .. 60;
     causes "our \@a; my %h; $large\nf1(\@ARGV);\nsub g { if (\$_[0]) { die 'x';\nreset 'z' }\nfor my \$i (1 .. \$_[1]) { next if \$i;\neval \$i } }\nsub k { g(1); no strict 'refs';\n\$h{a}->(); my \$n = '1'; return eval \$n }",
-        [ 'it takes too long to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'a limit, and what follows';
+        [ 'it takes too much memory to read at FILE line 2', 'no rule for entereval at FILE line 7', 'no rule for reset at FILE line 5', 'no rule for entereval at FILE line 9' ], 'a limit, and what follows';
 
     # An op without a rule in every line, also in code that perl never comes to.
     my $places = <<~'P';
