@@ -732,6 +732,8 @@ typedef struct {
     /* the next call is one of many whose arguments are not known: they are
      * read as one */
     bool share;
+    /* it is one of many that the call may be of */
+    bool is_crowd;
     U8 *enters;  /* that of the shared sub that is read */
     run *writer; /* and that itself */
     run *open;   /* the innermost reading, of those in one state */
@@ -7432,13 +7434,17 @@ static void lose_inner(pTHX_ rhei *r, state *s, const sub_t *sub);
 static bool is_shared_now(const rhei *r, const sub_t *sub);
 static items call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want);
 
+#define MOST_APART 8 /* so many subs that one call may be of have an @_ each */
+
 /* The state of a call that code nobody can read makes, or may make. */
 static void
-call_for_any(pTHX_ rhei *r, state **s, atom a, value_t any, const op_t *o)
+call_for_any(pTHX_ rhei *r, state **s, atom a, value_t any, const op_t *o,
+             bool is_crowd)
 {
     state *turn = copy_state(aTHX_ r, *s);
     const items given = any_number(aTHX_ r, entry_of(any));
     r->share = TRUE;
+    r->is_crowd = is_crowd;
     call_sub(aTHX_ r, turn, a, &given, o, G_LIST);
     meet(aTHX_ r, s, turn);
 }
@@ -7452,7 +7458,7 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
     value_t any;
     U32 i;
     atom a;
-    bool grew;
+    bool grew, is_crowd;
     frame f;
     set_t methods;
     pile cells;
@@ -7461,6 +7467,7 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
     put_value(aTHX_ r, s, WORLD,
               join(aTHX_ r, content(aTHX_ r, s, WORLD), any));
     methods = methods_of_all(aTHX_ r, s, all);
+    is_crowd = r->sets[methods].n > MOST_APART;
     mark_taken(r, all);
     pile_start(&cells);
     a = WORLD; /* (so a write adds) */
@@ -7499,10 +7506,10 @@ run_unseen(pTHX_ rhei *r, state *s, const op_t *o)
         grew = FALSE;
         EACH (r, all, i, a)
             if (r->atoms[a].kind == CODE && !r->gave_up)
-                call_for_any(aTHX_ r, &s, a, any, o);
+                call_for_any(aTHX_ r, &s, a, any, o, is_crowd);
         EACH (r, methods, i, a)
             if (!r->gave_up)
-                call_for_any(aTHX_ r, &s, a, any, o);
+                call_for_any(aTHX_ r, &s, a, any, o, is_crowd);
         meet(aTHX_ r, &s, f.dies);
         grew = meet_again(aTHX_ r, &before, s);
     } while (grew && !r->gave_up);
@@ -11373,8 +11380,9 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
     bool is_over;
     pin p;
     if (args) {
-        /* other subs that this may call get things of their own */
-        const U32 of_sub = ((U32)sub->index + 1) << 8;
+        /* other subs that this may call get things of their own, if there are
+         * few */
+        const U32 of_sub = r->is_crowd ? 1 << 8 : ((U32)sub->index + 2) << 8;
         const atom array = at_op(aTHX_ r, o, ARRAY, of_sub);
         list_t *l = list_of(aTHX_ r, *args);
         U32 i;
@@ -11433,7 +11441,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
          of = of->up)
         NOOP;
     r->places = places;
-    r->share = FALSE;
+    r->share = r->is_crowd = FALSE;
     if (!of && !sub->is_main && !sub->is_done && !is_shared)
         sub->times++;
     /* (else perl made it itself, for a call that has a line) */
@@ -14641,6 +14649,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
             got = unseen(aTHX_ r, way, args, o, want);
         else if (w.at[j].code) {
             r->share = any;
+            r->is_crowd = w.n > MOST_APART;
             got = call_sub(aTHX_ r, way, w.at[j].code, &args, o, want);
         }
         else if (sub) {
@@ -14649,6 +14658,7 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
                 set_autoload(aTHX_ r, way, GvSTASH(CvGV(w.at[j].cv)),
                              w.at[j].as, !by_name);
             r->share = any;
+            r->is_crowd = w.n > MOST_APART;
             got = call_sub(aTHX_ r, way, code_for(aTHX_ r, w.at[j].cv, sub),
                            &args, o, want);
         }
@@ -20040,7 +20050,8 @@ next_part(pTHX_ rhei *r, chunk *top, size_t used)
     drop_shared(r->unseen); /* its states go now */
     r->unseen->times = 0;
     roll_back(r, top, used);
-    r->over = r->is_loose = r->is_late = r->share = r->widen = FALSE;
+    r->over = r->is_loose = r->is_late = r->share = r->is_crowd = r->widen
+        = FALSE;
     r->had_scratch = top ? top->all : 0;
     r->had_memory = r->memory ? r->memory->all : 0;
     r->had_work = r->work;

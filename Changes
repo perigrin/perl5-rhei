@@ -4,6 +4,7 @@ Revision history for Devel-Rhei
         - Reads larger programs: a sub that many calls share is read again only if what it takes, or what its calls give, has changed
         - Reads larger programs: subs that only uncalled code calls share their reading from the start
         - Reads larger classes: the methods that nothing calls share one object of their class, and not one for each
+        - Reads larger programs: a method call that may be of more than 8 subs has one \ for all of them
         - Says no longer that a variable may be undefined because an inner call of the same sub ended before it had a value
         - What a test told about a value from outside holds after a call that does not write it
 
