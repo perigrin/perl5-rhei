@@ -7,8 +7,8 @@ covers:
 
 # Design: two-pass type checking
 
-**This is a proposal, and nothing of it is built.** It needs a decision record before any code. The last two parts, on the first count and on what is
-open, were added after the design was written.
+**This is a proposal, and nothing of it is built.** It needs a decision record before any code. The part on the order of writes, and
+the last two, on the first count and on what is open, were added after the design was written.
 
 ## It works for Rhei, and Rhei already has both hooks
 
@@ -101,6 +101,20 @@ sub cost  ($n)     { return $n * $rate }
 
 A hole read before it's filled means "anything", never "nothing". In Rhei's rules an empty type means that the program never gets there, so an empty hole would hide findings.
 
+### Writes keep their order
+
+**A summary keeps the writes to package variables and fields in order, as a list. It does not join them.** Pass two goes through the list in that order. So
+after `$x = undef; $x = 5; f()`, the sub `f` gets 5 for `$x`, and not "undef or 5". This was decided after the design was written.
+
+The order alone is not enough to be right. The list also needs:
+
+- **Whether each write always happens.** After `if (...) { $x = undef } else { $x = 5 }` the last write in the list is 5, and `$x` may be undef. A write that
+  may not happen adds to what was there. Only one that always happens, to one known thing, replaces it. The writes of a loop may come again.
+- **The calls, at their place between the writes.** A sub that is called there sees what was written before, and its own writes come before the next one.
+- **The places where the sub may die.** An `eval` outside of it sees only the writes up to there.
+
+What has no order is still joined: what handlers and `DESTROY` write, and what code that nobody can see may run at any time.
+
 ### A checker needs more than a compiler does
 
 For a compiler, too wide a type only costs speed. For Rhei it's a false line, or a fault it misses. So a summary also keeps:
@@ -132,7 +146,7 @@ Rhei checks when the main program reaches the hook, just before `CHECK`. Keep th
 1. **Settle the program-wide facts.** Which handlers and `DESTROY` subs exist, what is tied or overloaded, what each `@ISA` holds, and which globs are assigned to.
 1. **Bind the names.** Find the sub, or subs, behind each call. A method of an unknown class may be any method of that name.
 1. **Finish recursive groups.** Subs that call each other go round among themselves until nothing grows.
-1. **Fill the holes.** Start from what is in perl's memory, then add what each call and write puts there, until nothing grows. This still goes round more than once, but over holes and not over the program.
+1. **Fill the holes.** Start from what is in perl's memory, then go through the writes and calls of each summary in their order, until nothing grows. What a sub finds in a package variable or a field when it starts is what is there at its calls, and not every write of the program. This still goes round more than once, but over holes and not over the program.
 1. **List the findings,** from each summary's wants against what its callers give.
 
 ### Code that isn't there yet
@@ -228,11 +242,11 @@ again by the other way.
 
 ## What is still open
 
-1. **Order gets lost for package variables and fields.** A hole that joins every write of the program sees the undef of `$x = undef; $x = 5; f()` too. That
-   gives false "possible" lines that version 5 does not give. Where the caller knows the value, it could give it.
-2. **Stage 4 must also give the same findings on the real programs,** and not only read more files.
-3. **Two arguments are not the only way to one thing.** An argument may lead to what the sub also reaches as a package variable, a capture or a field, as in
+(The order of writes was open too. It is decided now: see "Writes keep their order".)
+
+1. **Stage 4 must also give the same findings on the real programs,** and not only read more files.
+2. **Two arguments are not the only way to one thing.** An argument may lead to what the sub also reaches as a package variable, a capture or a field, as in
    `f(\$main::x)`. The same rule must hold for any two holes. In the hardest files above, 38-87% of the calls write to such a thing, and to follow all of
    them would lose most of the gain there.
-4. **The "few open steps" may be most of a sub,** after a test such as `defined $n` or `ref $x`, or a method call on an argument.
-5. **When part of a program can't be read, does Rhei show what it is sure of?** Today it does not. Keep that rule at least until stage 4 works.
+3. **The "few open steps" may be most of a sub,** after a test such as `defined $n` or `ref $x`, or a method call on an argument.
+4. **When part of a program can't be read, does Rhei show what it is sure of?** Today it does not. Keep that rule at least until stage 4 works.
