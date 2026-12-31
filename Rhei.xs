@@ -767,6 +767,8 @@ typedef struct {
     U32 *seen_sets, seen_sets_size;
     atom some_class; /* what code that nobody can read may bless into */
     HV *asks_for;    /* the globs of `defined &f` */
+    /* counts what happens to the shared runs */
+    UV event;
     /* packages without a sub here, and the first call of one of each */
     HV *not_here;
     /* a place on the stack of C, and how far from it op() may go */
@@ -2700,6 +2702,11 @@ struct run {
     U32 nstored;    /* so many of them got a value, and were not made anew */
     U8 *is_written; /* by the number of the atom. 2: it is one of those */
     U32 cap_is_written;
+    /* a shared one: those that it called when it was read, and when it was
+     * read last, got more, and gave more */
+    struct run **uses;
+    U32 nuses, cap_uses;
+    UV read_at, got_at, gave_at;
     /* one of the same sub, for another context */
     struct run *up;
 };
@@ -10766,8 +10773,10 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
     if (of_names == sub)
         for (i = 0; i < sub->nowns; i++)
             in.map = without_leaf(aTHX_ r, in.map, r->vars[sub->owns[i]].key);
-    if (meet_again(aTHX_ r, &of->in, &in))
+    if (meet_again(aTHX_ r, &of->in, &in)) {
         of->again = TRUE;
+        of->got_at = ++r->event;
+    }
     else if (!before.dead && of->in->map == before.map
              && of->in->undo == before.undo && of->in->facts == before.facts)
         roll_back(r, top, used);
@@ -10818,6 +10827,41 @@ call_apart(pTHX_ rhei *r, state *s, sub_t *sub, run *of,
     return given_by(aTHX_ r, &of->f, of->want);
 }
 
+/* The shared run that is read now calls this one. */
+static void
+uses(pTHX_ rhei *r, run *of)
+{
+    run *const by = r->writer;
+    U32 i;
+    if (!by)
+        return;
+    for (i = 0; i < by->nuses; i++)
+        if (by->uses[i] == of)
+            return;
+    if (by->nuses == by->cap_uses) {
+        run **all;
+        by->cap_uses = by->cap_uses * 2 + 8;
+        all = TAKE(&r->memory, by->cap_uses, run *);
+        if (by->nuses)
+            Copy(by->uses, all, by->nuses, run *);
+        by->uses = all;
+    }
+    by->uses[by->nuses++] = of;
+}
+
+/* Would it give more now? */
+static bool
+is_stale(const run *of)
+{
+    U32 i;
+    if (!of->read_at || of->got_at > of->read_at)
+        return TRUE;
+    for (i = 0; i < of->nuses; i++)
+        if (of->uses[i]->gave_at > of->read_at)
+            return TRUE;
+    return FALSE;
+}
+
 static items
 call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
 {
@@ -10849,6 +10893,7 @@ call_again(pTHX_ rhei *r, state *s, sub_t *sub, run *of)
     for (i = 0; i < of_names->nowns; i++)
         own[i] = name_now(s, r->vars[of_names->owns[i]].key);
     if (is_shared) {
+        uses(aTHX_ r, of);
         const items gives = call_apart(aTHX_ r, s, sub, of, of_names, own,
                                        kept, &again);
         if (!again || r->gave_up)
@@ -10999,6 +11044,7 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     if (of->is_read || r->gave_up)
         return;
     of->is_read = TRUE;
+    of->read_at = ++r->event;
     r->is_late = of->by_late;
     had = TAKE(&r->scratch, r->nsubs, U8);
     Copy(of->enters, had, r->nsubs, U8);
@@ -11007,8 +11053,10 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     r->pins = NULL;
     r->catching = 2;
     if (read_once(aTHX_ r, sub, of, NULL) || memNE(had, of->enters, r->nsubs)
-        || nwritten != of->nwritten || nstored != of->nstored)
+        || nwritten != of->nwritten || nstored != of->nstored) {
         r->shared_grew = TRUE;
+        of->gave_at = ++r->event;
+    }
     r->enters = enters;
     r->writer = writer;
     r->catching = catching;
@@ -19734,7 +19782,7 @@ run_blocks(pTHX_ rhei *r, state *s, AV *blocks)
 }
 
 static void
-read_all_shared(pTHX_ rhei *r)
+read_all_shared(pTHX_ rhei *r, bool all)
 {
     run *of;
     int i;
@@ -19744,7 +19792,10 @@ read_all_shared(pTHX_ rhei *r)
         sub_t *sub =
             r->sub_at[i >= r->nsubs ? i - r->nsubs : r->nsubs - 1 - i];
         for (of = sub->shared; of; of = of->up)
-            read_shared(aTHX_ r, sub, of), sweep(aTHX_ r, NULL);
+            if (all || is_stale(of)) {
+                read_shared(aTHX_ r, sub, of);
+                sweep(aTHX_ r, NULL);
+            }
     }
 }
 
@@ -20016,6 +20067,7 @@ follow(pTHX_ rhei *r)
         r->over = TRUE;
     if (!r->over)
         do {
+            bool all = FALSE;
             r->late_grew = FALSE;
             do {
                 state now;
@@ -20034,7 +20086,7 @@ follow(pTHX_ rhei *r)
                         sweep(aTHX_ r, &now);
                     }
                 read_all_late(aTHX_ r);
-                read_all_shared(aTHX_ r);
+                read_all_shared(aTHX_ r, FALSE);
                 (void)keep_cause(aTHX_ r);
             } while ((r->shared_grew || r->late_grew) && !r->gave_up);
             for (sub = r->subs; sub; sub = sub->next)
@@ -20044,6 +20096,7 @@ follow(pTHX_ rhei *r)
                         && strNE(SvPVX(sub->name), "END"));
             for (pass = 0; pass < 4; pass++)
                 do {
+                    all = pass == 3 && !r->ever_grew && !r->shared_grew;
                     r->ever_grew = r->shared_grew = FALSE;
                     for (sub = r->subs; sub && !r->gave_up; sub = sub->next)
                         if (!sub->is_main && !sub->is_done && !sub->is_module
@@ -20054,9 +20107,12 @@ follow(pTHX_ rhei *r)
                             sweep(aTHX_ r, NULL);
                         }
                     read_all_late(aTHX_ r);
-                    read_all_shared(aTHX_ r);
+                    read_all_shared(aTHX_ r, all);
                     (void)keep_cause(aTHX_ r);
-                } while ((r->ever_grew || r->shared_grew) && !r->gave_up);
+                    /* the last time, all of them give nothing new */
+                } while ((r->ever_grew || r->shared_grew
+                          || (pass == 3 && !all))
+                         && !r->gave_up);
         } while (r->late_grew && !r->gave_up);
     /* another turn comes, with more files */
     if (r->wanted && av_count(r->wanted))
