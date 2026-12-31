@@ -357,13 +357,23 @@ finds <<~'P' . ( "set();\n" x 41 ) . $calls . <<~'P', 'possible: Use of uninitia
     $x = undef; my $ok = f(); my $y = $x + 1;
     P
 
-is_types <<~'P' . ( "outer(); f();\n" x 41 ) . <<~'P', { 47 => 'ArrayRef | Int | Undef, ArrayRef | Int | Undef' }, 'a named sub in a sub that is called often keeps the first of its variables';
+is_types <<~'P' . ( "outer(); f();\n" x 41 ) . <<~'P', { 48 => 'ArrayRef | Int | Undef, ArrayRef | Int | Undef' }, 'a named sub in a sub that is called often keeps the first of its variables';
     no warnings;
-    sub outer { return if !@_; my $x = shift; sub inner { return $x } return inner() }
-    sub f { return if !@_; my $x = shift; state sub g { return $x } return g() }
+    sub none { return } # (a sub that calls another is read for each call)
+    sub outer { return none() if !@_; my $x = shift; sub inner { return $x } return inner() }
+    sub f { return none() if !@_; my $x = shift; state sub g { return $x } return g() }
     P
     outer(1); f(1); my $r = outer([]); my $s = f([]);
     PROBE($r, $s);
+    P
+
+# What an operator cannot use is the same for all calls of its sub, whichever was read last.
+finds <<~'P', '', 'a glob, a pattern, the name of a variable or a blessed glob, and then a reference';
+    our @foo = (1); our $bar = 1; my $q = qr/x/; open my $o, '<', $0; bless $o, 'O';
+    sub f ($h) { my @l = @$h; return } f(*foo); f([1]);
+    sub g ($h) { my $l = $$h; return } g(*bar{SCALAR}); g(\1); g($q); g(\1);
+    sub o ($h) { my $l = $$h; return } o($o); o(\1);
+    { no strict 'refs'; sub n ($h) { my @l = @$h; return } } n("foo"); n([1]);
     P
 
 # Where the program is read in parts, what is kept of a sub for all its calls goes with the part.

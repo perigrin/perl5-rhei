@@ -93,10 +93,31 @@ What the real programs showed, and the tests that were written before them did n
 - What was not written on one way out must stay as the caller has it, and not as the first caller had it.
 - A method of an object that may be any depends on which objects there are. Its summary holds until there is a new one.
 
-For stage 2, these are not in a summary yet:
+### Stage 2, in progress (paused on 2026-12-31)
 
-- what each call reads, which Rhei notes for each place that calls (`note_read`), and the findings that belong to that place;
-- the marks that reading a sub leaves on things, such as that a reference to it was taken.
+A call of a sub that calls nothing now reads the summary, if one fits. This is in the normal build. The build with `-DHOLD_SUMMARIES` reads the summary, follows
+the call too, and compares.
+
+A summary now also has what the sub does that no variable shows:
+
+- what each op read for this caller, and what is wrong with the call;
+- what a thing had for a while, before the sub wrote over it (code that perl may call at any time can see that);
+- what goes to a handler, the patterns that matched, and the objects that got a class;
+- the marks on a thing: a reference to it was taken, it is weak, it cannot be written to.
+
+Three rules came out of the work:
+
+- **A summary lasts until there is news.** News is what Rhei finds out for the whole program, such as that a thing may become undef at any time. Then the summaries
+  that were made before are dropped. This costs about 10% of the calls that a summary answers.
+- **A call that a summary answers does not count for the rule of 40 and 12 calls.** So a sub with few patterns is never shared now.
+- **The wider summary of point 4 is the sharing that was there before.** After 16 summaries each new pattern is followed, and past 40 of those the calls share one state.
+
+The checks on the hard files of Chalk, the other real programs and the modules of perl must still be run again with the last changes, and so must the comparison of the findings with version 5.
+
+The comparison found two errors that the tests did not show:
+
+- A summary did not know that a thing was made weak after it. The type was too narrow. (New in this stage, and never released.)
+- What an operator cannot use was taken from the call that was read last. So `f(*foo); f([1])` gave a "certain" line that is not true. **Version 5 has this error too.**
 
 ## What must stay true
 

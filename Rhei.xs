@@ -454,6 +454,9 @@ typedef struct op_t {
     bool is_meant;
     /* of an argument: it was a string that no test proved to be a number */
     bool is_doubtful;
+    /* an object that comes here once was a reference as the operator wants it
+     */
+    bool is_led;
     /* the texts that it gave so far, if it joins strings that are known */
     set_t made;
 } op_t;
@@ -492,7 +495,8 @@ typedef struct sub_t {
     int times;        /* it was read for a call */
     struct summary *told;
     int ntold;
-    bool has_failed; /* no summary can be made of it */
+    UV told_at; /* the last news when these were made */
+    int nfailed;      /* so often no summary could be made of it */
     run *run;         /* the call of it that is open, or NULL */
     int *sees, nsees; /* the variables of subs around it */
     int *owns, nowns; /* its own */
@@ -749,6 +753,9 @@ typedef struct {
     teller *telling;
     teller *tellers;
     U32 nmade, nheld;
+    /* see fitting. All 0 between two of them */
+    atom *fit_to, *fit_from;
+    U32 cap_fit;
     /* how many calls got what a sub gave to others too, and how many things
      * got older */
     U32 joined, aged;
@@ -2792,8 +2799,30 @@ typedef struct {
     atom a;
     U8 how;
     /* what it was when the sub first came to it */
-    bool many, taken, passed, shown;
+    bool many, taken, passed, shown, weak, fixed, deferred;
+    /* and what it was first at the end */
+    bool gets_taken, gets_weak, gets_fixed, gets_deferred;
+    bool gets_value; /* see stores */
+    const leaf *had; /* all that it had while the sub ran, or NULL */
 } told_t;
+/* What the sub did that no state shows, as it is of its caller or has things
+ * of it. */
+typedef struct {
+    enum {
+        IS_READ_BY,
+        IS_SAID_OF,
+        IS_FINE,
+        HAS_LINE,
+        IS_THROWN,
+        HAS_MATCHED,
+        GETS_CLASS
+    } what;
+    op_t *k;
+    value_t v;
+    SV *text;
+    line_t line;
+    bool any;
+} deed;
 typedef struct summary {
     struct summary *next;
     int want;
@@ -2802,6 +2831,8 @@ typedef struct summary {
     U32 objects; /* how many there were when it looked at them all, or 0 */
     told_t *told; /* in the order of their numbers */
     U32 n;
+    deed *deeds;
+    U32 ndeeds;
     const node *in, *out, *dies;
     bool gives;
     value_t scalar;
@@ -2820,16 +2851,22 @@ struct teller {
     U32 *at, cap_at;
     told_t *told;
     U32 n, cap;
+    deed *deeds;
+    U32 ndeeds, cap_deeds;
 };
 
-/* Each summary is held against following the call, and is not used: perl
- * Makefile.PL DEFINE=-DHOLD_SUMMARIES */
+/* Each summary is held against following the call too: perl Makefile.PL
+ * DEFINE=-DHOLD_SUMMARIES */
 #ifdef HOLD_SUMMARIES
 #define HOLDS TRUE
 #else
 #define HOLDS FALSE
 #endif
+#ifndef MOST_SUMMARIES /* (DEFINE=-DMOST_SUMMARIES=0 follows each call) */
 #define MOST_SUMMARIES 16
+#endif
+/* a sub of which that often none could be made gets none */
+#define MOST_FAILS 4
 
 static items op(pTHX_ rhei *r, state *s, op_t *o);
 
@@ -2870,6 +2907,11 @@ tell(const rhei *r, atom a, U8 how)
         it->taken = r->atoms[a].taken;
         it->passed = r->atoms[a].passed;
         it->shown = r->atoms[a].shown;
+        it->weak = r->atoms[a].weak;
+        it->fixed = r->atoms[a].fixed;
+        it->deferred = r->atoms[a].deferred;
+        it->gets_value = FALSE;
+        it->had = NULL;
     }
     t->told[t->at[a] - 1].how |= how;
 }
@@ -2878,6 +2920,55 @@ static bool
 was_told(const teller *t, atom a, U8 how)
 {
     return a < t->cap_at && t->at[a] && t->told[t->at[a] - 1].how & how;
+}
+
+static const leaf *meet_leaves(pTHX_ rhei *r, const leaf *a, const leaf *b);
+
+/* It has this leaf, for a while at least. */
+static void
+tell_had(pTHX_ rhei *r, const leaf *l)
+{
+    teller *const t = r->telling;
+    const bool grew = r->grew, widen = r->widen;
+    told_t *it;
+    if (t->fails)
+        return;
+    tell(r, l->node.key, WAS_WRITTEN);
+    it = &t->told[t->at[l->node.key] - 1];
+    r->widen = FALSE;
+    r->telling = NULL;
+    it->had = it->had ? meet_leaves(aTHX_ r, it->had, l) : l;
+    r->telling = t;
+    r->grew = grew;
+    r->widen = widen;
+}
+
+static void
+tell_deed(pTHX_ rhei *r, int what, op_t *k, value_t v, SV *text, line_t line,
+          bool any)
+{
+    teller *const t = r->telling;
+    deed *d;
+    U32 i;
+    if (!t || t->fails)
+        return;
+    if (what == IS_READ_BY)
+        for (i = 0; i < t->ndeeds; i++)
+            if (t->deeds[i].what == IS_READ_BY && t->deeds[i].k == k) {
+                t->deeds[i].v.type |= v.type;
+                return;
+            }
+    if (t->ndeeds == t->cap_deeds) {
+        t->cap_deeds = t->cap_deeds * 2 + 16;
+        Renew(t->deeds, t->cap_deeds, deed);
+    }
+    d = &t->deeds[t->ndeeds++];
+    d->what = what;
+    d->k = k;
+    d->v = v;
+    d->text = text ? keep_text(aTHX_ r, newSVsv(text)) : NULL;
+    d->line = line;
+    d->any = any;
 }
 
 /* It was looked for, and l was found. */
@@ -2906,7 +2997,7 @@ static const leaf *
 leaf_at(const rhei *r, const state *s, atom key)
 {
     const leaf *l = find(s->map, key);
-    if (HOLDS && r->telling)
+    if (r->telling)
         tell_read(r, key, l, WAS_READ);
     return l;
 }
@@ -3178,7 +3269,7 @@ only(pTHX_ rhei *r, const node *n)
 {
     if (!n)
         return NULL;
-    if (HOLDS && r->telling && !n->bit) {
+    if (r->telling && !n->bit) {
         tell_read(r, n->key, (const leaf *)n, WAS_READ);
         tell_read(r, n->key, NULL, WAS_READ);
     }
@@ -3223,7 +3314,7 @@ meet_maps(pTHX_ rhei *r, const node *a, const node *b)
     if (a->bit == b->bit && a->key == b->key) {
         const node *zero, *one;
         if (!a->bit) {
-            if (HOLDS && r->telling) {
+            if (r->telling) {
                 tell_read(r, a->key, (const leaf *)a, WAS_READ);
                 tell_read(r, a->key, (const leaf *)b, WAS_READ);
             }
@@ -3431,7 +3522,7 @@ static void
 wrote(pTHX_ rhei *r, atom key)
 {
     run *of = r->writer;
-    if (HOLDS && r->telling)
+    if (r->telling)
         tell(r, key, WAS_WRITTEN);
     if (!of)
         return;
@@ -3456,6 +3547,10 @@ stores(pTHX_ rhei *r, atom key)
 {
     run *of = r->writer;
     r->atoms[key].stored = r->now;
+    if (r->telling && !r->telling->fails) {
+        tell(r, key, WAS_WRITTEN);
+        r->telling->told[r->telling->at[key] - 1].gets_value = TRUE;
+    }
     if (!of)
         return;
     wrote(aTHX_ r, key);
@@ -3487,6 +3582,8 @@ note(pTHX_ rhei *r, const leaf *l)
         Zero(r->ever + was, r->cap_ever - was, const leaf *);
     }
     written_now(aTHX_ r, key);
+    if (r->telling)
+        tell_had(aTHX_ r, l);
     if (r->ever[key]) {
         r->grew = r->widen = FALSE;
         r->ever[key] = meet_leaves(aTHX_ r, r->ever[key], l);
@@ -3759,7 +3856,7 @@ leaf_for(pTHX_ rhei *r, const state *s, atom key, U8 how)
     leaf *l = TAKE(&r->scratch, 1, leaf);
     if (old)
         *l = *old;
-    if (HOLDS && r->telling && s && how)
+    if (r->telling && s && how)
         tell_read(r, key, old, how);
     l->node.key = key;
     return l;
@@ -4328,16 +4425,20 @@ age(pTHX_ rhei *r, state *s, atom a)
     r->telling = telling;
     /* what the sub wrote is that of the older one now. What it did not write
      * gets older in the state of each caller */
-    if (HOLDS && telling) {
+    if (telling) {
         const U32 n = telling->n;
         for (i = 0; i < n; i++) {
             const atom was = telling->told[i].a;
+            const leaf *l;
             atom is;
             if (!(telling->told[i].how & WAS_WRITTEN))
                 continue;
             is = aged(aTHX_ r, &g, was);
             if (is != was)
                 tell(r, is, WAS_WRITTEN | WAS_READ);
+            l = find(s->map, is);
+            if (l)
+                tell_had(aTHX_ r, l);
         }
         telling->aged = TRUE;
     }
@@ -4608,7 +4709,7 @@ in_use(pTHX_ rhei *r, const state *s, atom a)
     r->telling = NULL;
     is = is_led_to(aTHX_ r, s, a);
     r->telling = telling;
-    if (HOLDS && telling) /* it depends on the whole state. See make */
+    if (telling) /* it depends on the whole state. See make */
         telling->fails = TRUE;
     return is;
 }
@@ -4662,8 +4763,7 @@ make(pTHX_ rhei *r, state *s, atom a)
         const bool is_used = (r->atoms[a].taken || r->pins)
                              && find(s->map, a) && in_use(aTHX_ r, s, a);
         const bool is_first =
-            HOLDS && telling
-            && !was_told(telling, a, WAS_IN_USE | WAS_IDLE | WAS_GONE);
+            telling && !was_told(telling, a, WAS_IN_USE | WAS_IDLE | WAS_GONE);
         if (is_first) {
             state in = *s;
             in.map = telling->in;
@@ -4679,7 +4779,7 @@ make(pTHX_ rhei *r, state *s, atom a)
                             : WAS_GONE);
         }
         r->telling = telling;
-        if (is_used && HOLDS && telling && was_told(telling, a, WAS_IN_USE))
+        if (is_used && telling && was_told(telling, a, WAS_IN_USE))
             age_told(aTHX_ r, s, a, is_first);
         else if (is_used)
             age(aTHX_ r, s, a);
@@ -4990,7 +5090,7 @@ leave_to(pTHX_ rhei *r, frame *f, state **way, const state *s)
     state copy;
     if (s->dead)
         return;
-    if (HOLDS && r->telling) {
+    if (r->telling) {
         const frame *in = r->frame;
         while (in && in != f && in != r->telling->frame)
             in = in->up;
@@ -6371,6 +6471,7 @@ static void
 note_read(pTHX_ rhei *r, op_t *k, type_t t)
 {
     struct read *of = k->reads;
+    tell_deed(aTHX_ r, IS_READ_BY, k, of_type(t), NULL, 0, FALSE);
     if (!r->caller
         || !(k->type == OP_PADSV || k->type == OP_AELEM
              || k->type == OP_SHIFT)) {
@@ -7355,10 +7456,10 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v,
 {
     value_t fits;
     set_t to = led_to(aTHX_ r, v, kind, &fits);
-    const bool by_name =
-        v.type & (TEXTS & ~GLOB)
-        && (o->type == OP_RV2CV || !(o->private & HINT_STRICT_REFS));
-    takes(k, o, look(r, s, v), KNOWN | UNDEFS | TEXTS, 0);
+    const bool may_name =
+        o->type == OP_RV2CV || !(o->private & HINT_STRICT_REFS);
+    const bool by_name = v.type & (TEXTS & ~GLOB) && may_name;
+    const bool by_ref = kind == CELL || (kind == CODE && o->type == OP_RV2CV);
     U32 i;
     atom a;
     bool is_glob = v.type & (GREF | GLOB);
@@ -7366,10 +7467,17 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v,
     EACH (r, v.set, i, a)
         if (r->atoms[a].kind == GLOB_)
             is_glob = TRUE;
-    k->bad &= ~kind_as_type(kind);
+    k->is_led = k->is_led || (by_ref && is_glob)
+                || (kind == CELL && look(r, s, v) & QR_);
+    /* (the same for each call, as those before had other things here) */
+    takes(k, o, look(r, s, v),
+          (KNOWN | UNDEFS | TEXTS)
+              & ~(kind_as_type(kind) | GLOB | (by_ref ? GREF : NONE)
+                  | (kind == CELL ? QR_ : NONE) | (k->is_led ? OBJ : NONE)
+                  | (may_name ? TEXTS : NONE)),
+          0);
     /* $$re is the pattern itself */
     if (kind == CELL && look(r, s, v) & QR_) {
-        k->bad &= ~(QR_ | OBJ);
         to = both(aTHX_ r, to, just(aTHX_ r, WORLD));
         if (!is_glob && !by_name)
             return to;
@@ -7377,8 +7485,6 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v,
     /* a glob has things of each kind, but a reference to one is no reference
      * to them */
     if (is_glob || by_name) {
-        const bool by_ref =
-            kind == CELL || (kind == CODE && o->type == OP_RV2CV);
         const char sigil = kind == CELL    ? '$'
                            : kind == ARRAY ? '@'
                            : kind == HASH  ? '%'
@@ -7386,8 +7492,6 @@ followed(pTHX_ rhei *r, state *s, op_t *o, op_t *k, items is, value_t v,
         value_t those = limit(
             aTHX_ r, v, ~(type_t)(WILD | (by_name ? NONE : TEXTS & ~GLOB)));
         set_t globs;
-        k->bad &=
-            ~((by_ref ? GREF | OBJ : NONE) | GLOB | (by_name ? TEXTS : NONE));
         /* ${\*x} is *x, not $x */
         if (kind == CELL)
             EACH (r, v.set, i, a)
@@ -11460,13 +11564,16 @@ stands_for(pTHX_ rhei *r, fitting *f, atom a, atom b)
         return f->to[a] == b;
     was = told_of(f->of, a);
     if (was ? was->many != u->many || was->passed != u->passed
+                  || was->weak != u->weak || was->fixed != u->fixed
+                  || was->deferred != u->deferred
                   || (u->taken && !was->taken) || (u->shown && !was->shown)
             : t->many != u->many || t->passed != u->passed
+                  || t->weak != u->weak || t->fixed != u->fixed
+                  || t->deferred != u->deferred
                   || (t->many && f->of->many_turn != r->many_turn))
         return FALSE;
     if (a != b) {
-        if (t->how != u->how || t->kind != u->kind || t->fixed != u->fixed
-            || t->weak != u->weak || t->deferred != u->deferred
+        if (t->how != u->how || t->kind != u->kind
             || t->is_stash != u->is_stash || t->of_sig != u->of_sig
             || t->leaked != u->leaked || t->made_late != u->made_late)
             return FALSE;
@@ -11641,14 +11748,36 @@ call_fits(pTHX_ rhei *r, fitting *f)
     }
 }
 
+/* A leaf of the summary, with the things of this call. */
+static const leaf *
+its_leaf(pTHX_ rhei *r, const fitting *f, const leaf *l, atom key)
+{
+    leaf *to = TAKE(&r->scratch, 1, leaf);
+    U32 k;
+    *to = *l;
+    to->node.key = key;
+    to->v.set = its_set(aTHX_ r, f, l->v.set);
+    to->bound = its_set(aTHX_ r, f, l->bound);
+    if (l->shape) {
+        shape *new = new_shape(aTHX_ r, l->shape->n);
+        for (k = 0; k < new->n; k++) {
+            new->at[k].part = l->shape->at[k].part;
+            new->at[k].cells = its_set(aTHX_ r, f, l->shape->at[k].cells);
+        }
+        new->rest = its_set(aTHX_ r, f, l->shape->rest);
+        to->shape = new;
+    }
+    return to;
+}
+
 /* What that call leaves, on one way out. NULL: it does not fit after all. */
-static const node *
+static state *
 left_by(pTHX_ rhei *r, const fitting *f, const node *out)
 {
     const summary *m = f->of;
     const node *map;
     state in = *f->s;
-    U32 i, k;
+    U32 i;
     in.facts = NULL;
     for (i = 0; i < m->n; i++) {
         const leaf *mark =
@@ -11668,7 +11797,6 @@ left_by(pTHX_ rhei *r, const fitting *f, const node *out)
             return NULL;
     for (i = 0; i < m->n; i++) {
         const leaf *l;
-        leaf *to;
         atom key;
         if (!(m->told[i].how & WAS_WRITTEN))
             continue;
@@ -11681,41 +11809,108 @@ left_by(pTHX_ rhei *r, const fitting *f, const node *out)
             map = without_leaf(aTHX_ r, map, key);
             continue;
         }
-        to = TAKE(&r->scratch, 1, leaf);
-        *to = *l;
-        to->node.key = key;
-        to->v.set = its_set(aTHX_ r, f, l->v.set);
-        to->bound = its_set(aTHX_ r, f, l->bound);
-        if (l->shape) {
-            shape *new = new_shape(aTHX_ r, l->shape->n);
-            for (k = 0; k < new->n; k++) {
-                new->at[k].part = l->shape->at[k].part;
-                new->at[k].cells = its_set(aTHX_ r, f, l->shape->at[k].cells);
-            }
-            new->rest = its_set(aTHX_ r, f, l->shape->rest);
-            to->shape = new;
-        }
-        map = with_leaf(aTHX_ r, map,
-                        r->nlate ? with_late(aTHX_ r, to) : to);
+        l = its_leaf(aTHX_ r, f, l, key);
+        map = with_leaf(aTHX_ r, map, r->nlate ? with_late(aTHX_ r, l) : l);
     }
-    return map;
+    in.map = map;
+    return copy_state(aTHX_ r, &in);
+}
+
+static void
+look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any);
+static void complain_of_call(pTHX_ rhei *r, SV *why, bool has_line);
+static void call_is_fine(pTHX_ rhei *r);
+static void call_has_line(pTHX_ rhei *r, line_t line);
+static void throw(pTHX_ rhei * r, value_t v);
+
+/* What the call does to all that is not in its state. */
+static void
+do_again(pTHX_ rhei *r, const fitting *f)
+{
+    const summary *m = f->of;
+    state s = *f->s;
+    U32 i;
+    if (r->pins || r->writer) /* what is held gets older too */
+        for (i = 0; i < m->n; i++)
+            if (m->told[i].how & WAS_IN_USE) {
+                const atom mark = mark_of(aTHX_ r, m->told[i].a);
+                if ((m->out && find(m->out, mark))
+                    || (m->dies && find(m->dies, mark)))
+                    age(aTHX_ r, &s, m->told[i].a);
+            }
+    s.map = NULL;
+    for (i = 0; i < m->n; i++) {
+        const told_t *t = &m->told[i];
+        atom a;
+        if (!(t->how & WAS_WRITTEN) && !t->gets_taken && !t->gets_weak
+            && !t->gets_fixed && !t->gets_deferred)
+            continue;
+        a = its(aTHX_ r, f, t->a);
+        r->atoms[a].taken = r->atoms[a].taken || t->gets_taken;
+        r->atoms[a].fixed = r->atoms[a].fixed || t->gets_fixed;
+        r->atoms[a].deferred = r->atoms[a].deferred || t->gets_deferred;
+        if (t->gets_weak && !r->atoms[a].weak)
+            r->atoms[a].weak = r->shared_grew = news(r);
+        if (!(t->how & WAS_WRITTEN))
+            continue;
+        if (t->had)
+            put(aTHX_ r, &s, its_leaf(aTHX_ r, f, t->had, a));
+        written_now(aTHX_ r, a);
+        if (t->gets_value)
+            stores(aTHX_ r, a);
+        if (a == MATCHED)
+            r->matched_at = r->now;
+    }
+    for (i = 0; i < m->ndeeds; i++) {
+        const deed *d = &m->deeds[i];
+        value_t v = d->v;
+        v.set = its_set(aTHX_ r, f, v.set);
+        switch (d->what) {
+        case IS_READ_BY:
+            note_read(aTHX_ r, d->k, v.type);
+            break;
+        case IS_SAID_OF:
+            complain_of_call(aTHX_ r, d->text, d->any);
+            break;
+        case IS_FINE:
+            call_is_fine(aTHX_ r);
+            break;
+        case HAS_LINE:
+            call_has_line(aTHX_ r, d->line);
+            break;
+        case IS_THROWN:
+            throw(aTHX_ r, v);
+            break;
+        case HAS_MATCHED:
+            d->k->matched = both(aTHX_ r, d->k->matched, v.set);
+            break;
+        case GETS_CLASS:
+            look_at_class(aTHX_ r, &s, d->text, v.set, d->any);
+        }
+    }
 }
 
 /* What a call gives and leaves, as a summary has it. */
 typedef struct {
     const summary *of; /* or NULL */
-    const node *out, *dies;
+    state *out, *dies;
     value_t scalar;
     list_t *list;
 } told_call;
 
 static told_call
-ask_summaries(pTHX_ rhei *r, const state *s, const sub_t *sub, int want)
+ask_summaries(pTHX_ rhei *r, const state *s, sub_t *sub, int want)
 {
     told_call is;
     const summary *m;
-    U32 i, k;
+    U32 k;
     Zero(&is, 1, told_call);
+    /* what holds for the whole program may be another now */
+    if (sub->told_at != r->news_at) {
+        sub->told = NULL;
+        sub->ntold = 0;
+        sub->told_at = r->news_at;
+    }
     for (m = sub->told; m && !is.of; m = m->next) {
         fitting f;
         if (m->want != want || m->places != r->places
@@ -11728,13 +11923,20 @@ ask_summaries(pTHX_ rhei *r, const state *s, const sub_t *sub, int want)
         f.sub = sub;
         f.s = s;
         f.size = r->natoms;
-        Newxz(f.to, f.size, atom);
-        Newxz(f.from, f.size, atom);
+        if (f.size > r->cap_fit) {
+            const U32 was = r->cap_fit;
+            r->cap_fit = f.size * 2;
+            Renew(r->fit_to, r->cap_fit, atom);
+            Renew(r->fit_from, r->cap_fit, atom);
+            Zero(r->fit_to + was, r->cap_fit - was, atom);
+            Zero(r->fit_from + was, r->cap_fit - was, atom);
+        }
+        f.to = r->fit_to;
+        f.from = r->fit_from;
         if (call_fits(aTHX_ r, &f)) {
-            /* (what this does to the rest of r is done by the call too) */
+            /* (what is not in the state comes after it is sure) */
             pin *const pins = r->pins;
             run *const writer = r->writer;
-            const U32 had = r->aged;
             r->pins = NULL;
             r->writer = NULL;
             if (m->out)
@@ -11743,9 +11945,11 @@ ask_summaries(pTHX_ rhei *r, const state *s, const sub_t *sub, int want)
                 is.dies = left_by(aTHX_ r, &f, m->dies);
             r->pins = pins;
             r->writer = writer;
-            r->aged = had;
-            if ((!m->out || is.out) && (!m->dies || is.dies))
+            if ((!m->out || is.out) && (!m->dies || is.dies)) {
                 is.of = m;
+                do_again(aTHX_ r, &f);
+            }
+            r->nheld += is.of != NULL;
             is.scalar = m->scalar;
             is.scalar.set = its_set(aTHX_ r, &f, m->scalar.set);
             if (m->list) {
@@ -11759,9 +11963,12 @@ ask_summaries(pTHX_ rhei *r, const state *s, const sub_t *sub, int want)
                 }
             }
         }
-        (void)pile_done(aTHX_ r, &f.done);
-        Safefree(f.to);
-        Safefree(f.from);
+        for (k = 0; k < f.done.n; k++) {
+            f.from[f.to[f.done.at[k]]] = 0;
+            f.to[f.done.at[k]] = 0;
+        }
+        if (f.done.at != f.done.few)
+            Safefree(f.done.at);
     }
     return is;
 }
@@ -11788,7 +11995,7 @@ start_telling(pTHX_ rhei *r, const state *s, const frame *f)
     t->in = s->map;
     t->frame = f;
     t->fails = t->aged = FALSE;
-    t->objects = 0;
+    t->objects = t->ndeeds = 0;
     r->telling = t;
 }
 
@@ -11813,6 +12020,7 @@ keep_summary(pTHX_ rhei *r, sub_t *sub, const frame *f, int want)
 {
     const teller *t = r->telling;
     summary *m;
+    U32 i;
     m = TAKE(&r->scratch, 1, summary);
     m->want = want;
     m->places = f->places;
@@ -11823,10 +12031,22 @@ keep_summary(pTHX_ rhei *r, sub_t *sub, const frame *f, int want)
     m->n = t->n;
     m->told = TAKE(&r->scratch, t->n + 1, told_t);
     Copy(t->told, m->told, t->n, told_t);
+    for (i = 0; i < t->n; i++) {
+        told_t *it = &m->told[i];
+        const atom_t *a = &r->atoms[it->a];
+        it->gets_taken = !it->taken && a->taken;
+        it->gets_weak = !it->weak && a->weak;
+        it->gets_fixed = !it->fixed && a->fixed;
+        it->gets_deferred = !it->deferred && a->deferred;
+    }
+    m->ndeeds = t->ndeeds;
+    m->deeds = TAKE(&r->scratch, t->ndeeds + 1, deed);
+    Copy(t->deeds, m->deeds, t->ndeeds, deed);
     qsort(m->told, m->n, sizeof(told_t), by_number);
     m->in = t->in;
     m->out = f->out ? f->out->map : NULL;
     m->dies = f->dies ? f->dies->map : NULL;
+    m->gives = f->gives;
     m->scalar = f->scalar;
     m->list = f->list;
     m->next = sub->told;
@@ -11837,7 +12057,7 @@ keep_summary(pTHX_ rhei *r, sub_t *sub, const frame *f, int want)
 
 /* Is what the call did inside of what the summary says? */
 static bool
-is_inside(pTHX_ rhei *r, const node *said, const state *did)
+is_inside(pTHX_ rhei *r, const state *said, const state *did)
 {
     const bool grew = r->grew;
     bool is;
@@ -11846,26 +12066,168 @@ is_inside(pTHX_ rhei *r, const node *said, const state *did)
     if (!said)
         return FALSE;
     r->grew = FALSE;
-    (void)meet_maps(aTHX_ r, said, did->map);
+    (void)meet_maps(aTHX_ r, said->map, did->map);
     is = !r->grew;
     r->grew = grew;
     return is;
 }
 
+/* What a sub may change besides its state, to see if the summary said it. */
+typedef struct {
+    atom_t *atoms;
+    U32 natoms;
+    atom *ops;
+    UV now, news_at, matched_at;
+    U32 nops;
+    bool ever_grew;
+} surroundings;
+
+static UV
+sum_up(const void *of, size_t n, UV h)
+{
+    const U8 *at = (const U8 *)of;
+    while (n--)
+        h = (h ^ *at++) * 1099511628211U;
+    return h;
+}
+
+/* Each op of the sub, with what it reads for each call. */
 static void
-hold_to(pTHX_ rhei *r, const sub_t *sub, const told_call *is, const frame *f)
+sum_ops(pTHX_ const op_t *o, pile *to)
+{
+    for (; o; o = o->sibling) {
+        op_t copy = *o;
+        const struct read *of;
+        UV h;
+        atom two[2];
+        copy.reads = NULL;
+        h = sum_up(&copy, sizeof(op_t), 14695981039346656037U);
+        for (of = o->reads; of; of = of->next) {
+            h = sum_up(&of->call, sizeof(of->call), h);
+            h = sum_up(&of->has, sizeof(of->has), h);
+        }
+        two[0] = (atom)h;
+        two[1] = o->line;
+        pile_on(aTHX_ to, two, 2);
+        sum_ops(aTHX_ o->first, to);
+    }
+}
+
+static void
+look_around(pTHX_ rhei *r, const sub_t *sub, surroundings *w)
+{
+    pile ops;
+    pile_start(&ops);
+    sum_ops(aTHX_ sub->tree, &ops);
+    if (r->caller) {
+        op_t copy = *r->caller;
+        copy.sibling = copy.first = NULL;
+        copy.reads = NULL;
+        sum_ops(aTHX_ &copy, &ops);
+    }
+    w->nops = ops.n;
+    Newx(w->ops, ops.n, atom);
+    Copy(ops.at, w->ops, ops.n, atom);
+    if (ops.at != ops.few)
+        Safefree(ops.at);
+    w->natoms = r->natoms;
+    Newx(w->atoms, w->natoms, atom_t);
+    Copy(r->atoms, w->atoms, w->natoms, atom_t);
+    w->now = r->now;
+    w->news_at = r->news_at;
+    w->matched_at = r->matched_at;
+    w->ever_grew = r->ever_grew;
+    r->ever_grew = FALSE;
+}
+
+/* What the call changed that the summary did not, or NULL. began: when the
+ * call did. */
+static const char *
+what_changed(pTHX_ rhei *r, const sub_t *sub, surroundings *w, UV began)
+{
+    surroundings is;
+    const char *what = NULL;
+    U32 i;
+    if (r->ever_grew)
+        what = "all that anything had";
+    r->ever_grew = r->ever_grew || w->ever_grew;
+    if (r->news_at != w->news_at)
+        what = "the news";
+    if (r->matched_at > began && w->matched_at <= began)
+        what = "the last match";
+    for (i = 0; i < w->natoms; i++) {
+        const atom_t *a = &w->atoms[i], *b = &r->atoms[i];
+        if (a->taken != b->taken || a->shown != b->shown
+            || a->passed != b->passed || a->weak != b->weak
+            || a->deferred != b->deferred || a->of_sig != b->of_sig
+            || a->fixed != b->fixed || a->leaked != b->leaked)
+            what = "what is said of a thing";
+        if ((b->touched > began && a->touched <= began)
+            || (b->stored > began && a->stored <= began))
+            what = "when a thing was written";
+    }
+    {
+        const bool grew = r->ever_grew;
+        look_around(aTHX_ r, sub, &is);
+        r->ever_grew = grew;
+    }
+    for (i = 0; i < w->nops && i < is.nops; i++)
+        if (w->ops[i] != is.ops[i])
+            what = "what is said of an op";
+    Safefree(w->ops);
+    Safefree(w->atoms);
+    Safefree(is.ops);
+    Safefree(is.atoms);
+    return what;
+}
+
+static void
+hold_to(pTHX_ rhei *r, const sub_t *sub, const told_call *is, const frame *f,
+        surroundings *before, UV began)
 {
     const value_t all = join(aTHX_ r, is->scalar, f->scalar);
-    r->nheld++;
+    const char *what = what_changed(aTHX_ r, sub, before, began);
     if (!is_inside(aTHX_ r, is->out, f->out)
         || !is_inside(aTHX_ r, is->dies, f->dies)
         || all.type != is->scalar.type || all.set != is->scalar.set
+        || (f->gives && !is->of->gives)
         || (f->list
             && (!is->list
                 || !same_list(is->list,
                               list_join(aTHX_ r, is->list, f->list)))))
-        give_up(aTHX_ r, "a summary of %s that does not hold",
-                SvPV_nolen(sub->full));
+        what = "what it leaves";
+    if (what)
+        give_up(aTHX_ r, "a summary of %s that does not hold: %s",
+                SvPV_nolen(sub->full), what);
+}
+
+/* May this call have a summary? */
+static bool
+is_told(const rhei *r, const sub_t *sub)
+{
+    return !sub->is_main && !r->is_late && !r->is_loose && !r->apart
+           && sub->nfailed < MOST_FAILS;
+}
+
+static items
+use_summary(pTHX_ rhei *r, state *s, sub_t *sub, const told_call *is, int want)
+{
+    frame f;
+    if (is->dies) {
+        lose_inner(aTHX_ r, is->dies, sub);
+        may_die(aTHX_ r, is->dies);
+    }
+    if (!is->out) {
+        s->dead = TRUE;
+        return NOTHING;
+    }
+    Zero(&f, 1, frame);
+    f.places = r->places;
+    f.gives = is->of->gives;
+    f.scalar = is->scalar;
+    f.list = is->list;
+    *s = *is->out;
+    return given_by(aTHX_ r, &f, want);
 }
 
 /* Reads a sub from the state s on. The names of its arguments are there
@@ -11876,6 +12238,7 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     run now;
     bool grew;
     told_call is;
+    surroundings before;
     teller *const outer = r->telling;
     if (r->depth >= DEEPEST_CALL) {
         give_up(aTHX_ r, "calls are nested too deeply");
@@ -11896,9 +12259,19 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     now.sub = sub;
     now.outer = r->open;
     r->open = &now;
-    if (HOLDS && !sub->is_main && !r->is_late && !r->is_loose && !r->apart) {
+    if (is_told(r, sub)) {
         is = ask_summaries(aTHX_ r, s, sub, want);
-        if (!is.of && sub->ntold < MOST_SUMMARIES)
+        if (is.of && sub->times) /* only what was read counts */
+            sub->times--;
+        if (is.of && !HOLDS) {
+            r->telling = outer;
+            sub->run = now.up;
+            r->open = now.outer;
+            return use_summary(aTHX_ r, s, sub, &is, want);
+        }
+        if (is.of)
+            look_around(aTHX_ r, sub, &before);
+        else if (sub->ntold < MOST_SUMMARIES)
             start_telling(aTHX_ r, s, &now.f);
     }
     /* it is more than 1 in a sub that is called in an eval */
@@ -11909,9 +12282,9 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     while (!r->gave_up && (now.again || (now.f.called_again && grew)));
     if (r->catching)
         r->catching--;
-    if (HOLDS && r->telling) {
+    if (r->telling) {
         if (r->telling->fails)
-            sub->has_failed = TRUE;
+            sub->nfailed++;
         else if (!r->gave_up)
             keep_summary(aTHX_ r, sub, &now.f, want);
         stop_telling(aTHX_ r, &now.f);
@@ -11920,7 +12293,7 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     if (outer)
         outer->fails = TRUE;
     if (is.of && !r->gave_up)
-        hold_to(aTHX_ r, sub, &is, &now.f);
+        hold_to(aTHX_ r, sub, &is, &now.f, &before, now.began);
     sub->run = now.up;
     r->open = now.outer;
     if (now.f.dies) {
@@ -12110,7 +12483,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
     /* (they are for this call only) */
     const bool share = r->share, is_crowd = r->is_crowd;
     r->share = r->is_crowd = FALSE;
-    if (HOLDS && r->telling && !sub->is_c)
+    if (r->telling && !sub->is_c)
         r->telling->fails = TRUE;
     if (sub->is_c)
         return call_c(aTHX_ r, s, o, sub->cv, args);
@@ -12124,11 +12497,8 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
         return not_followed(aTHX_ r, s, o, want);
     if (r->enters)
         r->enters[sub->index] = TRUE;
-    /* (to hold more calls to a summary, follow all that can have one) */
     const bool is_shared =
-        (!HOLDS || sub->has_failed || r->is_late || r->is_loose)
-        && (is_shared_now(r, sub)
-            || (share && !sub->is_main && !sub->is_done));
+        is_shared_now(r, sub) || (share && !sub->is_main && !sub->is_done);
     items gives;
     /* no other call of it is open, so its variables are gone with it */
     bool is_over;
@@ -12499,14 +12869,41 @@ complain(pTHX_ rhei *r, op_t *o, SV *text)
         o->says = SvPV_nolen(keep_text(aTHX_ r, SvREFCNT_inc_simple_NN(text)));
 }
 
+/* What is wrong with the call. */
+static void
+complain_of_call(pTHX_ rhei *r, SV *why, bool has_line)
+{
+    tell_deed(aTHX_ r, IS_SAID_OF, NULL, NOTHING_YET, why, 0, has_line);
+    if (!r->caller)
+        return;
+    if (has_line && !r->caller->says)
+        r->caller->says_line = r->caller->cop_line;
+    complain(aTHX_ r, r->caller, why);
+}
+
+static void
+call_is_fine(pTHX_ rhei *r)
+{
+    tell_deed(aTHX_ r, IS_FINE, NULL, NOTHING_YET, NULL, 0, FALSE);
+    if (r->caller)
+        r->caller->fine = TRUE;
+}
+
+static void
+call_has_line(pTHX_ rhei *r, line_t line)
+{
+    if (!line)
+        return;
+    tell_deed(aTHX_ r, HAS_LINE, NULL, NOTHING_YET, NULL, line, FALSE);
+    if (r->caller)
+        r->caller->says_line = line;
+}
+
 static void
 wrong_call(pTHX_ rhei *r, state *s, SV *why)
 {
-    if (why && r->caller) {
-        if (!r->caller->says)
-            r->caller->says_line = r->caller->cop_line;
-        complain(aTHX_ r, r->caller, why);
-    }
+    if (why)
+        complain_of_call(aTHX_ r, why, TRUE);
     may_die(aTHX_ r, s);
     s->dead = TRUE;
 }
@@ -12697,8 +13094,8 @@ signature(pTHX_ rhei *r, state *s, const op_t *o)
                 settle(aTHX_ r, s, pairs_of(aTHX_ r, s, just(aTHX_ r, all)));
     }
     /* (else that is up to $self) */
-    if (r->caller && !r->here->is_method)
-        r->caller->fine = TRUE;
+    if (!r->here->is_method)
+        call_is_fine(aTHX_ r);
     if (sig->rest >= 0) {
         set_t to;
         open_my(aTHX_ r, s, o, sig->rest);
@@ -14451,6 +14848,9 @@ look_at_class(pTHX_ rhei *r, state *s, SV *name, set_t things, bool any)
     /* may_be_any: its parents too may be other ones later */
     bool changes = !name, may_be_any = !stash;
     AV *kin = stash ? mro_get_linear_isa(stash) : NULL;
+    value_t v = NOTHING_YET;
+    v.set = things;
+    tell_deed(aTHX_ r, GETS_CLASS, NULL, v, name, 0, any);
     no_ways(&w);
     if (stash && Gv_AMG(stash)) {
         give_up(aTHX_ r, "an object of %s, which overloads operators",
@@ -14636,7 +15036,7 @@ instances(pTHX_ rhei *r, state *s, value_t v, HV *stash)
             && says_of(aTHX_ r, s, a, IS_A, class) & 1)
             to = both(aTHX_ r, to, just(aTHX_ r, a));
     if (v.type & WILD) {
-        if (HOLDS && r->telling) { /* one made later is one of them */
+        if (r->telling) { /* one made later is one of them */
             if (r->telling->objects && r->telling->objects != r->nobjects)
                 r->telling->fails = TRUE;
             r->telling->objects = r->nobjects;
@@ -14701,12 +15101,13 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
                         if (c == WORLD || c == ABSENT || c == r->some_class)
                             other = TRUE;
                         else
-                            complain(
-                                aTHX_ r, r->caller,
+                            complain_of_call(
+                                aTHX_ r,
                                 sv_2mortal(Perl_newSVpvf(
                                     aTHX_ "Cannot invoke a method of \"%s\" "
                                           "on an instance of \"%" SVf "\"",
-                                    HvNAME(stash), SVfARG(r->atoms[c].text))));
+                                    HvNAME(stash), SVfARG(r->atoms[c].text))),
+                                FALSE);
             }
         wrong_call(aTHX_ r, s,
                    !other ? NULL
@@ -14715,12 +15116,10 @@ method_starts(pTHX_ rhei *r, state *s, op_t *o)
                                       "\" on a non-instance",
                                 SVfARG(r->here->name))));
         /* after a signature, perl names the line of the method */
-        if (r->caller && o->cop_line)
-            r->caller->says_line = o->cop_line;
+        call_has_line(aTHX_ r, o->cop_line);
         return NOTHING;
     }
-    if (r->caller)
-        r->caller->fine = TRUE;
+    call_is_fine(aTHX_ r);
     may_die(aTHX_ r, s);
     write_cells(aTHX_ r, s, lead(aTHX_ r, s, o->var), refs_to(aTHX_ r, self));
     for (i = 0; i < o->nmore; i += 2) {
@@ -15691,6 +16090,7 @@ static void throw(pTHX_ rhei * r, value_t v)
     v = limit(aTHX_ r, v, REFS);
     if (!v.type)
         return;
+    tell_deed(aTHX_ r, IS_THROWN, NULL, v, NULL, 0, FALSE);
     v = join(aTHX_ r, r->thrown, v);
     if (v.type == r->thrown.type && v.set == r->thrown.set)
         return;
@@ -16542,6 +16942,11 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won,
         return;
     }
     o->matched = both(aTHX_ r, o->matched, ids);
+    {
+        value_t v = NOTHING_YET;
+        v.set = ids;
+        tell_deed(aTHX_ r, HAS_MATCHED, o, v, NULL, 0, FALSE);
+    }
     p = only_pattern(r, ids);
     /* so there was a string */
     if (p && p->known && p->fills && is.last && is.last->kind == ONE
@@ -21155,7 +21560,7 @@ follow(pTHX_ rhei *r)
     else
         find_overloads(aTHX_ r);
     r->is_late = FALSE;
-    if (HOLDS && PerlEnv_getenv("RHEI_SUMMARIES"))
+    if (PerlEnv_getenv("RHEI_SUMMARIES"))
         PerlIO_printf(PerlIO_stderr(), "summaries: %u made, %u held\n",
                       (unsigned)r->nmade, (unsigned)r->nheld);
 }
@@ -22047,6 +22452,8 @@ finish(pTHX_ rhei *r)
     Safefree(r->set_index);
     Safefree(r->seen);
     Safefree(r->handed);
+    Safefree(r->fit_to);
+    Safefree(r->fit_from);
     drop_runs(r);
     Safefree(r->seen_sets);
     SvREFCNT_dec(r->texts);
@@ -22070,6 +22477,7 @@ finish(pTHX_ rhei *r)
     for (; r->tellers; r->tellers = r->tellers->next) {
         Safefree(r->tellers->at);
         Safefree(r->tellers->told);
+        Safefree(r->tellers->deeds);
     }
     give_back(&r->memory);
     SvREFCNT_dec(r->keep);

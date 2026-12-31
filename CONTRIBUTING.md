@@ -6,7 +6,7 @@ Perl 5.44.0 or later, a C compiler, and core modules only.
     RHEI_FLOW_CASES=/path/to/appendix-a make test TEST_FILES=xt/cases.t    # needs the private cases
     make test TEST_FILES=xt/random.t    # random programs; RHEI_PROGRAMS=5000 for a longer run
     RHEI_CORPUS=/path/to/programs make test TEST_FILES=xt/corpus.t    # programs that other people wrote; it runs them
-    perl Makefile.PL DEFINE=-DHOLD_SUMMARIES && make && make test    # holds the summaries of subs to what following each call gives
+    perl Makefile.PL DEFINE=-DHOLD_SUMMARIES && make && make test    # follows each call that a summary answers too, and compares
 
 - Each source file starts with two `# ABOUTME:` lines.
 - All of the analysis is XS. The C code has the style of perl's own source (perlhack, "Perl Source Code Style"): 79 columns, uncuddled `else`,
