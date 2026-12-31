@@ -24,11 +24,11 @@ Both are true: run it, and perl gives the first warning and the second.
 It is like `perl -c`, one level up. It reads the ops that perl compiled the program to, so it has no
 parser of its own.
 
-**This is version 4, and it is not on CPAN.** It reads what real programs are made of: arrays, hashes, references, closures,
+**This is version 5, and it is not on CPAN.** It reads what real programs are made of: arrays, hashes, references, closures,
 signatures and `@_`, objects (`bless` and `class`), patterns, globs, handlers in `%SIG`, the subs of modules, and the files that a
 program loads while it runs. **It still cannot read most large programs.**
-When it finds something that it has no rule for, it says what and where, and gives no other answer. It reads 194 of perl's own 756 core
-modules that compile, and two of the 29 scripts that come with perl. [The report](https://github.com/perigrin/perl5-rhei/blob/main/docs/reports/0004-version-4.md)
+When it finds something that it has no rule for, it says what and where, and gives no other answer. It reads 203 of perl's own 756 core
+modules that compile, and two of the 29 scripts that come with perl. [The report](https://github.com/perigrin/perl5-rhei/blob/main/docs/reports/0005-version-5.md)
 has the numbers and the known limits.
 
 ## Try it
