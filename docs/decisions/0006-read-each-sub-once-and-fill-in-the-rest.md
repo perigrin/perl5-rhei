@@ -84,6 +84,7 @@ say, the check stops and names the sub. The normal build makes none.
 | Chalk, the 201 files that are not hard | 17,164 | 69,345 | 0 |
 | Chalk, the 19 hard files, up to where they stop | 37,889 | 89,552 | 0 |
 | The other real programs (`xt/corpus.t`) | not counted | not counted | 0 |
+| The modules that come with perl (691 of 763 load) | 2,302 | 6,853 | 0 |
 
 What the real programs showed, and the tests that were written before them did not (each has a test now, in `t/summaries.t`):
 
