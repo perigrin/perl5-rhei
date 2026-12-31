@@ -307,12 +307,13 @@ typedef struct {
     U32 b;
     SV *text;
 } atom_t;
-/* texts: how many of them are. shown: see show_to_all */
+/* in order. texts: how many of them are. shown: see show_to_all. fors: some
+ * stand for another thing */
 typedef struct {
     U32 n, texts;
     const atom *at;
     UV mask; /* see mask_of_atom */
-    bool shown;
+    bool shown, fors;
     /* what blur() and aged_set() gave for it, and in which turn */
     set_t blurred, aged;
     U32 blurred_in, aged_in;
@@ -1018,12 +1019,13 @@ set_of(pTHX_ rhei *r, const atom *at, U32 n)
         r->sets[r->nsets].at = own;
     }
     r->sets[r->nsets].texts = 0;
-    r->sets[r->nsets].shown = FALSE;
+    r->sets[r->nsets].shown = r->sets[r->nsets].fors = FALSE;
     r->sets[r->nsets].blurred_in = r->sets[r->nsets].aged_in = 0;
     r->sets[r->nsets].mask = 0;
     for (n = r->sets[r->nsets].n; n--;) {
         r->sets[r->nsets].texts += r->atoms[at[n]].kind == TEXT;
         r->sets[r->nsets].mask |= mask_of_atom(r, at[n]);
+        r->sets[r->nsets].fors |= cBOOL(IS_FOR(&r->atoms[at[n]]));
     }
     return r->set_index[i] = r->nsets++;
 }
@@ -1110,6 +1112,38 @@ pile_done(pTHX_ rhei *r, pile *p)
     return s;
 }
 
+static bool
+has_atom(const rhei *r, set_t s, atom a)
+{
+    const atom *const at = r->sets[s].at;
+    U32 from = 0, to = r->sets[s].n;
+    while (from < to) {
+        const U32 i = from + (to - from) / 2;
+        if (at[i] == a)
+            return TRUE;
+        if (at[i] < a)
+            from = i + 1;
+        else
+            to = i;
+    }
+    return FALSE;
+}
+
+/* Has the large one all that the small one has? (Else it is not worth it) */
+static bool
+has_all(rhei *r, set_t large, set_t small)
+{
+    const members m = r->sets[small];
+    U32 i;
+    if (m.n > r->sets[large].n >> 4)
+        return FALSE;
+    r->work += m.n;
+    for (i = 0; i < m.n; i++)
+        if (!has_atom(r, large, m.at[i]))
+            return FALSE;
+    return TRUE;
+}
+
 static set_t
 both(pTHX_ rhei *r, set_t a, set_t b)
 {
@@ -1123,6 +1157,10 @@ both(pTHX_ rhei *r, set_t a, set_t b)
         return b;
     if (r->unions[slot].a == a && r->unions[slot].b == b)
         return r->unions[slot].both;
+    if (has_all(r, a, b))
+        return a;
+    if (has_all(r, b, a))
+        return b;
     {
         const members ma = r->sets[a], mb = r->sets[b];
         if (ma.n + mb.n > 64)
@@ -1146,16 +1184,6 @@ both(pTHX_ rhei *r, set_t a, set_t b)
     r->unions[slot].b = b;
     r->unions[slot].both = c;
     return c;
-}
-
-static bool
-has_atom(const rhei *r, set_t s, atom a)
-{
-    U32 i;
-    for (i = 0; i < r->sets[s].n; i++)
-        if (r->sets[s].at[i] == a)
-            return TRUE;
-    return FALSE;
 }
 
 /* The members that are texts, or those that are not. */
@@ -3922,9 +3950,17 @@ aged_set(pTHX_ rhei *r, const aging *g, set_t s)
         return s;
     if (r->sets[s].aged_in == r->aging_turn)
         return r->sets[s].aged;
-    r->work += r->sets[s].n;
-    for (i = 0; i < r->sets[s].n && !some; i++)
-        some = aged(aTHX_ r, g, r->sets[s].at[i]) != r->sets[s].at[i];
+    if (r->sets[s].fors) {
+        r->work += r->sets[s].n;
+        for (i = 0; i < r->sets[s].n && !some; i++)
+            some = aged(aTHX_ r, g, r->sets[s].at[i]) != r->sets[s].at[i];
+    }
+    else {
+        r->work += r->sets[g->own].n + 1;
+        some = has_atom(r, s, g->a);
+        for (i = 0; i < r->sets[g->own].n && !some; i++)
+            some = has_atom(r, s, r->sets[g->own].at[i]);
+    }
     if (some) {
         pile_start(&to);
         for (i = 0; i < r->sets[s].n; i++) {
@@ -10568,8 +10604,10 @@ keep_set(pTHX_ rhei *r, pile *all, set_t set)
     for (i = 0; i < r->sets[set].n; i++) {
         const atom a = r->sets[set].at[i];
         atom to = a;
-        if (a == ABSENT || r->atoms[a].kind == TEXT)
+        if (a == ABSENT || r->atoms[a].kind == TEXT
+            || r->seen[a] == r->epoch)
             continue;
+        r->seen[a] = r->epoch;
         while (!IS_HANDED(r, to) && IS_FOR(&r->atoms[to]))
             to = (atom)r->atoms[to].a;
         if (IS_HANDED(r, to))
