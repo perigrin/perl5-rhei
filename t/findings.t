@@ -357,6 +357,15 @@ finds <<~'P' . ( "set();\n" x 41 ) . $calls . <<~'P', 'possible: Use of uninitia
     $x = undef; my $ok = f(); my $y = $x + 1;
     P
 
+is_types <<~'P' . ( "outer(); f();\n" x 41 ) . <<~'P', { 47 => 'ArrayRef | Int | Undef, ArrayRef | Int | Undef' }, 'a named sub in a sub that is called often keeps the first of its variables';
+    no warnings;
+    sub outer { return if !@_; my $x = shift; sub inner { return $x } return inner() }
+    sub f { return if !@_; my $x = shift; state sub g { return $x } return g() }
+    P
+    outer(1); f(1); my $r = outer([]); my $s = f([]);
+    PROBE($r, $s);
+    P
+
 # Where the program is read in parts, what is kept of a sub for all its calls goes with the part.
 {
     my $code = "use v5.44; use experimental 'class'; BEGIN { our \@a = map { [1] } 1 .. 20_000 }\nclass C {\n"

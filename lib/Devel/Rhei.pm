@@ -3,7 +3,7 @@
 package Devel::Rhei;
 use v5.44;
 
-our $VERSION = '0.004';
+our $VERSION = '0.005';
 
 # XSLoader would load strict too, and so hide that the program forgot to. These functions are in perl itself.
 {
