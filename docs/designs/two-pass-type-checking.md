@@ -244,6 +244,8 @@ again by the other way.
 
 (The order of writes was open too. It is decided now: see "Writes keep their order".)
 
+[Decision 0006](../decisions/0006-read-each-sub-once-and-fill-in-the-rest.md) proposes an answer to each of these.
+
 1. **Stage 4 must also give the same findings on the real programs,** and not only read more files.
 2. **Two arguments are not the only way to one thing.** An argument may lead to what the sub also reaches as a package variable, a capture or a field, as in
    `f(\$main::x)`. The same rule must hold for any two holes. In the hardest files above, 38-87% of the calls write to such a thing, and to follow all of

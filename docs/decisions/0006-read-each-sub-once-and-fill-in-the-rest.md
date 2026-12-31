@@ -1,0 +1,94 @@
+---
+state: proposed
+date: 2026-12-31
+covers:
+  - Rhei.xs
+---
+
+# 0006: Read each sub once for each pattern of its calls, and fill in the rest at the end
+
+## Context
+
+Version 5 follows a call into the sub, with the arguments and the state of that call ([0003](0003-follow-values-and-calls.md), point 4). It reads 195 of the 220
+files of Chalk's source; 19 stop at a limit of time or memory. In those 19, 59% of the time passes the state into and out of calls, and 28% reads a sub again.
+[Report 0005](../reports/0005-version-5.md) and [the count](../../scripts/count/README.md) have the numbers.
+
+[The design for two passes](../designs/two-pass-type-checking.md) proposes the way out. It left four questions open. This decision answers them. Where the two
+differ, this one holds.
+
+## Decision
+
+1. **Two passes.** The first makes a summary of each sub from the copy of its ops, when it is first needed. What the sub gets from outside is a hole with a name: an
+   argument, a capture, a package variable, a field, and what they lead to. The second runs where the check runs now. It settles what holds for the whole program,
+   binds the names of subs, fills the holes, and lists the findings. A hole that is not filled means "anything".
+2. **A summary keeps its writes to package variables and fields in order, and does not join them.** With each write goes whether it always happens; the calls and the
+   places where the sub may die stand between them. The caller of a sub gets only what is left of the list at the end.
+3. **A summary is for one pattern of calls, and not for all calls.** The pattern says
+   - which of the holes lead to the same thing, for any two holes: two arguments, or an argument and a package variable, a capture or a field;
+   - how the tests on its arguments come out, such as `defined $n` and `ref $x`, where the types of the caller decide that;
+   - which subs it calls through its arguments: `$cb->()`, `$obj->method`.
+
+   A call with a pattern that was there before reads the summary. One with a new pattern has the sub read once more, for that pattern.
+4. **Past a number of patterns, one summary serves the rest.** In it each two holes that may lead to the same thing do, a write to one of them adds to the
+   other and replaces nothing, and both ways of a test are open. That is wider, and never too narrow. The number is chosen from the count in stage 1.
+5. **A call is followed as now only where a summary cannot say what happens.** Each such case is named in the code.
+6. **A part of the program that cannot be read still stops the check.** Rhei shows no findings of the rest. This is looked at again after stage 4, as a decision of
+   its own.
+
+### How this answers the open questions
+
+| Question of the design | Answer |
+|---|---|
+| Must stage 4 give the same findings? | Yes: see the criteria. More files read is not enough |
+| What if any two holes lead to one thing? | That is part of the pattern (points 3 and 4). To follow all of these calls would lose most of the gain in the hardest files, where they are 38% to 87% |
+| What if a test on an argument leaves most of a sub open? | Its outcome is part of the pattern too |
+| Are findings shown when a part cannot be read? | No, as now (point 6) |
+
+## What was not chosen
+
+- **Follow each call that is hard to answer.** It is the simplest. But in five files of `LLVM/Builder/` 85% to 100% of the calls are hard, so nothing would be won there.
+- **One summary for all calls.** It is the fastest. But it gives false "possible" lines wherever two callers differ, and version 5 does not give those.
+- **More small steps in version 5.** They won 21 files, and the last ones almost none.
+
+## What this replaces
+
+- 0003, point 4, a call is followed into the sub: replaced by points 3 to 5.
+- [0005](0005-give-a-sub-only-what-it-can-reach.md), point 2, what a sub can reach, and its result as its summary: taken further. The state that goes in is no longer joined from all callers.
+- The rest of 0001 to 0005 stays, with the limits.
+
+## The steps
+
+Each step leaves the module working. Each new kind of summary is held against following the call, before anything uses it.
+
+| Stage | Work | It is done when |
+|---|---|---|
+| 1. Summaries on the side | Make them for subs that call nothing. Count the patterns of each sub, on Chalk's 220 files | For the same call, what following gives is inside of what the summary says. The number in point 4 is chosen and written down here |
+| 2. Use them | Calls of those subs read the summary | The findings on the real programs are the same, and no file of Chalk is lost |
+| 3. The climb | Subs that call subs, recursive groups, closures, methods | The same |
+| 4. Holes | Package variables, fields and elements are filled over the program | See the criteria |
+| 5. Tidy | Remove what nothing needs any more, such as the rule of 40 and 12 calls | The same answers, with less code |
+
+## What must stay true
+
+- No type is narrower than what perl has, and no "certain" line is untrue.
+- The limits stay as they are.
+- The order of hashes in a run changes no answer that it does not change now.
+
+## What this costs
+
+- **There are two ways to answer a call until stage 5,** and they must agree. That is more code at first, in a file of 21,469 lines.
+- **The gain is not known.** If each sub was read once, the 19 files would be at best 6 times faster. Making summaries, filling holes and reading for more than one
+  pattern all take from that. Six times may not be enough for each of the 19, as most stop before they are once through their main program.
+- **Point 3 stands on an assumption: that a sub has few patterns.** The count does not say so. It told only two kinds of overlap apart, and did not look at how
+  tests come out. If most subs have many patterns, point 4 answers most calls, and there will be more false "possible" lines. Stage 1 finds out.
+- **`LLVM/Node` needs something else too.** It spends 61% of its time on the arguments of calls, because its sets are very large. It may stop still.
+- Six files stop for other reasons, such as a name that is made at run time. This does nothing for them.
+
+## Acceptance criteria
+
+- `make test` passes, and so does it with a build that answers each call that it can from a summary, and with one that follows each call.
+- On the real programs (`xt/corpus.t`) nothing is wrong, and each line that is not as in version 5 was looked at and is explained in the report.
+- No file of Chalk that version 5 reads is lost, and more than 195 of the 220 are read. If they are not, the report says why, and whether the two passes stay.
+- Each thing that a summary depends on (the list is in the design) has a test in which only that thing changes.
+- Each new "certain" line in the core modules was looked at.
+- `make distcheck` passes.
