@@ -11103,6 +11103,25 @@ read_sub(pTHX_ rhei *r, state *s, sub_t *sub, int want)
     return given_by(aTHX_ r, &now.f, want);
 }
 
+/* Does a call find something else in what the sub wrote? What it only passes on
+ * is as the caller has it. */
+static bool
+left_more(const run *of, const node *was, const state *now)
+{
+    U32 i;
+    if (!now || now->dead)
+        return FALSE;
+    if (!was)
+        return TRUE;
+    for (i = 0; i < of->nwritten; i++) {
+        const leaf *a = find(was, of->written[i]),
+                   *b = find(now->map, of->written[i]);
+        if (a != b && of->written[i] != KEPT && (!a || !b || !same_leaf(a, b)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* A sub that was read often is read for all its calls at once: what they bring
  * is joined, and each gets what the sub has given so far. follow() reads the
  * program again until no such sub gets or gives more. */
@@ -11116,6 +11135,9 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     run *writer = r->writer;
     run *const open = r->open;
     const U32 nwritten = of->nwritten, nstored = of->nstored;
+    const frame was = of->f;
+    const node *const out = was.out && !was.out->dead ? was.out->map : NULL,
+               *const dies = was.dies && !was.dies->dead ? was.dies->map : NULL;
     if (of->is_read || r->gave_up)
         return;
     of->is_read = TRUE;
@@ -11129,8 +11151,12 @@ read_shared(pTHX_ rhei *r, sub_t *sub, run *of)
     of->sub = sub;
     r->pins = NULL;
     r->catching = 2;
-    if (read_once(aTHX_ r, sub, of, NULL) || memNE(had, of->enters, r->nsubs)
-        || nwritten != of->nwritten || nstored != of->nstored) {
+    if ((read_once(aTHX_ r, sub, of, NULL)
+         && (left_more(of, out, of->f.out) || left_more(of, dies, of->f.dies)
+             || was.list != of->f.list || was.scalar.type != of->f.scalar.type
+             || was.scalar.set != of->f.scalar.set))
+        || memNE(had, of->enters, r->nsubs) || nwritten != of->nwritten
+        || nstored != of->nstored) {
         r->shared_grew = TRUE;
         of->gave_at = ++r->event;
     }
