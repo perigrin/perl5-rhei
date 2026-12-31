@@ -294,7 +294,7 @@ finds +( join '', map { "package K$_ { sub new { bless [], shift } sub part { " 
     'possible: Use of uninitialized value in concatenation (.) or string at FILE line 152.', 'a method that many classes have';
 
 # After some calls all of them share one reading of the code that nobody knows
-my $often = '$o->a; ' x 45;
+$often = '$o->a; ' x 45;
 finds "sub f (\$o) { $often }", '', 'an object of any class, whose methods are called often';
 is_types "sub f (\$o) { my (\$x, \$y, \$z) = (1, 1, 1); $often \$o->a(\\\$x); \$o->a(sub { \$y = [] }); \$o->a; PROBE(\$x, \$y, \$z) }",
     { 2 => 'Scalar, Scalar, Int' }, 'and what it is given only then';
@@ -321,5 +321,40 @@ finds "Win32::a(1); Win32::b(2);\nWin32::a(3);", 'possible: Undefined subroutine
 finds 'no strict "refs"; &{"nosuch"}(1);', 'certain: Undefined subroutine &main::nosuch called at FILE line 2.', 'a sub that is not there, by a text';
 finds 'sub foo { 1 } { no warnings; local *foo; foo(1) }', 'certain: Undefined subroutine &main::foo called at FILE line 2.', 'or behind a local glob';
 finds 'open my $fh, "<", $0 or die; $fh->autoflush(1); (\*STDOUT)->autoflush(1);', '', 'a method of a file handle';
+
+# A sub that is called so often is read once for all the calls, and again if what perl may run at any time does more.
+my $calls = "f();\n" x 41;
+finds <<~'P' . $calls . <<~'P', 'possible: Use of uninitialized value $x in addition (+) at FILE line 46.', 'a DESTROY within a sub that is called often';
+    our ($x, %h);
+    package O { sub new { bless {}, shift } sub DESTROY { $main::x = undef } }
+    sub f { $x = 5; %h = (); return 1 }
+    P
+    $h{o} = O->new; $x = undef; my $ok = f(); my $y = $x + 1;
+    P
+finds <<~'P' . $calls . <<~'P', 'possible: Use of uninitialized value $x in addition (+) at FILE line 47.', 'a handler sets what a sub that is called often left undef';
+    our $x;
+    sub h { $x = 5 }
+    sub f { $x = undef; kill USR1 => $$; return 1 }
+    $SIG{USR1} = \&h;
+    P
+    $x = 5; my $ok = f(); my $y = $x + 1;
+    P
+is_types <<~'P' . ( "\$x = 's'; f();\n" x 41 ) . <<~'P', { 47 => 'Str, Str' }, 'a handler writes what such a sub returns';
+    our $x;
+    sub h { $x = 's' }
+    sub f { $x = 1; kill USR1 => $$; return $x }
+    $SIG{USR1} = \&h;
+    P
+    $x = "s"; my $r = f(); PROBE($r, $x);
+    P
+finds <<~'P' . ( "set();\n" x 41 ) . $calls . <<~'P', 'possible: Use of uninitialized value $x in addition (+) at FILE line 89.', 'a handler calls a sub that is called often';
+    our $x;
+    sub set { $x = undef; return }
+    sub h { set() }
+    sub f { $x = 5; kill USR1 => $$; return 1 }
+    $SIG{USR1} = \&h;
+    P
+    $x = undef; my $ok = f(); my $y = $x + 1;
+    P
 
 done_testing;

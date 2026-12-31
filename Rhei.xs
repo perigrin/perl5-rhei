@@ -729,6 +729,8 @@ typedef struct {
     /* how many members the sets had that were joined */
     UV work;
     bool ever_grew, shared_grew;
+    /* when something last grew that any code may meet: see news */
+    UV news_at;
     /* the next call is one of many whose arguments are not known: they are
      * read as one */
     bool share;
@@ -982,6 +984,15 @@ mask_of_atom(const rhei *r, atom a)
 }
 
 /* It stands for any number of things from here on. */
+/* Something grew that no state holds, and any code may meet it: what was read
+ * before is to be read again. */
+static bool
+news(rhei *r)
+{
+    r->news_at = ++r->event;
+    return TRUE;
+}
+
 static bool
 now_many(rhei *r, atom a)
 {
@@ -3428,7 +3439,7 @@ leaks(rhei *r, set_t s)
         atom_t *a = &r->atoms[r->sets[s].at[i]];
         if (a->passed) {
             a->passed = FALSE;
-            a->leaked = r->late_grew = TRUE;
+            a->leaked = r->late_grew = news(r);
         }
     }
 }
@@ -3472,12 +3483,12 @@ note_late(pTHX_ rhei *r, const leaf *l)
             r->widen = widen;
         }
         if (r->late[key] != was)
-            r->late_grew = TRUE;
+            r->late_grew = news(r);
     }
     else {
         r->late[key] = l;
         r->nlate++;
-        r->late_grew = TRUE;
+        r->late_grew = news(r);
     }
 }
 
@@ -3516,7 +3527,7 @@ put(pTHX_ rhei *r, state *s, const leaf *l)
     const atom key = l->node.key;
     const atom_t *a = &r->atoms[key];
     if (r->files && r->following && !r->brings && !a->written)
-        r->atoms[key].written = r->shared_grew = TRUE;
+        r->atoms[key].written = r->shared_grew = news(r);
     if (key != KEPT
         && !(a->kind == NAME && a->how == BY_VAR && !r->vars[a->a].seen
              && r->vars[a->a].pad)) {
@@ -6801,7 +6812,7 @@ glob_value(pTHX_ rhei *r, set_t globs)
                     if (r->vars[var].named || (*c == '&' && GvCV(gv))) {
                         r->gave_globs =
                             both(aTHX_ r, r->gave_globs, just(aTHX_ r, a));
-                        r->shared_grew = TRUE;
+                        r->shared_grew = news(r);
                         break;
                     }
                 }
@@ -6844,7 +6855,7 @@ make_twins(rhei *r, int a, int b)
     next = r->vars[a].twin ? r->vars[a].twin : a + 1;
     r->vars[a].twin = r->vars[b].twin ? r->vars[b].twin : b + 1;
     r->vars[b].twin = next;
-    r->shared_grew = TRUE;
+    r->shared_grew = news(r);
 }
 
 /* local *x, or undef *x: a new thing for each name, and no sub. */
@@ -10992,10 +11003,10 @@ uses(pTHX_ rhei *r, run *of)
 
 /* Would it give more now? */
 static bool
-is_stale(const run *of)
+is_stale(const rhei *r, const run *of)
 {
     U32 i;
-    if (!of->read_at || of->got_at > of->read_at)
+    if (!of->read_at || of->got_at > of->read_at || r->news_at > of->read_at)
         return TRUE;
     for (i = 0; i < of->nuses; i++)
         if (of->uses[i]->gave_at > of->read_at)
@@ -11319,7 +11330,7 @@ call_shared(pTHX_ rhei *r, state *s, sub_t *sub, int want)
         sub->shared = of;
     }
     if (r->is_late && !of->by_late)
-        of->by_late = r->late_grew = TRUE;
+        of->by_late = r->late_grew = news(r);
     of->again = FALSE;
     gives = call_again(aTHX_ r, s, sub, of);
     if (of->again)
@@ -13682,14 +13693,14 @@ destroys(pTHX_ rhei *r, const CV *cv, set_t things, bool any, SV *as,
         c->as = as ? keep_text(aTHX_ r, newSVsv(as)) : NULL;
         c->next = r->calls;
         r->calls = c;
-        r->late_grew = TRUE;
+        r->late_grew = news(r);
     }
     all = both(aTHX_ r, c->things, things);
     if (all == c->things && (c->any || !any))
         return;
     c->things = all;
     c->any = c->any || any;
-    r->late_grew = TRUE;
+    r->late_grew = news(r);
 }
 
 /* An object that is gone may run a sub at any time. So may an operator, if the
@@ -14930,7 +14941,7 @@ static void throw(pTHX_ rhei * r, value_t v)
         return;
     mark_taken(r, v.set);
     r->thrown = v;
-    r->late_grew = TRUE;
+    r->late_grew = news(r);
 }
 
 static items
@@ -15803,7 +15814,7 @@ try_pattern(pTHX_ rhei *r, state *s, op_t *o, state **no, items *won,
         for (i = 0; i < r->sets[ids].n; i++)
             if (!r->atoms[r->sets[ids].at[i]].matches_late)
                 r->atoms[r->sets[ids].at[i]].matches_late = r->late_grew =
-                    TRUE;
+                    news(r);
     for (i = 0; i < r->sets[ids].n; i++)
         written_now(aTHX_ r, r->sets[ids].at[i]);
     /* read after the match, if there was one */
@@ -16862,7 +16873,7 @@ rule(pTHX_ rhei *r, state *s, op_t *o)
             /* it may become undef at any time */
             EACH (r, is.last->e.cells, i, a)
                 if (a != ABSENT && !r->atoms[a].weak)
-                    r->atoms[a].weak = r->shared_grew = TRUE;
+                    r->atoms[a].weak = r->shared_grew = news(r);
             write_item(aTHX_ r, s, is.last, with_type(aTHX_ r, v, UNDEF));
         }
         return NOTHING;
@@ -19657,7 +19668,7 @@ all_many(rhei *r)
             continue;
         if (it->how == BY_OP || (it->how == BY_PART && r->atoms[it->a].many)
             || (it->how == BY_VAR && r->vars[it->a].of_sub))
-            r->late_grew = now_many(r, a);
+            r->late_grew = now_many(r, a) && news(r);
     }
 }
 
@@ -19869,7 +19880,7 @@ read_late(pTHX_ rhei *r, sub_t *sub, value_t arg, const call_by_perl *c)
     r->is_late = r->is_loose = FALSE;
     r->dying = 0;
     if (f.dies && !c && !r->may_end)
-        r->may_end = r->late_grew = TRUE;
+        r->may_end = r->late_grew = news(r);
     all_many(r);
     (void)keep_cause(aTHX_ r);
     sweep(aTHX_ r, NULL);
@@ -20036,7 +20047,7 @@ read_all_shared(pTHX_ rhei *r, bool all)
     for (i = r->nsubs - 1; i >= 0; i--) {
         sub_t *sub = r->sub_at[i];
         for (of = sub->shared; of; of = of->up)
-            if (all || is_stale(of)) {
+            if (all || is_stale(r, of)) {
                 read_shared(aTHX_ r, sub, of);
                 sweep(aTHX_ r, NULL);
             }
