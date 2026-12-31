@@ -3875,13 +3875,12 @@ blur(pTHX_ rhei *r, set_t s)
     if (r->sets[s].blurred_in == r->many_turn)
         return r->sets[s].blurred;
     pile_start(&to);
-    pile_on(aTHX_ &to, r->sets[s].at, r->sets[s].n);
     for (i = 0; i < r->sets[s].n; i++) {
         const atom a = r->sets[s].at[i], old = older(aTHX_ r, a);
         if (old != a)
             pile_on(aTHX_ &to, &old, 1);
     }
-    was = pile_done(aTHX_ r, &to);
+    was = both(aTHX_ r, s, pile_done(aTHX_ r, &to));
     r->sets[s].blurred = was;
     r->sets[s].blurred_in = r->many_turn;
     return was;
@@ -10352,43 +10351,47 @@ first_of(const sub_t *sub)
 static void
 hold_outside(pTHX_ rhei *r, state *s, const run *of, const sub_t *sub)
 {
-    set_t all = name_now(s, KEPT);
+    set_t kept;
+    pile all;
     const undo *u;
     pin *p;
     int i;
+    new_walk(r);
+    pile_start(&all);
+    walk_to(aTHX_ r, &all, name_now(s, KEPT));
     for (i = 0; i < sub->nowns; i++)
-        all = both(aTHX_ r, all, name_now(s, r->vars[sub->owns[i]].key));
+        walk_to(aTHX_ r, &all, name_now(s, r->vars[sub->owns[i]].key));
     for (u = s->undo; u && u != of->base; u = u->next)
-        all = both(aTHX_ r, all, u->was);
+        walk_to(aTHX_ r, &all, u->was);
     for (p = r->pins; p && p != of->pins; p = p->up)
         for (i = 0; i < p->n; i++) {
             item *it;
             for (it = p->is[i].first; it; it = it->next) {
                 U32 k;
                 if (it->pairs) {
-                    all = both(aTHX_ r, all, it->pairs->rest);
+                    walk_to(aTHX_ r, &all, it->pairs->rest);
                     for (k = 0; k < it->pairs->n; k++)
-                        all = both(aTHX_ r, all, it->pairs->at[k].cells);
+                        walk_to(aTHX_ r, &all, it->pairs->at[k].cells);
                     if (it->settled)
                         for (k = 0; k <= it->pairs->n; k++)
-                            all = both(aTHX_ r, all,
-                                       texts_only(aTHX_ r, it->settled[k].set,
-                                                  FALSE));
+                            walk_to(aTHX_ r, &all,
+                                     texts_only(aTHX_ r, it->settled[k].set,
+                                                FALSE));
                 }
                 if (it->list)
                     for (k = 0; k < it->list->n + 2; k++) {
                         entry *e = k < it->list->n
                                        ? &it->list->at[k]
                                        : &it->list->rest[k - it->list->n];
-                        all = both(aTHX_ r, all,
-                                   both(aTHX_ r, e->cells,
-                                        texts_only(aTHX_ r, e->v.set, FALSE)));
+                        walk_to(aTHX_ r, &all, e->cells);
+                        walk_to(aTHX_ r, &all,
+                                 texts_only(aTHX_ r, e->v.set, FALSE));
                         e->cells = blur(aTHX_ r, e->cells);
                         e->v.set = blur(aTHX_ r, e->v.set);
                     }
-                all = both(aTHX_ r, all,
-                           both(aTHX_ r, it->e.cells,
-                                texts_only(aTHX_ r, it->e.v.set, FALSE)));
+                walk_to(aTHX_ r, &all, it->e.cells);
+                walk_to(aTHX_ r, &all,
+                         texts_only(aTHX_ r, it->e.v.set, FALSE));
                 it->e.cells = blur(aTHX_ r, it->e.cells);
                 it->e.v.set = blur(aTHX_ r, it->e.v.set);
                 if (it->pairs) {
@@ -10407,9 +10410,9 @@ hold_outside(pTHX_ rhei *r, state *s, const run *of, const sub_t *sub)
                 it->holder = 0;
             }
         }
-    all = without(aTHX_ r, all, ABSENT);
-    mark_taken(r, all);
-    put_name(aTHX_ r, s, KEPT, all);
+    kept = pile_done(aTHX_ r, &all);
+    mark_taken(r, kept);
+    put_name(aTHX_ r, s, KEPT, kept);
 }
 
 static undo *
@@ -10648,7 +10651,6 @@ set_after(pTHX_ rhei *r, UV mask, set_t set)
     if (r->sets[set].aged_in == r->aging_turn)
         return r->sets[set].aged;
     pile_start(&to);
-    pile_on(aTHX_ &to, r->sets[set].at, r->sets[set].n);
     for (i = 0; i < r->sets[set].n; i++) {
         const atom a = r->sets[set].at[i];
         const atom_t t = r->atoms[a];
@@ -10662,7 +10664,7 @@ set_after(pTHX_ rhei *r, UV mask, set_t set)
         if (old != a)
             pile_on(aTHX_ &to, &old, 1);
     }
-    i = pile_done(aTHX_ r, &to);
+    i = both(aTHX_ r, set, pile_done(aTHX_ r, &to));
     r->sets[set].aged = i;
     r->sets[set].aged_in = r->aging_turn;
     return i;
@@ -13548,21 +13550,23 @@ static void
 split_refs(pTHX_ rhei *r, state *s, value_t v, int how, SV *text, value_t *yes,
            value_t *no)
 {
-    set_t is = 0, is_not = 0;
+    pile is, is_not;
     U32 i;
     atom a;
     const value_t others = limit(aTHX_ r, v, ~(type_t)REFS);
     const type_t open = v.type & (WILD | KNOWN);
+    pile_start(&is);
+    pile_start(&is_not);
     EACH (r, v.set, i, a)
         if (r->atoms[a].kind != TEXT) {
             const int says = says_of(aTHX_ r, s, a, how, text);
             if (says & 1)
-                is = both(aTHX_ r, is, just(aTHX_ r, a));
+                pile_on(aTHX_ &is, &a, 1);
             if (says & 2)
-                is_not = both(aTHX_ r, is_not, just(aTHX_ r, a));
+                pile_on(aTHX_ &is_not, &a, 1);
         }
-    *yes = refs_to(aTHX_ r, is);
-    *no = refs_to(aTHX_ r, is_not);
+    *yes = refs_to(aTHX_ r, pile_done(aTHX_ r, &is));
+    *no = refs_to(aTHX_ r, pile_done(aTHX_ r, &is_not));
     yes->type |= open;
     no->type |= open;
     if ((how == IS_NAMED || how == IS_KIND) && !SvCUR(text))
@@ -14533,17 +14537,18 @@ method_call(pTHX_ rhei *r, state *s, op_t *o, op_t *first, op_t *last)
         if (last->klass || last->is_super)
             fits = v;
         else {
-            set_t to = 0;
+            pile to;
+            pile_start(&to);
             EACH (r, v.set, i, c)
                 if (r->atoms[c].kind == GLOB_
                     || (r->atoms[c].kind != TEXT && find(s->map, c)
                         && (find(s->map, c)->classes
                             || content(aTHX_ r, s, c).type & GLOB)))
-                    to = both(aTHX_ r, to, just(aTHX_ r, c));
+                    pile_on(aTHX_ &to, &c, 1);
             fits = join(aTHX_ r,
                         limit(aTHX_ r, v,
                               ~(type_t)(UNDEFS | REF_ | (PLAIN & ~GREF))),
-                        refs_to(aTHX_ r, to));
+                        refs_to(aTHX_ r, pile_done(aTHX_ r, &to)));
         }
         /* it had an object, if it comes back */
         if (fits.type && (fits.type != v.type || fits.set != v.set)) {
