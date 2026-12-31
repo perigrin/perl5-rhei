@@ -2,7 +2,9 @@
 # ABOUTME: For t/lib/Run.pm, which holds the types to them. A kind has its wider names after it.
 package Real;
 use v5.44;
+use B ();
 use builtin qw(is_bool created_as_number);
+use Scalar::Util "looks_like_number";
 no warnings 'experimental::builtin';
 
 sub kind ($value) {
@@ -16,6 +18,12 @@ sub kind ($value) {
     }
     return 'Glob' if ref \$value eq 'GLOB';
     no warnings 'numeric';
+    # a number and a text that are not the same one, as in $!. (A text that was read as a number has only its private flags, or the same one)
+    my $flags = B::svref_2object( \$value )->FLAGS;
+    if ( $flags & B::SVf_POK && $flags & ( B::SVf_IOK | B::SVf_NOK ) ) {
+        my $text = "$value";
+        return "DualVar" if !looks_like_number($text) || 0 + $value != 0 + $text && $value == $value;
+    }
     return 'Str' if !created_as_number($value) && 0 + $value ne $value;
     return 'NaN|Str' if $value != $value;
     return 'Inf|Str' if abs($value) == 9**9**9;
