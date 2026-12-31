@@ -21,6 +21,11 @@ differ, this one holds.
 1. **Two passes.** The first makes a summary of each sub from the copy of its ops, when it is first needed. What the sub gets from outside is a hole with a name: an
    argument, a capture, a package variable, a field, and what they lead to. The second runs where the check runs now. It settles what holds for the whole program,
    binds the names of subs, fills the holes, and lists the findings. A hole that is not filled means "anything".
+
+   *Changed on 2026-12-31, after the count of stage 1:* **a summary keeps the types that came in.** It has what the sub read, with its types and constants, what
+   it wrote, and what it gave. Only the things themselves are holes: the summary names them by the way that leads there, so that it also holds for other things.
+   A call that finds the same in all that the sub read gets the same answer as if it was followed. The rules for the ops stay as they are. Types are left open only
+   if stage 3 shows that subs which call subs need too many summaries.
 2. **A summary keeps its writes to package variables and fields in order, and does not join them.** With each write goes whether it always happens; the calls and the
    places where the sub may die stand between them. The caller of a sub gets only what is left of the list at the end.
 3. **A summary is for one pattern of calls, and not for all calls.** The pattern says
@@ -81,7 +86,8 @@ Each step leaves the module working. Each new kind of summary is held against fo
 - **The gain is not known.** If each sub was read once, the 19 files would be at best 6 times faster. Making summaries, filling holes and reading for more than one
   pattern all take from that. Six times may not be enough for each of the 19, as most stop before they are once through their main program.
 - **Point 3 stood on an assumption: that a sub has few patterns.** The count of stage 1 says that it is so: 77% of the subs have one, and 99.6% have 16 or fewer.
-  This holds only if the types of what comes in stay open in the summary. If they are part of the pattern, there are more: see the count.
+  This holds only if the types of what comes in stay open in the summary. As they are kept (point 1), a sub that calls nothing needs about 10, and 16 serve 89%
+  of the readings. The rest get the one wider summary of point 4. How many a sub that calls subs needs is not known before stage 3.
 - **`LLVM/Node` needs something else too.** It spends 61% of its time on the arguments of calls, because its sets are very large. It may stop still.
 - Six files stop for other reasons, such as a name that is made at run time. This does nothing for them.
 
