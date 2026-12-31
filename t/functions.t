@@ -444,4 +444,12 @@ is_types <<~'P', { 3 => 'False | True', 4 => 'False | True', 5 => 'False | True'
     PROBE(index($s, 'a'));
     P
 
+# Methods that only code from elsewhere may call: each is read once for all of its calls, also when there
+# was news and everything is read again.
+finds <<~'P' . join( "\n", map { "sub deep$_ (\$self) { return " . join( '->', '$self', ( 'deep' . ( $_ - 1 ) ) x 3 ) . ' }' } 1 .. 8 ), '', 'methods that call each other many times';
+    my $kept;
+    sub show ($code) { $code->(bless []); return $kept }
+    sub deep0 ($self) { $kept = [$self, $kept]; return $self }
+    P
+
 done_testing;

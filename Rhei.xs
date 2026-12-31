@@ -19965,6 +19965,7 @@ follow(pTHX_ rhei *r)
     state s;
     sub_t *sub;
     int i, pass;
+    bool is_later = FALSE;
     file *f;
     r->stack_at = (const char *)&r;
     r->stack_room = room_on_stack();
@@ -20067,7 +20068,7 @@ follow(pTHX_ rhei *r)
         r->over = TRUE;
     if (!r->over)
         do {
-            bool all = FALSE;
+            bool all = FALSE, is_last = FALSE;
             r->late_grew = FALSE;
             do {
                 state now;
@@ -20089,14 +20090,16 @@ follow(pTHX_ rhei *r)
                 read_all_shared(aTHX_ r, FALSE);
                 (void)keep_cause(aTHX_ r);
             } while ((r->shared_grew || r->late_grew) && !r->gave_up);
-            for (sub = r->subs; sub; sub = sub->next)
+            /* (later all of them were read, also those that it never calls) */
+            for (sub = r->subs; sub && !is_later; sub = sub->next)
                 sub->is_done =
                     sub->is_phase
                     || (sub->was_read && !sub->is_loose && !sub->is_main
                         && strNE(SvPVX(sub->name), "END"));
+            is_later = TRUE;
             for (pass = 0; pass < 4; pass++)
                 do {
-                    all = pass == 3 && !r->ever_grew && !r->shared_grew;
+                    all = is_last && !r->ever_grew && !r->shared_grew;
                     r->ever_grew = r->shared_grew = FALSE;
                     for (sub = r->subs; sub && !r->gave_up; sub = sub->next)
                         if (!sub->is_main && !sub->is_done && !sub->is_module
@@ -20110,8 +20113,9 @@ follow(pTHX_ rhei *r)
                     read_all_shared(aTHX_ r, all);
                     (void)keep_cause(aTHX_ r);
                     /* the last time, all of them give nothing new */
+                    is_last = pass == 3 && !r->late_grew;
                 } while ((r->ever_grew || r->shared_grew
-                          || (pass == 3 && !all))
+                          || (is_last && !all))
                          && !r->gave_up);
         } while (r->late_grew && !r->gave_up);
     /* another turn comes, with more files */
