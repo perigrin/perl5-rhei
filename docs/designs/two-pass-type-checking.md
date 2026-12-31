@@ -200,8 +200,8 @@ Version 5 is the yardstick throughout. Each stage leaves Rhei working.
 
 ## What the first count said
 
-Stage 0 was run on the 19 files of Chalk that stop on size, with a build that charges each moment to one activity. None of the 19 gets once through its
-main program, so this is the work up to where each one stops.
+Stage 0 was run on the 19 files of Chalk that stop on size, with a build that charges each moment to one activity. Only one of the 19,
+`DefinedOrFold`, gets through its main program once, so this is the work up to where each one stops.
 
 | Activity | Share of the time | In this design |
 |---|---|---|
