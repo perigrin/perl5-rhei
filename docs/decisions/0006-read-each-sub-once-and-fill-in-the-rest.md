@@ -74,6 +74,29 @@ Each step leaves the module working. Each new kind of summary is held against fo
 | 4. Holes | Package variables, fields and elements are filled over the program | See the criteria |
 | 5. Tidy | Remove what nothing needs any more, such as the rule of 40 and 12 calls | The same answers, with less code |
 
+### Stage 1, done on 2026-12-31
+
+A build with `-DHOLD_SUMMARIES` makes the summaries, up to 16 for each sub, and follows each call all the same. If following gives anything that the summary does not
+say, the check stops and names the sub. The normal build makes none.
+
+| Programs | Summaries made | Calls held to one | Do not hold |
+|---|---|---|---|
+| Chalk, the 201 files that are not hard | 17,164 | 69,345 | 0 |
+| Chalk, the 19 hard files, up to where they stop | 37,889 | 89,552 | 0 |
+| The other real programs (`xt/corpus.t`) | not counted | not counted | 0 |
+
+What the real programs showed, and the tests that were written before them did not (each has a test now, in `t/summaries.t`):
+
+- A thing gets older only on the ways out that come after it is made again. A sub that dies before that leaves it as it was.
+- A thing that the sub wrote to can still get older later in the same call.
+- What was not written on one way out must stay as the caller has it, and not as the first caller had it.
+- A method of an object that may be any depends on which objects there are. Its summary holds until there is a new one.
+
+For stage 2, these are not in a summary yet:
+
+- what each call reads, which Rhei notes for each place that calls (`note_read`), and the findings that belong to that place;
+- the marks that reading a sub leaves on things, such as that a reference to it was taken.
+
 ## What must stay true
 
 - No type is narrower than what perl has, and no "certain" line is untrue.

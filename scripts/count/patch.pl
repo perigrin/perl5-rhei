@@ -50,7 +50,7 @@ C
     cnt_pop();
 C
 s/(\nstatic bool\nread_once_x)/"\n$subs$1"/se or die "subs";
-s/const bool is_shared = is_shared_now\(r, sub\)\s*\|\| \(share && !sub->is_main && !sub->is_done\);/const bool is_shared = !(cnt_reads() && cnt_is_leaf(r, sub)) && (is_shared_now(r, sub) || (share && !sub->is_main && !sub->is_done));/ or die 'leaf shared';
+s/(const bool is_shared =\n\s*)(\(!HOLDS)/$1!(cnt_reads() && cnt_is_leaf(r, sub)) && $2/ or die 'leaf shared';
 wrap('read_shared', 'rhei *r, sub_t *sub, run *of', 'r, sub, of', "    cnt_push(C_JOIN);\n", "    cnt_pop();\n", 'void');
 wrap('call_shared', 'rhei *r, state *s, sub_t *sub, int want', 'r, s, sub, want', "    cnt_push(C_STATE);\n", "    cnt_pop();\n");
 s/: of      \? call_again\(aTHX_ r, s, sub, of\)/: of      ? cnt_call_again(aTHX_ r, s, sub, of)/ or die "again";

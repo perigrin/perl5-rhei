@@ -81,5 +81,5 @@ A summary that keeps the types as they came in would have to be made about 10 ti
 - Seconds differ from machine to machine. Compare the shares, and run nothing else beside it.
 - Of the calls from one place to one sub only some are looked at (the 1st, 2nd, 4th, and so on, up to 8), and what they show counts for all of them.
 - It does not look at whether what was written is read again by the other way.
-- `patch.pl` finds its places in `Rhei.xs` by their text. If the code has changed there, it stops and names the place. It fits `43e7536`, so check
-  that commit out to repeat the first count.
+- `patch.pl` finds its places in `Rhei.xs` by their text. If the code has changed there, it stops and names the place. To repeat a count
+  that is written down here, check out the commit that it names: `43e7536` for the first, `187f1e4` for the patterns.

@@ -30,4 +30,5 @@ t/patterns.t
 t/references.t
 t/reviewed.t
 t/straight.t
+t/summaries.t
 t/texts.t

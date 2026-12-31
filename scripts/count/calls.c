@@ -118,8 +118,8 @@ static void cnt_before(pTHX_ rhei *r, state *s, atom code, const items *args, co
     }
     LET_GO(r, pn);
     for (k = 0; k < r->nsubs; k++) if (cnt_info[sub->index].entered[k] && cnt_info[k].done)
-        for (v = 0; v < cnt_info[k].nvars; v++) { const int var = cnt_info[k].vars[v]; set_t to = name_now(s, r->vars[var].key);
-            if (k == sub->index) to = both(aTHX_ r, to, name_now(s, atom_by(aTHX_ r, BY_PART, NAME, code, var)));
+        for (v = 0; v < cnt_info[k].nvars; v++) { const int var = cnt_info[k].vars[v]; set_t to = name_now(r, s, r->vars[var].key);
+            if (k == sub->index) to = both(aTHX_ r, to, name_now(r, s, atom_by(aTHX_ r, BY_PART, NAME, code, var)));
             if (to && nholes < CNT_HOLES) cnt_open[cnt_nopen - 1].holes[nholes++] = cnt_places(aTHX_ r, reached(aTHX_ r, s, to));
             if (to && k == sub->index && r->vars[var].name[0] == '$') { const value_t v = cnt_value(aTHX_ r, s, to, NOTHING_YET); types = mix(mix(types, (UV)var << 32 | (v.type & ~(CLEAN | LISTED))), cnt_classes(aTHX_ r, s, v.set, FALSE)); texts = mix(texts, cnt_classes(aTHX_ r, s, v.set, TRUE)); }
             named = both(aTHX_ r, named, to); }
