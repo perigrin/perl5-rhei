@@ -357,4 +357,14 @@ finds <<~'P' . ( "set();\n" x 41 ) . $calls . <<~'P', 'possible: Use of uninitia
     $x = undef; my $ok = f(); my $y = $x + 1;
     P
 
+# Where the program is read in parts, what is kept of a sub for all its calls goes with the part.
+{
+    my $code = "use v5.44; use experimental 'class'; BEGIN { our \@a = map { [1] } 1 .. 20_000 }\nclass C {\n"
+        . join( '', map {"field \$x$_ = { a => [$_], b => { c => [ $_, [$_] ] } };\n"} 1 .. 150 )
+        . join( '', map {"method m$_ (\$p) { return \$x$_ }\n"} 1 .. 100 ) . "}\nC->new->m1(2);\n";
+    my ( undef, $err, $status ) = Run::run_perl( $code, '-c', '-MDevel::Rhei=-causes' );
+    is( $status & 127, 0, 'a class with many methods, read in parts' );
+    like $err, qr{types not checked}, 'and it says why there are no types';
+}
+
 done_testing;

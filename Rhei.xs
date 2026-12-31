@@ -11379,6 +11379,9 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
     const atom name = r->vars[r->args].key;
     const knowledge known = known_now(r, s);
     op_t *const caller = r->caller;
+    /* (they are for this call only) */
+    const bool share = r->share, is_crowd = r->is_crowd;
+    r->share = r->is_crowd = FALSE;
     if (sub->is_c)
         return call_c(aTHX_ r, s, o, sub->cv, args);
     if (sub->cannot) {
@@ -11392,7 +11395,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
     if (r->enters)
         r->enters[sub->index] = TRUE;
     const bool is_shared = is_shared_now(r, sub)
-                           || (r->share && !sub->is_main && !sub->is_done);
+                           || (share && !sub->is_main && !sub->is_done);
     items gives;
     /* no other call of it is open, so its variables are gone with it */
     bool is_over;
@@ -11400,7 +11403,7 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
     if (args) {
         /* other subs that this may call get things of their own, if there are
          * few */
-        const U32 of_sub = r->is_crowd ? 1 << 8 : ((U32)sub->index + 2) << 8;
+        const U32 of_sub = is_crowd ? 1 << 8 : ((U32)sub->index + 2) << 8;
         const atom array = at_op(aTHX_ r, o, ARRAY, of_sub);
         list_t *l = list_of(aTHX_ r, *args);
         U32 i;
@@ -11459,7 +11462,6 @@ call_sub(pTHX_ rhei *r, state *s, atom code, const items *args, const op_t *o,
          of = of->up)
         NOOP;
     r->places = places;
-    r->share = r->is_crowd = FALSE;
     if (!of && !sub->is_main && !sub->is_done && !is_shared)
         sub->times++;
     /* (else perl made it itself, for a call that has a line) */
@@ -17145,8 +17147,9 @@ is_as_before(pTHX_ rhei *r, const state *s, const file *f, atom name)
         || is_same(aTHX_ r, name, find(s->map, name), find(f->before, name));
     U32 i;
     atom a;
+    const set_t all = same ? reached(aTHX_ r, s, now) : 0;
     if (same)
-        EACH (r, reached(aTHX_ r, s, now), i, a)
+        EACH (r, all, i, a)
             if (a != ABSENT
                 && !is_same(aTHX_ r, a, find(s->map, a), find(f->before, a)))
                 same = FALSE;
@@ -20065,6 +20068,14 @@ drop_shared(sub_t *sub)
     sub->shared = NULL;
 }
 
+static void
+drop_runs(rhei *r)
+{
+    sub_t *sub;
+    for (sub = r->subs; sub; sub = sub->next)
+        drop_shared(sub);
+}
+
 /* A limit for one sub or statement is no cause: the pieces of it come next. */
 static void
 next_part(pTHX_ rhei *r, chunk *top, size_t used)
@@ -20073,7 +20084,7 @@ next_part(pTHX_ rhei *r, chunk *top, size_t used)
         SvREFCNT_dec(r->gave_up);
         r->gave_up = NULL;
     }
-    drop_shared(r->unseen); /* its states go now */
+    drop_runs(r); /* their states go now */
     r->unseen->times = 0;
     roll_back(r, top, used);
     r->over = r->is_loose = r->is_late = r->share = r->is_crowd = r->widen
@@ -20138,14 +20149,6 @@ read_pieces(pTHX_ rhei *r, sub_t *sub, op_t *o, chunk *top, size_t used)
         is_next = IS_STATEMENT(k);
         read_pieces(aTHX_ r, sub, k, top, used);
     }
-}
-
-static void
-drop_runs(rhei *r)
-{
-    sub_t *sub;
-    for (sub = r->subs; sub; sub = sub->next)
-        drop_shared(sub);
 }
 
 /* A limit was reached, and all the causes are wanted. So each sub is read once
