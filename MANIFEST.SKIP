@@ -1,6 +1,7 @@
 #!include_default
 ^docs/
 ^xt/
+^scripts/
 ^CONTRIBUTING\.md$
 ^CLAUDE\.md$
 ^\.claude/
