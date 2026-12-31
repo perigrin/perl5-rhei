@@ -262,4 +262,17 @@ gives_up <<~'P', 'can with a name that has a package at FILE line 3', 'can("SUPE
     PROBE(B->g);
     P
 
+is_types <<~'P', { 3 => 'Str', 5 => 'Inf | Int' }, 'a closure in the start of a field writes the field';
+    use experimental 'class';
+    class A { field $x = 1; field $y = $x + 1; field $f = sub { $x = 'c' }; method get { $f->(); main::PROBE($x);
+    1;
+    main::PROBE($y) } }
+    package main; A->new->get;
+    P
+is_types <<~'P', { 4 => 'Str | Undef, Blessed[Ref] | Undef' }, 'what ADJUST wrote may be written again before a method that nothing calls';
+    use experimental 'class'; my ($n, $last) = (0);
+    class A { ADJUST { $n = 1; $last = $self } method z { $n = 'a'; $last = undef } method r {
+    main::PROBE($n, $last) } }
+    P
+
 done_testing;

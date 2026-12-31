@@ -1416,6 +1416,7 @@ pad_var(pTHX_ rhei *r, CV *cv, PADOFFSET targ)
         return -1;
     /* it is declared further out, and this slot says where */
     while (PadnameOUTER(name) && !(CvIsMETHOD(cv) && PadnameIsFIELD(name))) {
+        PADNAME *const inner = name;
         const PADOFFSET at = targ = PARENT_PAD_INDEX(name);
         cv = CvOUTSIDE(cv);
         if (!cv || !CvPADLIST(cv)) {
@@ -1423,6 +1424,12 @@ pad_var(pTHX_ rhei *r, CV *cv, PADOFFSET targ)
             return -1;
         }
         name = PadnamelistARRAY(PadlistNAMES(CvPADLIST(cv)))[at];
+        /* a closure in the start of a field: what sets the fields is no method
+         * yet when perl compiles that */
+        if (name && PadnameIsFIELD(name) && !PadnameOUTER(name)) {
+            name = inner;
+            break;
+        }
         if (!name || !PadnamePV(name) || !PadnameLEN(name))
             return -1;
     }
@@ -19558,6 +19565,7 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
     /* an object that something outside made: the same one for all the methods
      * of its class, or each would have all the fields again */
     if (sub->is_method) {
+        state *before;
         const sub_t *one;
         pin p;
         items object;
@@ -19565,10 +19573,17 @@ read_loose(pTHX_ rhei *r, sub_t *sub)
         for (one = r->subs; !one->is_method || one->stash != sub->stash;
              one = one->next)
             NOOP;
+        before = copy_state(aTHX_ r, &s);
         object = construct(aTHX_ r, &s, one->tree, sub->stash, args);
         LET_GO(r, p);
         if (sub->is_inner || s.dead || r->gave_up)
             return;
+        /* and anything may have run since */
+        {
+            state *now = copy_state(aTHX_ r, &s);
+            meet(aTHX_ r, &now, before);
+            s = *now;
+        }
         /* or any that there is */
         object =
             one_value(aTHX_ r, with_type(aTHX_ r, object.first->e.v, WILD));

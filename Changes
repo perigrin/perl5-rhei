@@ -6,6 +6,8 @@ Revision history for Devel-Rhei
         - Reads larger classes: the methods that nothing calls share one object of their class, and not one for each
         - Reads larger programs: a method call that may be of more than 8 subs has one @_ for all of them
         - Says no longer that a variable may be undefined because an inner call of the same sub ended before it had a value
+        - A closure in the start of a field writes the field, and no other variable
+        - A method that nothing calls may come after others, which wrote again what an ADJUST block wrote
         - What a test told about a value from outside holds after a call that does not write it
 
 0.004   not released

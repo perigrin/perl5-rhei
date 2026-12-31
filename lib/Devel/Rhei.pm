@@ -302,6 +302,12 @@ blesses what is only inside of what it gets.
 
 =item *
 
+A sub or a method that another sub here calls is read for those calls only. If other files call it too, with other
+arguments or in another order, the check does not know. So in a module a type can be too narrow, and a line that
+says I<certain> holds only for the calls in that file.
+
+=item *
+
 A sub that is nowhere is no finding if the program asks for it somewhere with C<defined &name>. It is only I<possible> if its package has no
 sub here, as another file may bring the package, and that is said once for the package.
 
